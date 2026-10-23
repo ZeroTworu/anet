@@ -155,6 +155,7 @@ pub enum TransportMode {
     Ahttp,
     Wrtc,
     Imap,
+    Doh,
 }
 
 impl Default for TransportMode {
@@ -455,6 +456,7 @@ impl ServerConfig {
             Some("http") | Some("https") => Ok(TransportMode::Ahttp),
             Some("wrtc") => Ok(TransportMode::Wrtc),
             Some("imap") | Some("imaps") => Ok(TransportMode::Imap),
+            Some("doh") => Ok(TransportMode::Doh),
             Some(scheme) => anyhow::bail!("unsupported server DSN scheme '{scheme}'"),
             None => anyhow::bail!("server DSN '{}' has no scheme", self.dsn),
         }
@@ -860,7 +862,7 @@ impl ServerConfig {
 
         let scheme = uri.scheme_str().unwrap_or("").to_lowercase();
         let port = uri.port_u16().unwrap_or(match scheme.as_str() {
-            "https" | "wss" | "wrtc" => 443,
+            "https" | "wss" | "wrtc" | "doh" => 443,
             "http" | "ws" => 80,
             "ssh" => 22,
             "vnc" => 5900,
@@ -885,6 +887,7 @@ impl ServerConfig {
                 TransportMode::Ahttp => "AHTTP",
                 TransportMode::Wrtc => "WRTC",
                 TransportMode::Imap => "IMAP",
+                TransportMode::Doh => "DOH",
             };
 
             format!("{}:{}", host, mode_str)

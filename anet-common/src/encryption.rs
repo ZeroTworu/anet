@@ -14,6 +14,7 @@ pub struct Cipher {
     cipher: Arc<CryptoAlgorithm>,
     hp_cipher: Arc<CryptoAlgorithm>,
     hp_key: [u8; 32],
+    raw_key: [u8; 32],
 }
 
 impl Cipher {
@@ -22,6 +23,8 @@ impl Cipher {
             panic!("Invalid key length for ChaCha20-Poly1305. Must be 32 bytes.");
         }
 
+        let mut raw_key = [0u8; 32];
+        raw_key.copy_from_slice(key);
         let key_generic: &Key<CryptoAlgorithm> = key.try_into().expect("Key must be 32 bytes");
 
         // Детерминированный ключ защиты заголовков (Header Protection) и эпох Port Hopping.
@@ -36,7 +39,12 @@ impl Cipher {
             cipher: Arc::new(CryptoAlgorithm::new(key_generic)),
             hp_cipher: Arc::new(CryptoAlgorithm::new(hp_key_generic)),
             hp_key,
+            raw_key,
         }
+    }
+
+    pub fn raw_key(&self) -> &[u8; 32] {
+        &self.raw_key
     }
 
     #[inline]

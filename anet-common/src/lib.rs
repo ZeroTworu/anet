@@ -26,6 +26,10 @@ pub mod connectivity;
 pub mod probe_nodes;
 pub mod imap_conn;
 pub mod batcher;
+pub mod base32;
+pub mod astp_lite;
+pub mod doh_chunking;
+pub mod dns_proto;
 
 pub use generated::*;
 pub mod protocol {

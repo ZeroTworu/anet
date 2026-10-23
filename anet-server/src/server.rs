@@ -5,7 +5,7 @@ use crate::config::Config;
 use crate::control_plane::run_heartbeat;
 use crate::ip_pool::IpPool;
 use crate::multikey_udp_socket::TempDHInfo;
-use crate::servers::{http_stream, imap, quic, ssh, vnc, websocket, wrtc};
+use crate::servers::{doh_dns, http_stream, imap, quic, ssh, vnc, websocket, wrtc};
 use crate::shaper::Shaper;
 use crate::utils::extract_ip_dst;
 
@@ -308,6 +308,18 @@ impl ANetServer {
             }));
         } else {
             info!("[IMAP Server] IMAP transport is not configured (no imap_dsn in [server] or [imap])");
+        }
+
+        if !self.cfg.server.doh_bind_to.trim().is_empty() {
+            let c = self.cfg.clone();
+            let rg = self.registry.clone();
+            let tx = client_pkt_tx.clone();
+            let auth = self.auth_handler_core.clone();
+            handle_collection.push(tokio::spawn(async move {
+                if let Err(e) = doh_dns::run_doh_dns_server(c, rg, tx, auth).await {
+                    error!("Fatal error: [DoH-DNS] Server halted: {}", e);
+                }
+            }));
         }
 
         join_all(handle_collection).await;

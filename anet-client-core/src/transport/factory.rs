@@ -1,6 +1,7 @@
 use super::{
-    ahttp::AHttpTransport, imap::ImapTransport, quic::QuicTransport, ssh::SshTransport,
-    vnc::VncTransport, websocket::WebSocketTransport, wrtc::WrtcTransport, ClientTransport,
+    ahttp::AHttpTransport, doh::DohTransport, imap::ImapTransport, quic::QuicTransport,
+    ssh::SshTransport, vnc::VncTransport, websocket::WebSocketTransport, wrtc::WrtcTransport,
+    ClientTransport,
 };
 use crate::config::{CoreConfig, ServerConfig, TransportMode};
 
@@ -13,5 +14,6 @@ pub fn create_transport(config: &CoreConfig, server: &ServerConfig) -> anyhow::R
         TransportMode::Ahttp => Box::new(AHttpTransport::new(config.clone(), server.clone())),
         TransportMode::Wrtc => Box::new(WrtcTransport::new(config.clone(), server.clone())),
         TransportMode::Imap => Box::new(ImapTransport::new(config.clone(), server.clone())),
+        TransportMode::Doh => Box::new(DohTransport::new(config.clone(), server.clone())),
     })
 }
