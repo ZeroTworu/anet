@@ -34,6 +34,7 @@ impl ProtocolType {
             "ahttp" => Self::Ahttp,
             "wrtc" => Self::Wrtc,
             "imap" | "imaps" => Self::Imap,
+            "doh" => Self::Doh,
             _ => Self::Quic,
         }
     }

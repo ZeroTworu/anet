@@ -34,6 +34,8 @@ pub mod m20260909_000026_link_server_groups_and_add_protocols;
 pub mod m20260929_000027_add_wrtc_to_protocol_type;
 pub mod m20260929_000028_add_wrtc_url_to_servers;
 pub mod m20261002_000029_add_wrtc_mode;
+pub mod m20261023_000032_add_doh_to_protocol_type;
+pub mod m20261023_000033_add_doh_fields;
 
 use sea_orm_migration::prelude::*;
 
@@ -79,6 +81,8 @@ impl MigratorTrait for Migrator {
             Box::new(m20261222_000034_add_imap_config_to_pool_members::Migration),
             Box::new(m20261112_000034_create_billing_and_user_cabinet::Migration),
             Box::new(m20261113_000035_create_verification_tokens::Migration),
+            Box::new(m20261023_000032_add_doh_to_protocol_type::Migration),
+            Box::new(m20261023_000033_add_doh_fields::Migration),
         ]
     }
 }

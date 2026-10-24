@@ -73,7 +73,7 @@ onBeforeUnmount(() => {
         subtitle="Управление физическими серверами, токенами управления и состоянием нод доступа"
       >
         <template #title>
-          <h1 class="text-h5 font-weight-bold">VPN Nodes (Серверы)</h1>
+          <h1 class="text-h5 font-weight-bold">ANet Nodes (Серверы)</h1>
         </template>
       </v-list-item>
     </div>

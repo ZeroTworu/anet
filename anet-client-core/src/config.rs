@@ -355,6 +355,10 @@ pub struct ServerConfig {
     #[serde(default)]
     pub wrtc_turns_priority: Option<bool>,
 
+    /// DoH Transport mode: "authoritative" | "recursive"
+    #[serde(default)]
+    pub doh_mode: Option<String>,
+
     /// Опциональное переопределение TLS-отпечатка для конкретного сервера:
     /// "auto" | "chrome" | "firefox" | "safari" | "randomized"
     #[serde(default)]
@@ -428,6 +432,7 @@ impl Default for ServerConfig {
             wrtc_bwe: None,
             wrtc_use_turn: None,
             wrtc_turns_priority: None,
+            doh_mode: None,
             tls_fingerprint: None,
             tls_frag_enabled: None,
             tls_frag_length: None,
@@ -1457,6 +1462,21 @@ mod tests {
     fn dsn_selects_transport_and_endpoint() {
         let server = ServerConfig {
             dsn: "quic://vpn.example.com:4519".to_string(),
+            timeout_secs: 10,
+            server_pub_key: None,
+            ssh_user: None,
+            group_name: None,
+            group_id: None,
+            weight: None,
+            weigth: None,
+            websocket_min_session_secs: 480,
+            websocket_max_session_secs: 1500,
+            wrtc_media_keepalive_interval_ms: None,
+            wrtc_ping_interval_secs: None,
+            wrtc_fallback_jvb_ip: None,
+            wrtc_fallback_jvb_port: None,
+            wrtc_mode: None,
+            doh_mode: None,
             ..Default::default()
         };
         assert_eq!(server.mode().unwrap(), TransportMode::Quic);
@@ -1471,6 +1491,21 @@ mod tests {
 
         let ws_no_port = ServerConfig {
             dsn: "wss://vpn.example.com/socket".to_string(),
+            timeout_secs: 10,
+            server_pub_key: None,
+            ssh_user: None,
+            group_name: None,
+            group_id: None,
+            weight: None,
+            weigth: None,
+            websocket_min_session_secs: 480,
+            websocket_max_session_secs: 1500,
+            wrtc_media_keepalive_interval_ms: None,
+            wrtc_ping_interval_secs: None,
+            wrtc_fallback_jvb_ip: None,
+            wrtc_fallback_jvb_port: None,
+            wrtc_mode: None,
+            doh_mode: None,
             ..Default::default()
         };
         assert_eq!(ws_no_port.endpoint().unwrap(), "vpn.example.com:443");

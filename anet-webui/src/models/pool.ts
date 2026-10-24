@@ -1,4 +1,4 @@
-export type ProtocolType = 'quic' | 'ssh' | 'vnc' | 'ws' | 'ahttp' | 'wrtc' | 'imap'
+export type ProtocolType = 'quic' | 'ssh' | 'vnc' | 'ws' | 'ahttp' | 'wrtc' | 'imap' | 'doh'
 
 export type ImapPoolConfig = {
   max_batch_kb?: number | null
@@ -19,6 +19,7 @@ export type NodePoolMember = {
   port_or_url?: string | null
   wrtc_mode?: string | null
   imap_config?: ImapPoolConfig | null
+  doh_mode?: string | null
   weight: number
 }
 
