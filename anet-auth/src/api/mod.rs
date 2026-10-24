@@ -2,6 +2,7 @@ pub mod api;
 pub mod auth;
 pub mod compiled_rules;
 pub mod custom_overrides;
+pub mod doh_resolvers;
 pub mod dto;
 pub mod groups;
 pub mod pools;
@@ -41,7 +42,8 @@ pub fn get_api(
         imap_mailboxes::ImapMailboxesApi { db: db.clone() },
         user_auth::UserAuthApi { db: db.clone() },
         user_cabinet::UserCabinetApi::new(db.clone(), client_template_path),
-        admin_billing::AdminBillingApi::new(db),
+        admin_billing::AdminBillingApi::new(db.clone()),
+        doh_resolvers::DohResolversApi { db },
     )
 }
 

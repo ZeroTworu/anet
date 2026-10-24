@@ -4,6 +4,7 @@ import { GetServers } from '@/api/servers'
 import type { Server } from '@/models/server'
 import ServerModal from '@/components/ServerModal.vue'
 import CreateServerModal from '@/components/CreateServerModal.vue'
+import DohResolversModal from '@/components/DohResolversModal.vue'
 
 const data = ref<Server[]>([])
 const loading = ref(false)
@@ -12,6 +13,7 @@ const searchQuery = ref('')
 // Управление модалками
 const showCreateModal = ref(false)
 const showEditModal = ref(false)
+const showResolversModal = ref(false)
 const selectedServer = ref<Server | null>(null)
 
 let refreshTimer: number | undefined
@@ -78,7 +80,7 @@ onBeforeUnmount(() => {
       </v-list-item>
     </div>
 
-    <div class="d-flex justify-space-between align-center mb-4">
+    <div class="d-flex justify-space-between align-center flex-wrap ga-3 mb-4">
       <v-text-field
         v-model="searchQuery"
         prepend-inner-icon="mdi-magnify"
@@ -89,9 +91,14 @@ onBeforeUnmount(() => {
         single-line
         style="width: 280px"
       />
-      <v-btn color="primary" prepend-icon="mdi-plus" @click="showCreateModal = true">
-        + ДОБАВИТЬ СЕРВЕР
-      </v-btn>
+      <div class="d-flex align-center ga-3">
+        <v-btn variant="tonal" color="primary" prepend-icon="mdi-dns" @click="showResolversModal = true">
+          DoH Резолверы
+        </v-btn>
+        <v-btn color="primary" prepend-icon="mdi-plus" @click="showCreateModal = true">
+          + ДОБАВИТЬ СЕРВЕР
+        </v-btn>
+      </div>
     </div>
 
     <v-data-table
@@ -181,6 +188,8 @@ onBeforeUnmount(() => {
       @updated="loadServers"
       @close="closeEditModal"
     />
+
+    <DohResolversModal v-model="showResolversModal" />
   </v-container>
 </template>
 
