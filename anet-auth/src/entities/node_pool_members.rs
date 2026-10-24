@@ -17,7 +17,6 @@ pub struct Model {
     pub port_or_url: Option<String>,
     pub wrtc_mode: Option<String>,
     pub imap_config: Option<Json>,
-    pub doh_mode: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
