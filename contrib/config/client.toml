@@ -564,15 +564,17 @@ timeout_secs = 8
 # timeout_secs = 20
 # server_pub_key = "<BASE64_ED25519_PUBLIC_KEY>"
 
-# 6. DoH (DNS-over-HTTPS / ASTP-L): Аварийный туннель через DNS-запросы в нестабильных сетях.
+# 6. DoH (DNS-over-HTTPS / Hybrid UDP DNS / ASTP-L): Аварийный туннель через рекурсивные DNS-резолверы.
+# Внешняя схема DSN всегда `doh://` (так как `https://` используется транспортом AHTTP).
 # Вся конфигурация инкапсулирована непосредственно в Query-параметрах DSN:
-#   resolver - URL публичного DoH-резолвера (может повторяться несколько раз для пула и балансировки)
-#   arq      - включение микро-ARQ (Selective Repeat) при потерях на плече UDP:53 (по умолчанию true)
+#   resolver - адрес публичного резолвера: `doh://host/dns-query` (DoH) или `udp://ip:53` (Classic UDP DNS)
+#   arq      - двусторонний канальный ARQ/SACK/NACK (по умолчанию true)
+#   dup      - коэффициент проактивного дублирования приоритетных пакетов через разные резолверы (по умолчанию 2)
 #   dup_hs   - дублирование чанков хендшейка через разные резолверы для быстрого RTT (по умолчанию true)
-#   hold_ms  - желаемое время удержания long-poll запроса в мс (по умолчанию 1200)
+#   hold_ms  - время микро-коалесцинга poll-запроса на сервере в мс (по умолчанию 25)
 # [[servers]]
 # name = "Emergency DoH Tunnel"
-# dsn = "doh://t1.anet-vpn.com?resolver=https://77.88.8.7/dns-query&resolver=https://dns.adguard-dns.com/dns-query&arq=true&dup_hs=true&hold_ms=1200"
+# dsn = "doh://t1.anet-vpn.com?resolver=doh://77.88.8.7/dns-query&resolver=doh://dns.adguard-dns.com/dns-query&resolver=udp://77.88.8.8:53&arq=true&dup=2&dup_hs=true&hold_ms=25"
 # timeout_secs = 10
 # server_pub_key = "<BASE64_ED25519_PUBLIC_KEY>"
 
