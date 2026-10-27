@@ -232,6 +232,14 @@ impl RouteManager for MacOSRouteManager {
             gw
         };
 
+        if target.is_ipv6() != gateway.is_ipv6() {
+            debug!(
+                "Skipping bypass route for {}/{} due to address family mismatch with gateway {}",
+                target, prefix, gateway
+            );
+            return Ok(());
+        }
+
         info!(
             "Adding BYPASS route: {}/{} via gateway {}",
             target, prefix, gateway

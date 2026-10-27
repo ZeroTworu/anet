@@ -405,6 +405,7 @@ impl AnetClient {
         &self,
         _server: &ServerConfig,
         auth: &AuthResponse,
+        extra_bypass_ips: &[IpAddr],
     ) -> Result<(
         Sender<Bytes>,
         Receiver<Bytes>,
@@ -422,13 +423,25 @@ impl AnetClient {
             return Ok((tun_tx, tun_rx, iface_name, None));
         }
 
-        let initial_bypass: Vec<IpAddr> = self
+        let mut initial_bypass: Vec<IpAddr> = self
             .config
             .servers
             .iter()
             .filter_map(|s| s.host_port().ok())
             .filter_map(|(host, _)| IpAddr::from_str(&host).ok())
             .collect();
+
+        for &ip in extra_bypass_ips {
+            if !initial_bypass.contains(&ip) {
+                initial_bypass.push(ip);
+            }
+        }
+        for direct_dns_ip in crate::dns_interceptor::DIRECT_UPSTREAM_DNS_IPS {
+            let ip = IpAddr::V4(direct_dns_ip);
+            if !initial_bypass.contains(&ip) {
+                initial_bypass.push(ip);
+            }
+        }
 
         let policy = match mode {
             PerAppMode::Exclude => AppPolicy::exclude(self.config.main.per_app.clone()),
@@ -443,10 +456,13 @@ impl AnetClient {
         let (server_host, server_port) = _server.host_port()?;
         if let Ok(ip) = IpAddr::from_str(&server_host) {
             filter.add_bypass(ip).await;
-        } else if let Ok(mut addrs) = lookup_host((server_host.as_str(), server_port)).await {
-            if let Some(sa) = addrs.next() {
+        } else if let Ok(addrs) = lookup_host((server_host.as_str(), server_port)).await {
+            for sa in addrs {
                 filter.add_bypass(sa.ip()).await;
             }
+        }
+        for &ip in extra_bypass_ips {
+            filter.add_bypass(ip).await;
         }
 
         let apps_names = self.config.main.per_app.join(", ");
@@ -478,6 +494,7 @@ impl AnetClient {
         &self,
         _server: &ServerConfig,
         auth: &AuthResponse,
+        _extra_bypass_ips: &[IpAddr],
     ) -> Result<(Sender<Bytes>, Receiver<Bytes>, String, Option<()>)> {
         let (tx, rx, iface) = self.tun_factory.create_tun(auth).await?;
         Ok((tx, rx, iface, None))
@@ -592,6 +609,7 @@ impl AnetClient {
                 .add_bypass_route(*server_ip, prefix)
                 .await?;
         }
+        let transport_bypass_ips = bypass_ips.clone();
 
         // Инициализация и синхронизация движка Smart DNS, Geo-Routing и AdBlock (.abc + Local Overrides)
         // Выполняется ДО acquire_packet_source, чтобы все платформы (Linux, Windows, macOS, Android VpnService, iOS)
@@ -714,7 +732,7 @@ impl AnetClient {
         }
 
         let (tx_to_tun, mut rx_from_tun, iface_name, _app_filter) = match self
-            .acquire_packet_source(server, &result.auth_response)
+            .acquire_packet_source(server, &result.auth_response, &transport_bypass_ips)
             .await
         {
             Ok(res) => res,
@@ -951,6 +969,9 @@ impl AnetClient {
                 }
 
                 if let Some(dst_ip) = extract_packet_dst_ip(pkt) {
+                    if transport_bypass_ips.contains(&dst_ip) {
+                        return false;
+                    }
                     let ip_action = local_overrides_tx
                         .lookup_ip(dst_ip)
                         .or_else(|| direct_ip_cache_tx.check(&dst_ip))
