@@ -18,7 +18,7 @@ use futures::{Sink, SinkExt, StreamExt};
 use log::{debug, info, warn};
 use rand::Rng;
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -173,8 +173,135 @@ impl std::fmt::Display for MuxBindError {
     }
 }
 
+struct PinnedTargets {
+    endpoint_label: String,
+    addrs: Vec<SocketAddr>,
+    cursor: AtomicUsize,
+}
+
+impl PinnedTargets {
+    async fn resolve(server: &ServerConfig) -> Result<Arc<Self>> {
+        let (host, port) = server.host_port()?;
+        let endpoint_label = format!("{host}:{port}");
+        let mut v4_addrs = Vec::new();
+        let mut v6_addrs = Vec::new();
+
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            let sa = SocketAddr::new(ip, port);
+            if sa.is_ipv4() {
+                v4_addrs.push(sa);
+            } else {
+                v6_addrs.push(sa);
+            }
+        } else {
+            let resolved = tokio::net::lookup_host((host.as_str(), port))
+                .await
+                .with_context(|| {
+                    format!("failed to resolve WebSocket endpoint {endpoint_label}")
+                })?;
+            for sa in resolved {
+                if sa.is_ipv4() {
+                    if !v4_addrs.contains(&sa) {
+                        v4_addrs.push(sa);
+                    }
+                } else if !v6_addrs.contains(&sa) {
+                    v6_addrs.push(sa);
+                }
+            }
+        }
+
+        // Предпочитаем IPv4 (для них на клиенте гарантированно создаются /32 bypass-маршруты),
+        // но сохраняем IPv6 в хвосте на случай чисто IPv6-сети.
+        let mut addrs = v4_addrs;
+        addrs.extend(v6_addrs);
+        anyhow::ensure!(
+            !addrs.is_empty(),
+            "no IP addresses found for WebSocket endpoint {endpoint_label}"
+        );
+
+        Ok(Arc::new(Self {
+            endpoint_label,
+            addrs,
+            cursor: AtomicUsize::new(0),
+        }))
+    }
+
+    fn bypass_ips(&self) -> Vec<IpAddr> {
+        let mut ips = Vec::with_capacity(self.addrs.len());
+        for sa in &self.addrs {
+            let ip = sa.ip();
+            if !ips.contains(&ip) {
+                ips.push(ip);
+            }
+        }
+        ips
+    }
+
+    async fn connect_tcp(&self, max_timeout: Duration) -> Result<(TcpStream, IpAddr)> {
+        let len = self.addrs.len();
+        anyhow::ensure!(
+            len > 0,
+            "no pinned IP addresses for WebSocket endpoint {}",
+            self.endpoint_label
+        );
+        let start = self.cursor.fetch_add(1, Ordering::Relaxed) % len;
+        let deadline = Instant::now() + max_timeout;
+        let mut last_err: Option<anyhow::Error> = None;
+
+        for offset in 0..len {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let addr = self.addrs[(start + offset) % len];
+            let attempt_dur = if offset + 1 == len {
+                remaining
+            } else {
+                (max_timeout / (len as u32))
+                    .clamp(Duration::from_secs(2), Duration::from_secs(5))
+                    .min(remaining)
+            };
+
+            match tokio::time::timeout(attempt_dur, TcpStream::connect(addr)).await {
+                Ok(Ok(stream)) => {
+                    let peer_ip = stream
+                        .peer_addr()
+                        .ok()
+                        .map(|sa| sa.ip())
+                        .unwrap_or_else(|| addr.ip());
+                    return Ok((stream, peer_ip));
+                }
+                Ok(Err(e)) => {
+                    last_err = Some(
+                        anyhow::Error::new(e)
+                            .context(format!("TCP connect to {addr} failed")),
+                    );
+                }
+                Err(_) => {
+                    last_err = Some(anyhow::anyhow!(
+                        "TCP connect to {addr} timed out after {}ms",
+                        attempt_dur.as_millis()
+                    ));
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            anyhow::anyhow!("all pinned connect attempts timed out")
+        }))
+        .with_context(|| {
+            format!(
+                "failed to connect to WebSocket endpoint {}",
+                self.endpoint_label
+            )
+        })
+    }
+}
+
 async fn open_ws_socket(
     server: &ServerConfig,
+    targets: &PinnedTargets,
     profile: &BrowserProfile,
     ws_cfg: &ClientWsConfig,
 ) -> Result<(ClientSocket, Option<IpAddr>)> {
@@ -209,11 +336,7 @@ async fn open_ws_socket(
             .max_message_size(Some(max_msg_size))
             .max_frame_size(Some(max_msg_size));
 
-        let endpoint = server.endpoint()?;
-        let tcp_stream = TcpStream::connect(&endpoint)
-            .await
-            .with_context(|| format!("failed to connect to WebSocket endpoint {endpoint}"))?;
-        let peer_ip = tcp_stream.peer_addr().ok().map(|sa| sa.ip());
+        let (tcp_stream, peer_ip) = targets.connect_tcp(handshake_timeout).await?;
         tcp_stream.set_nodelay(true)?;
 
         let scheme = server
@@ -224,7 +347,10 @@ async fn open_ws_socket(
             .to_ascii_lowercase();
 
         let stream: Box<dyn VpnStream> = if scheme == "wss" || scheme == "https" {
-            info!("[WS] CONNECTING TO: {}, HOST: {}", endpoint, &target_host);
+            info!(
+                "[WS] CONNECTING TO: {} (pinned IP: {}), HOST: {}",
+                targets.endpoint_label, peer_ip, &target_host
+            );
             let tls_stream = profile
                 .connect_ws_tls(&target_host, tcp_stream)
                 .await
@@ -251,7 +377,7 @@ async fn open_ws_socket(
             }
         }
 
-        Ok((socket, peer_ip))
+        Ok((socket, Some(peer_ip)))
     })
     .await
     .context("WebSocket connect/upgrade timed out")?
@@ -260,10 +386,11 @@ async fn open_ws_socket(
 async fn connect_authenticated(
     config: &CoreConfig,
     server: &ServerConfig,
+    targets: &PinnedTargets,
     profile: &BrowserProfile,
     resume_session_id: Option<String>,
 ) -> Result<(ClientSocket, anet_common::protocol::AuthResponse, [u8; 32], Option<IpAddr>)> {
-    let (socket, peer_ip) = open_ws_socket(server, profile, &config.websocket).await?;
+    let (socket, peer_ip) = open_ws_socket(server, targets, profile, &config.websocket).await?;
     let channel = WebSocketAuthChannel {
         socket: Mutex::new(socket),
         write_timeout: config.websocket.write_timeout(),
@@ -276,6 +403,7 @@ async fn connect_authenticated(
 
 async fn connect_pool_member(
     server: &ServerConfig,
+    targets: &PinnedTargets,
     profile: &BrowserProfile,
     ws_cfg: &ClientWsConfig,
     pool_gen: &PoolGeneration,
@@ -283,7 +411,7 @@ async fn connect_pool_member(
     let timeout_dur = ws_cfg.handshake_timeout();
     let write_timeout = ws_cfg.write_timeout();
     tokio::time::timeout(timeout_dur, async {
-        let (mut socket, _) = open_ws_socket(server, profile, ws_cfg)
+        let (mut socket, _) = open_ws_socket(server, targets, profile, ws_cfg)
             .await
             .map_err(MuxBindError::Transport)?;
         let sid_bytes = pool_gen.session_id.as_bytes();
@@ -550,7 +678,7 @@ async fn run_client_socket(
                                 match unwrap_packet_with_seq(&cipher, encrypted_slice) {
                                     Ok((seq, packet)) => unpacked.push((seq, packet)),
                                     Err(error) => {
-                                        debug!("[WebSocket#{}] Dropped invalid inbound packet: {error}", slot_idx);
+                                        debug!("[WebSocket#{}] Dropped invalid inbound packet: {error:#}", slot_idx);
                                     }
                                 }
                             }
@@ -837,6 +965,7 @@ async fn run_slot_worker(
     reauth_lock: Arc<Mutex<()>>,
     config: CoreConfig,
     server: ServerConfig,
+    targets: Arc<PinnedTargets>,
     browser_profile: BrowserProfile,
     expected_ip: String,
     expected_gateway: String,
@@ -868,7 +997,7 @@ async fn run_slot_worker(
             sock
         } else if pool_size > 1 && !*cur_gen.cancel_tx.borrow() {
             // 1. Сначала пытаемся присоединиться к уже живущему серверному пулу за 1 RTT (WS_MUX_BIND)
-            match connect_pool_member(&server, &browser_profile, &ws_cfg, &cur_gen).await {
+            match connect_pool_member(&server, &targets, &browser_profile, &ws_cfg, &cur_gen).await {
                 Ok(sock) => {
                     consecutive_bind_failures = 0;
                     consecutive_bind_rejects = 0;
@@ -953,6 +1082,7 @@ async fn run_slot_worker(
                     match reconnect_astp_session(
                         &config,
                         &server,
+                        &targets,
                         &browser_profile,
                         &expected_ip,
                         &expected_gateway,
@@ -1013,6 +1143,7 @@ async fn run_slot_worker(
             match reconnect_astp_session(
                 &config,
                 &server,
+                &targets,
                 &browser_profile,
                 &expected_ip,
                 &expected_gateway,
@@ -1116,6 +1247,7 @@ async fn run_slot_worker(
 async fn reconnect_astp_session(
     config: &CoreConfig,
     server: &ServerConfig,
+    targets: &PinnedTargets,
     browser_profile: &BrowserProfile,
     expected_ip: &str,
     expected_gateway: &str,
@@ -1137,6 +1269,7 @@ async fn reconnect_astp_session(
                 connect_authenticated(
                     config,
                     server,
+                    targets,
                     browser_profile,
                     Some(logical_session_id.to_string()),
                 ),
@@ -1160,10 +1293,10 @@ async fn reconnect_astp_session(
             }
             Ok(Err(error)) => {
                 if error.downcast_ref::<AuthDenyError>().is_some() {
-                    warn!("[WebSocket] Planned reconnect rejected by server: {}", error);
+                    warn!("[WebSocket] Planned reconnect rejected by server: {:#}", error);
                     return None;
                 }
-                warn!("[WebSocket] Planned reconnect attempt failed: {}", error);
+                warn!("[WebSocket] Planned reconnect attempt failed: {:#}", error);
             }
             Err(_) => warn!("[WebSocket] Planned reconnect attempt timed out"),
         }
@@ -1185,8 +1318,21 @@ impl ClientTransport for WebSocketTransport {
         let browser_profile = BrowserProfile::with_tls_config(tls_cfg);
         let pool_size = self.server.websocket_pool_size();
 
-        let (initial_socket, auth_response, initial_key, remote_ip) =
-            connect_authenticated(&self.config, &self.server, &browser_profile, None).await?;
+        let targets = PinnedTargets::resolve(&self.server).await?;
+        let bypass_ips = targets.bypass_ips();
+        info!(
+            "[WS] Resolved {} -> pinned targets {:?}",
+            targets.endpoint_label, targets.addrs
+        );
+
+        let (initial_socket, auth_response, initial_key, remote_ip) = connect_authenticated(
+            &self.config,
+            &self.server,
+            &targets,
+            &browser_profile,
+            None,
+        )
+        .await?;
         let initial_nonce: [u8; 4] = auth_response
             .nonce_prefix
             .as_slice()
@@ -1259,6 +1405,7 @@ impl ClientTransport for WebSocketTransport {
                 reauth_lock.clone(),
                 self.config.clone(),
                 self.server.clone(),
+                targets.clone(),
                 browser_profile.clone(),
                 expected_ip.clone(),
                 expected_gateway.clone(),
@@ -1298,7 +1445,7 @@ impl ClientTransport for WebSocketTransport {
             connection: None,
             health_pause: Some(health_pause),
             remote_ip,
-            bypass_ips: Vec::new(),
+            bypass_ips,
             effective_mode: None,
             shutdown_hook: Some(shutdown_hook),
         })
