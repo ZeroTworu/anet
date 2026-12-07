@@ -3,6 +3,7 @@ use crate::multikey_udp_socket::StreamSender;
 use crate::shaper::Shaper;
 use anet_common::dto::{BillingType, NodeSessionCountItem, TrafficUsageSample};
 use anet_common::encryption::Cipher;
+use anet_common::udp_finalmask::{DetectedUdpMask, RtpClockState, UdpMask};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -10,7 +11,7 @@ use log::{info, warn};
 use quinn::Connection;
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::Notify;
@@ -54,11 +55,26 @@ pub struct ClientTransportInfo {
     pub quic_conn: ArcSwapOption<Connection>,
     /// Предкэшированные атомарные счётчики трафика (исключают format! и DashMap write-lock на каждый пакет)
     pub traffic_counters: OnceLock<Arc<TrafficCounters>>,
+    /// Автоопределённый режим UDP Finalmask для QUIC-сессии (0 = Unknown, 1 = None, 2 = Xor, 3 = RtpVp8, 4 = Stun)
+    pub detected_udp_mask: AtomicU8,
+    /// Серверные счётчики и 90 kHz часы RTP VP8 для Downlink-пакетов в режиме `udp_mask = "rtp_vp8"`
+    pub rtp_clock: RtpClockState,
 }
 
 impl ClientTransportInfo {
     pub fn set_quic_connection(&self, conn: Connection) {
         self.quic_conn.store(Some(Arc::new(conn)));
+    }
+
+    #[inline]
+    pub fn detected_udp_mask(&self) -> DetectedUdpMask {
+        DetectedUdpMask::from_u8(self.detected_udp_mask.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    pub fn set_detected_udp_mask(&self, mask: UdpMask) {
+        self.detected_udp_mask
+            .store(DetectedUdpMask::from_mask(mask).as_u8(), Ordering::Relaxed);
     }
 }
 
@@ -108,6 +124,8 @@ mod tests {
             created_at: current_timestamp_secs(),
             quic_conn: ArcSwapOption::empty(),
             traffic_counters: OnceLock::new(),
+            detected_udp_mask: AtomicU8::new(DetectedUdpMask::Unknown.as_u8()),
+            rtp_clock: RtpClockState::new(),
         })
     }
 

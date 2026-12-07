@@ -76,6 +76,7 @@ impl NodeProbeMonitor {
             t.dsn.hash(&mut hasher);
             t.host_port.hash(&mut hasher);
             t.protocol.hash(&mut hasher);
+            t.quic_udp_mask.hash(&mut hasher);
         }
         let new_hash = hasher.finish();
 

@@ -474,6 +474,16 @@ max_mtu = 1400
 # По умолчанию: 20
 keep_alive_interval_seconds = 20
 
+# Примечание по маскировке UDP (`udp_mask`) и Port Hopping на сервере:
+#   - Режимы клиента `udp_mask` ("none" | "xor" | "rtp_vp8" | "stun") сервер определяет
+#     автоматически для каждой сессии (`MultiKeyAnetUdpSocket`) и отвечает в том же формате
+#     (включая STUN на хендшейке и RTP VP8 на Data Plane) — доп. настройка здесь не требуется.
+#   - Базовый Port Hopping (смена клиентского `src_port`) также работает из коробки через NAT Rebinding.
+#   - Если клиенты используют расширенный `port_hop_ports` (например "20000..30000"), достаточно
+#     одного правила REDIRECT/DNAT на локальный порт `quic_bind_to`:
+#       iptables -t nat -A PREROUTING -p udp --dport 20000:30000 -j REDIRECT --to-ports 4519
+#       # или nftables: nft add rule ip nat prerouting udp dport 20000-30000 redirect to :4519
+
 # =========================================================================
 # Настройки eBPF-шейпера трафика (per-user speed_limit)
 # =========================================================================

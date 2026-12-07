@@ -348,6 +348,18 @@ pub struct ServerConfig {
     /// Опциональный пользовательский корневой/серверный PEM-сертификат для этого сервера.
     #[serde(default)]
     pub tls_ca_cert: Option<String>,
+
+    /// Опциональное переопределение маскировки UDP для QUIC (`"none" | "xor" | "rtp_vp8" | "stun"`).
+    #[serde(default)]
+    pub udp_mask: Option<anet_common::udp_finalmask::UdpMask>,
+
+    /// Опциональный интервал ротации клиентского `src_port` для QUIC (`"120..300"`, `"0"` — откл.).
+    #[serde(default)]
+    pub port_hop_interval: Option<String>,
+
+    /// Опциональный диапазон серверных `dst_port` для QUIC (`"20000..30000"` при DNAT на сервере).
+    #[serde(default)]
+    pub port_hop_ports: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -383,6 +395,9 @@ impl Default for ServerConfig {
             tls_verify_peer: None,
             tls_pin_sha256: None,
             tls_ca_cert: None,
+            udp_mask: None,
+            port_hop_interval: None,
+            port_hop_ports: None,
         }
     }
 }
@@ -508,6 +523,43 @@ impl ServerConfig {
                         );
                         cfg.tls_frag.min_delay_ms = min_d;
                         cfg.tls_frag.max_delay_ms = max_d;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        cfg
+    }
+
+    /// Возвращает результирующую QUIC-конфигурацию для данного сервера
+    /// (объединяя `[quic_transport]`, поля `[[servers]]` и query-параметры в `dsn`:
+    /// `?mask=rtp_vp8&hop_interval=120..300&hop_ports=20000..30000`).
+    pub fn effective_quic_config(&self, base: &QuicConfig) -> QuicConfig {
+        let mut cfg = base.clone();
+        if let Some(mask) = self.udp_mask {
+            cfg.udp_mask = mask;
+        }
+        if let Some(ref interval) = self.port_hop_interval {
+            cfg.port_hop_interval = interval.clone();
+        }
+        if let Some(ref ports) = self.port_hop_ports {
+            cfg.port_hop_ports = ports.clone();
+        }
+
+        if let Ok(parsed_url) = reqwest::Url::parse(&self.dsn) {
+            for (k, v) in parsed_url.query_pairs() {
+                match k.as_ref() {
+                    "mask" | "udp_mask" => {
+                        if let Ok(mask) = v.parse::<anet_common::udp_finalmask::UdpMask>() {
+                            cfg.udp_mask = mask;
+                        }
+                    }
+                    "hop_interval" | "port_hop_interval" => {
+                        cfg.port_hop_interval = v.into_owned();
+                    }
+                    "hop_ports" | "port_hop_ports" => {
+                        cfg.port_hop_ports = v.into_owned();
                     }
                     _ => {}
                 }
@@ -1290,6 +1342,51 @@ mod tests {
         assert_eq!(eff_ws.tls_frag.max_len, 24);
         assert_eq!(eff_ws.tls_frag.min_delay_ms, 1);
         assert_eq!(eff_ws.tls_frag.max_delay_ms, 3);
+    }
+
+    #[test]
+    fn quic_mask_and_port_hop_resolution() {
+        use super::CoreConfig;
+        use anet_common::udp_finalmask::UdpMask;
+
+        let toml_str = r#"
+            [quic_transport]
+            udp_mask = "xor"
+            port_hop_interval = "120..300"
+
+            [[servers]]
+            name = "Inherited QUIC"
+            dsn = "quic://node1.example.com:8443"
+
+            [[servers]]
+            name = "Field Override QUIC"
+            dsn = "quic://node2.example.com:8443"
+            udp_mask = "stun"
+            port_hop_interval = "60..120"
+            port_hop_ports = "20000..30000"
+
+            [[servers]]
+            name = "Query Override QUIC"
+            dsn = "quic://node3.example.com:8443?mask=rtp_vp8&hop_interval=90..180&hop_ports=30000..31000"
+        "#;
+
+        let cfg: CoreConfig = toml::from_str(toml_str).unwrap();
+
+        let eff0 = cfg.servers[0].effective_quic_config(&cfg.quic_transport);
+        assert_eq!(eff0.udp_mask, UdpMask::Xor);
+        assert_eq!(eff0.port_hop_interval, "120..300");
+        assert!(eff0.port_hop_ports.is_empty());
+
+        let eff1 = cfg.servers[1].effective_quic_config(&cfg.quic_transport);
+        assert_eq!(eff1.udp_mask, UdpMask::Stun);
+        assert_eq!(eff1.port_hop_interval, "60..120");
+        assert_eq!(eff1.port_hop_ports, "20000..30000");
+
+        let eff2 = cfg.servers[2].effective_quic_config(&cfg.quic_transport);
+        assert_eq!(eff2.udp_mask, UdpMask::RtpVp8);
+        assert_eq!(eff2.port_hop_interval, "90..180");
+        assert_eq!(eff2.port_hop_ports, "30000..31000");
+        assert_eq!(cfg.servers[2].endpoint().unwrap(), "node3.example.com:8443");
     }
 
     #[test]

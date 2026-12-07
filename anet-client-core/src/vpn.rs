@@ -39,16 +39,17 @@ impl VpnHandler {
         mpsc::Receiver<bytes::Bytes>,
     )> {
         // 1. Настройка транспорта
-        let transport_config =
-            build_transport_config(&self.config.quic_transport, auth_response.mtu as u16)?;
-
-        // 2. Создание сокета (AnetUdpSocket)
-        let addr_str = self
+        let first_server = self
             .config
             .servers
             .first()
-            .ok_or_else(|| anyhow::anyhow!("No servers defined in [[servers]]"))?
-            .endpoint()?;
+            .ok_or_else(|| anyhow::anyhow!("No servers defined in [[servers]]"))?;
+        let quic_cfg = first_server.effective_quic_config(&self.config.quic_transport);
+        let transport_config =
+            build_transport_config(&quic_cfg, auth_response.mtu as u16)?;
+
+        // 2. Создание сокета (AnetUdpSocket)
+        let addr_str = first_server.endpoint()?;
         let server_addr: SocketAddr = addr_str.to_socket_addrs()?.next().ok_or(anyhow::anyhow!("Invalid server address"))?;
         let udp_socket = UdpSocket::bind("0.0.0.0:0").await?;
         tune_udp_socket_buffers(&udp_socket, QUIC_UDP_SOCKET_BUFFER_SIZE);
@@ -61,6 +62,8 @@ impl VpnHandler {
             cipher,
             nonce_prefix,
             self.config.stealth.clone(),
+            quic_cfg.udp_mask,
+            server_addr,
         ));
 
         // 3. Создание Endpoint

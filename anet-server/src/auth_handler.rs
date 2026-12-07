@@ -772,6 +772,10 @@ impl ServerAuthHandler {
             created_at,
             quic_conn: arc_swap::ArcSwapOption::empty(),
             traffic_counters: std::sync::OnceLock::new(),
+            detected_udp_mask: std::sync::atomic::AtomicU8::new(
+                anet_common::udp_finalmask::DetectedUdpMask::Unknown.as_u8(),
+            ),
+            rtp_clock: anet_common::udp_finalmask::RtpClockState::new(),
         });
 
         self.registry.pre_register_client(client_info.clone());

@@ -46,6 +46,7 @@ interval_minutes = 1
 #                                     ?tls_frag=1|0, ?tfrag=10..20, ?tdelay=0
 #   AHTTP: ?stream=1|0, ?poll=1|0, ?cdn=1 (48 КБ + ?poll=1), ?method=POST, ?budget=BYTES, ?pool=N
 #   WSS:   ?pool=N / ?mux=N (1..8)
+#   QUIC:  ?mask=none|xor|rtp_vp8|stun, ?hop_interval=120..300, ?hop_ports=20000..30000
 #   IMAP:  ?acc=user:pass&acc=..., ?max_batch_kb=N, ?batch_coalesce_ms=N, ?fetch_max_messages=N,
 #          ?idle_active_poll_ms=N, ?idle_active_window_ms=N, ?idle_refresh_interval_ms=N,
 #          ?expunge_batch_size=N, ?expunge_idle_delay_ms=N, ?max_inflight_batches=N,
@@ -299,6 +300,19 @@ idle_timeout_seconds = 21600
 max_mtu = 1400
 
 keep_alive_interval_seconds = 20
+
+# Режим маскировки UDP-заголовка QUIC (настраивается на клиенте, сервер определяет автоматически):
+#   "none"    — классический ASTP (+38 Б, макс. MTU 1412 Б; статичные первые 8 байт, под ТСПУ триггерит полисер)
+#   "xor"     — динамический XOR счётчика с тегом Poly1305 (+38 Б, чистый шум, без мимикрии под ВКС)
+#   "rtp_vp8" — [рекомендуемый] STUN на хендшейке + RTP VP8 на Data Plane (+53 Б, профиль WebRTC/ВКС)
+#   "stun"    — все пакеты в STUN Data Indication (+58 Б, для сетей с жёстким белым списком STUN/TURN)
+udp_mask = "rtp_vp8"
+
+# Принудительная ротация UDP 5-tuple (Port Hopping):
+#   port_hop_interval — интервал смены клиентского src_port в сек ("120..300"; "" или "0" — откл.; на сервере ничего не нужно)
+#   port_hop_ports    — опциональный диапазон dst_port сервера ("20000..30000" при наличии DNAT на сервере)
+port_hop_interval = "120..300"
+port_hop_ports = ""
 
 [routing]
 # Автоматическое обновление скомпилированного кэша правил Smart DNS & AdBlock (rules.abc)

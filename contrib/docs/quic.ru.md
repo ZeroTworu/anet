@@ -1,26 +1,26 @@
 # Архитектура и спецификация транспорта `quic` (ASTP over Obfuscated QUIC)
 
-> Актуально на @743a336
-
 ---
 
 ## 1. Введение и архитектурная концепция
 
 ### 1.1. Назначение
-Транспорт `quic` (`dsn = "quic://host:port"`) — базовый высокопроизводительный UDP-транспорт ANet, сочетающий современный стек **QUIC (`quinn` + `rustls`)** с полным криптографическим сокрытием заголовков QUIC на уровне UDP-сокета (**Crypted QUIC / ASTP UDP Envelope**).
+Транспорт `quic` (`dsn = "quic://host:port"`) — базовый высокопроизводительный UDP-транспорт ANet, сочетающий современный стек **QUIC (`quinn` + `rustls`)** с полным криптографическим сокрытием заголовков QUIC на уровне UDP-сокета (**Crypted QUIC / ASTP UDP Envelope**), маскировкой UDP-заголовка (**UDP Finalmask**: `none` / `xor` / `rtp_vp8` / `stun`) и бесшовной ротацией UDP 5-tuple (**Port Hopping**).
 
 В отличие от стандартного RFC 9000 QUIC, где пакеты начинаются с узнаваемых флагов (`Long Header` с открытым `ClientHello` SNI/ALPN и версией `0x00000001`, либо `Short Header` с `Connection ID`), в ANet `quinn::Endpoint` работает поверх виртуального сокета (`AsyncUdpSocket` trait):
 * На стороне клиента: `AnetUdpSocket` (`anet-client-core/src/socket.rs`).
 * На стороне сервера: `MultiKeyAnetUdpSocket` (`anet-server/src/multikey_udp_socket.rs`).
+* Общий слой маскировки: `anet-common/src/udp_finalmask.rs`.
 
-Каждая UDP-датаграмма, выходящая из `quinn`, дополнительно упаковывается в конверт **ASTP** (ChaCha20-Poly1305) с выравниванием длины (`padding_step`). Для внешнего наблюдателя и систем DPI/ТСПУ на проводе присутствуют исключительно случайные UDP-датаграммы без сигнатур QUIC, TLS 1.3 или криптографических заголовков.
+Каждая UDP-датаграмма, выходящая из `quinn`, упаковывается в конверт **ASTP** (ChaCha20-Poly1305) с выравниванием длины (`padding_step`) и (в зависимости от `udp_mask`) оформляется под валидный поток WebRTC/ICE (`STUN` $\to$ `RTP VP8`), `STUN Data Indication` либо высокоэнтропийный поток с динамическим XOR счётчика.
 
 ### 1.2. Ключевые особенности реализации
-1. **Единый UDP-порт для Handshake и Data Plane:** Сервер слушает один UDP-сокет (`server.quic_bind_to`, по умолчанию `0.0.0.0:8443`). Демультиплексор в `MultiKeyAnetUdpSocket::poll_recv` за $O(1)$ отличает трафик активных QUIC-сессий по 4-байтному `nonce_prefix` от пакетов первичного рукопожатия ASTP (Phase I / Phase III).
-2. **Поддержка UDP-фрагментации хендшейка (`DatagramReassembler`):** Первые пакеты рукопожатия (до появления сессионного ключа) могут дробиться клиентом на $N$ независимых UDP-фрагментов со случайными точками разреза и наносекундным джиттером (`[stealth] frag_enabled = true`) и собираться на сервере даже при перестановке датаграмм в сети.
-3. **Zero-Copy дешифрация на месте (`unwrap_packet_in_place`):** Приём пакетов в `AnetUdpSocket` и `MultiKeyAnetUdpSocket` выполняется в стековом буфере без промежуточных аллокаций кучи, после чего чистый QUIC-пакет передаётся directamente в слайс `IoSliceMut` движка `quinn`.
-4. **Адаптивный расчёт окон BDP и BBR/Cubic:** Модуль `anet-common/src/quic_settings.rs` автоматически вычисляет окна управления потоком (`receive_window`, `stream_receive_window`, `send_window`) по формуле $\text{BDP} \times 2.5$ с поддержкой алгоритмов контроля перегрузки **BBR** (по умолчанию) и **Cubic**.
-5. **Бесшовная миграция адреса клиента (NAT Rebinding):** При смене внешнего IP/порта клиента (переход Wi-Fi $\leftrightarrow$ LTE или протухание NAT-таблицы) сервер находит сессию по `nonce_prefix`, вызывает `registry.update_client_addr(&client_info, remote_addr)` и прозрачно передаёт новый адрес в `quinn::RecvMeta`.
+1. **Единый UDP-порт для Handshake и Data Plane:** Сервер слушает один UDP-сокет (`server.quic_bind_to`, по умолчанию `0.0.0.0:8443`). Демультиплексор в `MultiKeyAnetUdpSocket::poll_recv` за $O(1)$ отличает трафик активных QUIC-сессий по 4-байтному `nonce_prefix` (или RTP `SSRC`) от пакетов первичного рукопожатия ASTP (Phase I / Phase III) и прогревочных `STUN Binding Request`.
+2. **UDP Finalmask с автоопределением на сервере (`udp_mask`):** Режим задаётся только на клиенте (`none` / `xor` / `rtp_vp8` / `stun`). Сервер автоматически определяет режим каждой клиентской сессии (`ClientTransportInfo.detected_udp_mask`) и отвечает тем же форматом на хендшейке и Data Plane (100% обратная совместимость со старыми клиентами `none`).
+3. **Поддержка UDP-фрагментации хендшейка (`DatagramReassembler`):** Первые пакеты рукопожатия (до появления сессионного ключа) могут дробиться клиентом на $N$ независимых UDP-фрагментов со случайными точками разреза и наносекундным джиттером (`[stealth] frag_enabled = true`) и собираться на сервере даже при перестановке датаграмм в сети (работает как в `Plain`, так и внутри `STUN`-обёртки).
+4. **Zero-Copy дешифрация на месте (`unwrap_masked_datagram_in_place` / `unwrap_packet_in_place`):** Приём пакетов в `AnetUdpSocket` и `MultiKeyAnetUdpSocket` выполняется в стековом буфере без промежуточных аллокаций кучи, после чего чистый QUIC-пакет передаётся напрямую в слайс `IoSliceMut` движка `quinn`.
+5. **Адаптивный расчёт окон BDP, динамический MTU и BBR/Cubic:** Модуль `anet-common/src/quic_settings.rs` вычисляет окна управления потоком по формуле $\text{BDP} \times 2.5$, учитывает оверхед выбранной маски (`+38` / `+53` / `+58` Б) и синхронизирует потолок Downlink с сервером через RFC 9000 `max_udp_payload_size`.
+6. **Бесшовная миграция адреса (NAT Rebinding) и Port Hopping:** При естественной смене IP/порта клиента или принудительной ротации `src_port` (`port_hop_interval`, с опциональным `port_hop_ports` через DNAT) `AnetUdpSocket` держит старый сокет в 2-секундном drain-окне, а сервер бесшовно мигрирует сессию по `nonce_prefix` без разрыва QUIC и TUN.
 
 ---
 
@@ -32,50 +32,53 @@
 |        (QuicTransport / UDP)      |                         |  (MultiKeyAnetUdpSocket + Quinn Ep)   |
 +-----------------------------------+                         +---------------------------------------+
                   |                                                               |
-                  | 1. Bind UdpSocket (0.0.0.0:0)                                 |
-                  |    Wrap in UdpAuthChannel                                     |
+                  | 1. Bind UdpSocket (0.0.0.0:0 / [::]:0)                        |
+                  |    Wrap in UdpAuthChannel (with udp_mask)                     |
                   |                                                               |
                   | 2. ASTP Phase I: DhClientExchange                             |
                   |    (Obfuscated with HandshakeKey = SHA256(ServerPubKey))      |
                   |    Optional UDP Fragmentation: [idx: u8][total: u8][chunk...] |
+                  |    [rtp_vp8: STUN Binding Req 0x0001 | stun: STUN Data 0x0017]|
                   |-------------------------------------------------------------->|
-                  |                                                               | 3. DatagramReassembler::feed()
-                  |                                                               |    Verify Ed25519 signature,
-                  | 4. ASTP Phase II: DhServerExchange                            |    derive X25519 shared_key,
-                  |    (Server Ephemeral X25519 PubKey + Ed25519 Signature)       |    store TempDHInfo
-                  |<--------------------------------------------------------------|
+                  |                                                               | 3. Strip STUN (if any) & remember
+                  |                                                               |    HandshakeWireMode (tx_id)
+                  | 4. ASTP Phase II: DhServerExchange                            |    DatagramReassembler::feed()
+                  |    [echoes STUN Binding Resp 0x0101 / Data 0x0017 or Plain]   |    Verify Ed25519, derive X25519
+                  |<--------------------------------------------------------------|    shared_key, store TempDHInfo
                   |                                                               |
                   | 5. ASTP Phase III: EncryptedAuthRequest                       |
-                  |    (Double envelope: HandshakeCipher(SessionCipher(AuthReq))) |
+                  |    (Double envelope + optional STUN wrapper)                  |
                   |-------------------------------------------------------------->|
                   |                                                               | 6. AuthProvider::authenticate()
                   |                                                               |    Allocate VPN IP & 4B nonce_prefix
                   | 7. ASTP Phase IV: EncryptedAuthResponse                       |    Register in ClientRegistry
-                  |    (ip, netmask, gateway, mtu, nonce_prefix, quic_cert, SEID) |
+                  |    (ip, netmask, gateway, mtu, nonce_prefix, quic_cert, SEID) |    (detected_udp_mask = Unknown)
                   |<--------------------------------------------------------------|
                   |                                                               |
                   | 8. Wrap same UdpSocket into AnetUdpSocket                     |
-                  |    (cipher = ChaCha20Poly1305(shared_key), nonce_prefix)      |
+                  |    (ArcSwap<UdpSocket>, udp_mask, RtpClockState, server_addr) |
                   |                                                               |
                   | 9. Quinn Endpoint::connect(server_addr, SNI="alco")           |
+                  |    Client advertises RFC 9000 max_udp_payload_size(envelope)  |
                   |    TLS 1.3 pinned to dynamically received auth_response.cert  |
-                  |<=============================================================>| 10. MultiKeyAnetUdpSocket matches
-                  |                                                               |     raw_packet[0..4] == nonce_prefix,
-                  | 11. connection.open_bi() -> QuicDuplexStream                  |     unwraps in-place & feeds Quinn
+                  |<=============================================================>| 10. MultiKeyAnetUdpSocket auto-detects
+                  |                                                               |     mask (RTP SSRC / STUN / None / Xor),
+                  | 11. connection.open_bi() -> QuicDuplexStream                  |     latches detected_udp_mask, unwraps
+                  |     [optional background Port Hopping task]                   |     in-place & replies in same mask
                   |<=============================================================>|
                   |     [u16 BE length][IPv4/IPv6 Packet] (Coalesced up to 64 KB) |
 ```
 
 ---
 
-## 3. Структура пакетов на уровне сети (Wire Format)
+## 3. Структура пакетов на уровне сети (Wire Format) и `UDP Finalmask`
 
-### 3.1. Фрагментированный UDP-хендшейк (Phase I и Phase III)
+### 3.1. Фрагментированный UDP-хендшейк (Phase I–IV) и пробы узлов (`probe_quic`)
 В фазе аутентификации (`UdpAuthChannel::send` $\to$ `send_fragmented_datagrams` в `anet-common/src/handshake_fragmentation.rs`) каждое сообщение ASTP снабжается 2-байтным заголовком фрагментации:
 
 ```text
 +-----------------------------------------------------------------------+
-| L4: UDP Datagram (Client -> Server)                                   |
+| L4: UDP Datagram (Client -> Server, без STUN-обёртки)                 |
 +-------------------+-------------------+-------------------------------+
 | Frag Index (1 Б)  | Frag Total (1 Б)  | Срез пакета ASTP Handshake    |
 | u8 (0 .. total-1) | u8 (1 .. N)       | [Nonce (12 Б)][Ciphertext+Tag]|
@@ -84,15 +87,23 @@
 
 * Если `frag_enabled = false`, отправляется одна датаграмма с заголовком `[0x00, 0x01]`.
 * Если `frag_enabled = true`, пакет режется в случайных точках (`random_split_points` через `OsRng` без выравнивания по кратным границам) на число частей из диапазона `frag_chunks = "2..4"` (синтаксис `Xcore`, имеет приоритет над `frag_min_chunks..=frag_max_chunks`) с задержкой `min_jitter_ns..=max_jitter_ns` между отправками. *(Опция `tls_frag_enabled` / `tlshello` относится только к L4 TCP-рукопожатию в TLS-транспортах и на `quic` не влияет.)*
-* На сервере `MultiKeyAnetUdpSocket` хранит `DashMap<SocketAddr, (Instant, DatagramReassembler)>` с таймаутом самоочистки `QUIC_REASSEMBLY_TIMEOUT = 5s` (`anet-common/src/consts.rs`). Как только все части собраны (`parts.len() == total`) и суммарная длина $\ge \text{MIN\_HANDSHAKE\_LEN}$ (`78` байт), собранный буфер отправляется в асинхронный воркер `serve_udp_auth_layer`.
-* Ответы сервера (Phase II и Phase IV) отправляются одиночными UDP-датаграммами напрямую через `socket.send_to(&resp, remote_addr)`.
+* **STUN-обёртка хендшейка (`udp_mask = "rtp_vp8"` или `"stun"`):**
+  * В режиме `rtp_vp8` каждый фрагмент хендшейка (и пакеты зондирования `probe_quic` в `anet-common/src/probe_nodes.rs`) заворачивается в 20-байтный **`STUN Binding Request`** (`msg_type = 0x0001`, `msg_len = chunk.len()`, `Magic Cookie = 0x2112A442`, случайный 12-байтный `Transaction ID`).
+  * В режиме `stun` фрагмент заворачивается в 20-байтный **`STUN Data Indication`** (`msg_type = 0x0017`).
+  * Сервер (`MultiKeyAnetUdpSocket`) распознаёт Magic Cookie `0x2112A442`, снимает 20-байтный заголовок STUN, запоминает `HandshakeWireMode` (включая `tx_id` клиента) вместе с `DatagramReassembler` (`DashMap<SocketAddr, (Instant, DatagramReassembler, HandshakeWireMode)>`, таймаут самоочистки `QUIC_REASSEMBLY_TIMEOUT = 5s`).
+  * Воркер `serve_udp_auth_layer` отправляет ответы Phase II и Phase IV (а также ответы на `TransportProbeRequest`) через `wire_mode.wrap_response(&resp)`:
+    * для `Plain` — сырой ASTP-пакет;
+    * для `StunBinding(tx_id)` — валидный **`STUN Binding Success Response`** (`0x0101`) с эхом `tx_id` клиента (0 лишних RTT);
+    * для `StunData(tx_id)` — **`STUN Data Indication`** (`0x0017`) с тем же `tx_id`.
 
-### 3.2. Конверт данных (Data Plane — `AnetUdpSocket` $\leftrightarrow$ `MultiKeyAnetUdpSocket`)
-После завершения Phase IV все пакеты протокола QUIC упаковываются функцией `anet_common::transport::wrap_packet_slice`:
+### 3.2. Базовый конверт Data Plane (ASTP) и режимы `udp_mask`
+
+#### Проблема классического ASTP под ТСПУ
+В классическом режиме (`udp_mask = "none"`) каждая датаграмма Data Plane начинается с открытого 12-байтного `Nonce`:
 
 ```text
 +---------------------------------------------------------------------------------------------------+
-|                                        L4: UDP Datagram                                           |
+|                             L4: UDP Datagram (базовый ASTP, +38 Б)                                |
 +-----------------------------------+-----------------------------------------------+---------------+
 |            Nonce (12 Б)           |         Зашифрованный блок (ChaCha20)         | Poly1305 Tag  |
 +----------------+------------------+---------------+---------------+---------------+---------------+
@@ -102,17 +113,150 @@
 | <--------- Открытый ------------> | <------------- Зашифровано ChaCha20 --------> | <-- 16 байт ->|
 ```
 
-* **Суммарный оверхед конверта (`TRANSPORT_ENVELOPE_OVERHEAD`):**
-  $$\text{12 (Nonce)} + \text{8 (Seq)} + \text{2 (Payload Len)} + \text{16 (Poly1305 Tag)} = 38\text{ байт}$$
-* **Идентификация сессии на сервере:** Первые 4 байта датаграммы (`nonce[0..4]`) равны уникальному `nonce_prefix`, выданному клиенту в `AuthResponse`. Сервер за $O(1)$ извлекает `ClientTransportInfo` через `registry.get_by_prefix(&nonce_prefix)`, проверяет подлинность тега Poly1305 в `unwrap_packet_in_place` и отрезает выравнивающий паддинг по полю `QUIC Len (u16 BE)`.
-* **Защита от превышения MTU при паддинге:** Выравнивание размера датаграммы до шага `stealth.padding_step` выполняется только если итоговый размер не превышает `PADDING_MTU = 1450` байт:
-  ```rust
-  let total_len = transmit.contents.len() + TRANSPORT_ENVELOPE_OVERHEAD;
-  let padding = calculate_padding_needed(total_len, self.stealth_config.padding_step);
-  let safe_padding = if total_len + (padding as usize) > PADDING_MTU { 0 } else { padding };
-  ```
+* Первые **4 байта** (`nonce_prefix`) одинаковы в каждом пакете сессии в обе стороны.
+* Байты **`4..8`** представляют старшую половину `u64`: `80 00 00 00` от клиента (`CLIENT_SEQUENCE_START = 1 << 63`) и `00 00 00 00` от сервера (`SERVER_SEQUENCE_START = 0`), а байты **`8..12`** — монотонно растущий счётчик `00 00 00 00`, `00 00 00 01`, `00 00 00 02`...
+* Stateful-классификатор ТСПУ отслеживает UDP 5-tuple `(client_ip, client_port, server_ip, server_port, udp)`, помечает поток без заголовков STUN/RTP/DTLS/QUIC v1 и с константными 8 байтами в начале каждого пакета как *«Unknown Encrypted UDP Tunnel»* и включает двусторонний policer (token bucket / drop) на весь 5-tuple (просадка скорости и рост RTT под нагрузкой на Uplink и Downlink).
 
-### 3.3. Фрейминг IP-пакетов внутри QUIC Bi-Stream (`stream_framing.rs`)
+#### Сравнение режимов `udp_mask` (`none` | `xor` | `rtp_vp8` | `stun`)
+
+Настройка задаётся **исключительно на клиенте** (`[quic_transport] udp_mask = "..."`, `[[servers]] udp_mask = "..."` или query-параметр `dsn`: `quic://host:port?mask=rtp_vp8`). Сервер автоматически определяет режим по первым пакетам клиента и отвечает тем же форматом.
+
+| Режим `udp_mask` | Оверхед конверта | `envelope_limit` (при MTU 1450) | Что видит DPI / ТСПУ на проводе | Когда выбирать |
+| :--- | :---: | :---: | :--- | :--- |
+| **`none`** | **+38 Б** | `1412 Б` | Классический ASTP: открытые `[nonce_prefix(4B), 80/00 00 00 00, seq(4B)]` + шифротекст + Poly1305 tag. | Старые серверы, локальные/доверенные каналы без ТСПУ, максимальный MTU. **Под ТСПУ триггерит полисер.** |
+| **`xor`** | **+38 Б** | `1412 Б` | Тот же размер, что `none`, но байты `4..12` (`seq`) **динамически** XOR-ятся с `poly1305_tag[0..8]`. Пропадают нули и монотонный счётчик; статичным остаётся только 4-байтный `nonce_prefix` для $O(1)$ роутинга. | Нужен «чистый высокоэнтропийный шум» без потери MTU и без имитации конкретного протокола. Пробивает сигнатуры `00 00 00 00 + counter`, но **не попадает в белые списки ВКС**. |
+| **`rtp_vp8`** *(рекомендуемый)* | **+53 Б** *(+15 Б к ASTP)* | `1397 Б` | **Хендшейк (Phase I–IV):** завёрнут в валидный `STUN Binding Request / Success Response` (`Magic Cookie 0x2112A442`, 0 лишних RTT).<br>**Data Plane:** валидный 12-байтный **RTP** (`0x80 0x60`, PT=96, честный `seq++`, реалистичный 90 kHz `timestamp += delta_ms * 90`, `SSRC = nonce_prefix` — по RFC 3550 обязан быть константой в потоке!) + 3-байтный **VP8 Payload Descriptor** (`0x90 0x80 <pic_id_7bit>`) + динамическое маскирование `seq ^ tag[0..8]` внутри ASTP. | **Основной режим против шейпинга ТСПУ.** Поток с первого пакета выглядит как WebRTC/ICE видеозвонок (STUN $\to$ RTP VP8) и проходит по профилю ВКС без включения полисера. |
+| **`stun`** | **+58 Б** *(+20 Б к ASTP)* | `1392 Б` | **Все пакеты** (и хендшейк Phase I–IV, и весь Data Plane) завёрнуты в валидный 20-байтный заголовок `STUN Data Indication` (`0x0017`, `Magic Cookie 0x2112A442`, случайный 12-байтный `Transaction ID`) + динамическая маска `seq ^ tag[0..8]` внутри. | Запасной режим для корпоративных/мобильных сетей, где жёстко пропускают STUN/TURN, но фильтруют «голый» RTP без внешнего SDP. |
+
+#### Детали криптографии и автоопределения (`udp_finalmask.rs` + `MultiKeyAnetUdpSocket`)
+1. **Динамическая маска `seq` с нулевым оверхедом (`apply_seq_tag_xor`, режимы `xor`, `rtp_vp8`, `stun`):**
+   * Статичная маска от `shared_key` бесполезна (константные байты просто превращаются в другие константные байты).
+   * В `wrap_masked_datagram()` после штатного шифрования `ChaCha20-Poly1305` (дающего 16-байтный криптографически случайный `tag` в конце датаграммы) байты `4..12` ASTP-конверта на месте XOR-ятся с первыми 8 байтами тега:
+     $$\text{wire\_seq}[0..8] = \text{seq}[0..8] \oplus \text{poly1305\_tag}[0..8]$$
+   * На приёме в `unwrap_masked_datagram_in_place()` выполняется обратная симметричная операция до проверки AEAD (поддельный пакет не пройдёт верификацию Poly1305).
+2. **Порядок автоопределения на сервере (`MultiKeyAnetUdpSocket::poll_recv`):**
+   1. **RTP VP8 (`is_rtp_vp8_datagram`):** длина $\ge 53$ Б, `(raw[0] & 0xC0) == 0x80`, `(raw[1] & 0x7F) == 0x60`, `ssrc = raw[8..12]` найден в `ClientRegistry` $\to$ расшифровка в режиме `UdpMask::RtpVp8`, фиксация `detected_udp_mask = RtpVp8` (после успешной проверки AEAD).
+   2. **STUN (`parse_stun_packet`, `raw[4..8] == 0x2112A442`):**
+      * `0x0001` с 4-байтным payload (`nonce_prefix` из `ClientRegistry`) $\to$ прогревочный пакет Port Hopping: `touch_client` + немедленный ответ 20-байтным `STUN Binding Success Response (0x0101)` (без преждевременного вытеснения старого адреса из `clients_by_addr`).
+      * `0x0017` с payload $\ge 38$ Б и `payload[0..4]` в `ClientRegistry` $\to$ расшифровка в режиме `UdpMask::Stun`, фиксация `detected_udp_mask = Stun`.
+      * Иначе $\to$ STUN-обёрнутый хендшейк (Phase I/III или `TransportProbeRequest`) в `DatagramReassembler` с сохранением `HandshakeWireMode`.
+   3. **Raw ASTP (`None` / `Xor`):** длина $\ge 38$ Б и `raw[0..4]` найден в `ClientRegistry`:
+      * Если `detected_udp_mask` уже зафиксирован (`None` или `Xor`) — прямая расшифровка на месте (0 копий).
+      * На первом пакете (`Unknown`) проверяется `None` на временной копии; при несовпадении тега — `Xor` на исходном буфере; успешный режим фиксируется в `detected_udp_mask`.
+   4. **Plain Handshake:** всё остальное передаётся в `DatagramReassembler` с `HandshakeWireMode::Plain`.
+3. **Защита от превышения MTU при паддинге:**
+   ```rust
+   let total_len = transmit.contents.len() + mask.total_overhead(); // 38 / 53 / 58 Б
+   let padding = calculate_padding_needed(total_len, self.stealth_config.padding_step);
+   let safe_padding = if total_len + usize::from(padding) > PADDING_MTU { 0 } else { padding };
+   ```
+
+---
+
+### 3.3. Диагностика режимов в `tcpdump` (шпаргалка для живых тестов и ИИ-анализа)
+
+Во всех BPF-фильтрах ниже учтено, что заголовок UDP занимает **8 байт (`udp[0..8]`)**, поэтому первый байт полезной нагрузки UDP находится по смещению **`udp[8]`**. Замените `<PORT>` на порт QUIC-сервера (например `8443` или `4519`) и `<SERVER_IP>` на IP ноды.
+
+#### 1) Режим `udp_mask = "none"` (классический ASTP)
+* **Команда захвата (первые 10 пакетов с hex-дампом):**
+  ```bash
+  sudo tcpdump -nn -i any -X -c 10 "udp port <PORT>"
+  ```
+* **Что искать в hex-дампе UDP payload (начиная с `udp[8]`):**
+  * **Байты `0..4` (`udp[8:4]`):** одинаковый 4-байтный `nonce_prefix` в каждом пакете C2S и S2C (например, `a1b2 c3d4`).
+  * **Байты `4..8` (`udp[12:4]`):** статический маркер направления — **`8000 0000`** от клиента (`CLIENT_SEQUENCE_START = 1 << 63`) и **`0000 0000`** от сервера (`SERVER_SEQUENCE_START = 0`).
+  * **Байты `8..12` (`udp[16:4]`):** монотонный счётчик `0000 0000`, `0000 0001`, `0000 0002`...
+  * **Быстрая проверка фильтром (должно матчить Data Plane `none`):**
+    ```bash
+    sudo tcpdump -nn -i any -c 6 "udp port <PORT> and (udp[12:4] == 0x80000000 or udp[12:4] == 0x00000000)"
+    ```
+  * **Пример ожидаемого начала UDP payload:**
+    ```text
+    C -> S: a1b2 c3d4 8000 0000 0000 0001 <шифротекст...> <16B tag>
+    S -> C: a1b2 c3d4 0000 0000 0000 0001 <шифротекст...> <16B tag>
+    ```
+
+#### 2) Режим `udp_mask = "xor"` (динамический XOR счётчика с Poly1305 tag)
+* **Команда захвата:**
+  ```bash
+  sudo tcpdump -nn -i any -X -c 10 "udp port <PORT>"
+  ```
+* **Что искать (критерии корректности):**
+  * **Байты `0..4` (`udp[8:4]`):** константный 4-байтный `nonce_prefix` сессии (одинаковый на C2S и S2C).
+  * **Байты `4..12` (`udp[12:8]`):** **НЕ нули и НЕ монотонный счётчик** — полностью случайные 8 байт на каждом пакете (`seq ^ tag[0..8]`).
+  * **Негативный тест (НЕ должно поймать ни одного пакета Data Plane):**
+    ```bash
+    sudo tcpdump -nn -i any -c 5 "udp port <PORT> and (udp[12:4] == 0x80000000 or udp[12:4] == 0x00000000)"
+    ```
+  * **Пример ожидаемого начала UDP payload:**
+    ```text
+    pkt #1 C -> S: a1b2 c3d4 7f31 9c0e 42a8 11d5 <шифротекст...> <tag[0..8]=ff319c0e42a811d4...>
+    pkt #2 C -> S: a1b2 c3d4 c409 e17b 88f0 3a92 <шифротекст...> <tag[0..8]=4409e17b88f03a90...>
+    ```
+    *(Проверка вручную: `0x7f319c0e42a811d5 ^ 0xff319c0e42a811d4 == 0x8000000000000001` — бит 63=1, `seq=1`!)*
+
+#### 3) Режим `udp_mask = "rtp_vp8"` (STUN хендшейк + RTP VP8 Data Plane)
+* **Шаг A — проверить STUN-хендшейк (Phase I–IV и `probe_quic`):**
+  ```bash
+  sudo tcpdump -nn -i any -X -c 6 "udp port <PORT> and udp[12:4] == 0x2112a442"
+  ```
+  * **Что искать:**
+    * От клиента (`C -> S`): `0001 <len:2B> 2112 a442 <12B tx_id> 0001 <ASTP handshake...>` (`0001` = `STUN Binding Request`).
+    * От сервера (`S -> C`): `0101 <len:2B> 2112 a442 <тот же 12B tx_id> <ASTP response...>` (`0101` = `STUN Binding Success Response`).
+    * Если в `tcpdump` виден `0001` от клиента, а ответ сервера приходит БЕЗ `2112 a442` — на сервере ещё старая сборка `anet-server`.
+* **Шаг B — проверить Data Plane (RTP v2 PT=96 + 3-байтный VP8 Payload Descriptor):**
+  ```bash
+  sudo tcpdump -nn -i any -X -c 10 "udp port <PORT> and udp[8:2] == 0x8060 and udp[20:2] == 0x9080"
+  ```
+  * **Что искать в hex-дампе UDP payload (должно совпадать в ОБЕ стороны C2S и S2C):**
+    * `udp[8:2]` = **`8060`** (RTP v2, PT=96 VP8).
+    * `udp[10:2]` = RTP `seq` (растёт на `+1` на каждом пакете в данном направлении: `e310`, `e311`, `e312`...).
+    * `udp[12:4]` = RTP `timestamp` (плавно растёт со скоростью ~90 тиков/мс).
+    * `udp[16:4]` = RTP `SSRC` (равен 4-байтному `nonce_prefix`, одинаковый на C2S и S2C).
+    * `udp[20:3]` = **`9080 <00..7f>`** (3-байтный VP8 Payload Descriptor, старший бит 3-го байта всегда `0`).
+    * `udp[23:4]` = тот же `nonce_prefix`, далее `udp[27:8]` = динамически замаскированный `seq ^ tag[0..8]` (не нули).
+  * **Пример ожидаемого начала UDP payload:**
+    ```text
+    C -> S: 8060 e310 1a2b 3c4d a1b2 c3d4 9080 15 a1b2 c3d4 7f31 9c0e 42a8 11d5 <...>
+            ^^^^ ^^^^ ^^^^^^^^^ ^^^^^^^^^ ^^^^^^^ ^^^^^^^^^ ^^^^^^^^^^^^^^^^^^^
+            RTP  seq  90kHz ts  SSRC=pref VP8(3B) prefix    seq ^ tag[0..8]
+    ```
+  * **Контроль размера пакета:** длина UDP payload (поле `length` в выводе `tcpdump`) **не должна превышать `1450`** байт (`max_mtu` QUIC ограничен `1397` + `53` = `1450`), IP-фрагментов (`frag`) быть не должно.
+
+#### 4) Режим `udp_mask = "stun"` (STUN Data Indication на всех пакетах)
+* **Команда захвата (и хендшейк, и Data Plane должны подходить под один фильтр):**
+  ```bash
+  sudo tcpdump -nn -i any -X -c 10 "udp port <PORT> and udp[8:2] == 0x0017 and udp[12:4] == 0x2112a442"
+  ```
+* **Что искать:**
+  * Каждый пакет в обе стороны начинается с `0017 <len:2B> 2112 a442 <12B случайный tx_id>`.
+  * На Data Plane `udp[28:4]` = `nonce_prefix`, `udp[32:8]` = `seq ^ tag[0..8]` (случайные байты, не нули).
+  * Длина UDP payload $\le 1450$ Б (`envelope_limit = 1392` + `58` = `1450`).
+  * **Пример ожидаемого начала UDP payload:**
+    ```text
+    C -> S: 0017 0566 2112 a442 <12B random tx_id> a1b2 c3d4 9e41 0c77 2b1a 55f8 <...>
+            ^^^^ ^^^^ ^^^^^^^^^ ^^^^^^^^^^^^^^^^^^ ^^^^^^^^^ ^^^^^^^^^^^^^^^^^^^
+            Data len  MagicCook Transaction ID     prefix    seq ^ tag[0..8]
+    ```
+
+#### 5) Проверка `Port Hopping` (смена `src_port` и опционального `dst_port`)
+* **Команда захвата (фильтр по IP сервера, без привязки к одному порту, чтобы видеть и прыжки `dst_port`):**
+  ```bash
+  sudo tcpdump -nn -i any -X "udp and host <SERVER_IP>"
+  ```
+* **Что искать в момент срабатывания таймера `port_hop_interval` (в логе клиента: `[QUIC] Port hop complete: local ... -> remote ...`):**
+  1. Исходящие пакеты клиента переключаются на **новый локальный `src_port`** (например, `51234` $\to$ `60412`), а при заданном `port_hop_ports` — и на новый `dst_port` сервера.
+  2. В режиме `rtp_vp8` **самым первым** по новому 5-tuple проходит короткая пара STUN-прогрева (фильтр `udp and host <SERVER_IP> and udp[12:4] == 0x2112a442 and (udp[10:2] == 0x0004 or udp[10:2] == 0x0000)`):
+     ```text
+     C(new_port) -> S: 0001 0004 2112 a442 <12B tx_id> a1b2 c3d4   (24 Б UDP payload: STUN Binding Req + nonce_prefix)
+     S -> C(new_port): 0101 0000 2112 a442 <тот же tx_id>           (20 Б UDP payload: STUN Binding Success Resp)
+     ```
+  3. Сразу после первого `RTP`/`STUN`/`ASTP`-пакета с `new_port` сервер переводит весь Downlink на `new_port` (в логе сервера: `[Registry] Client <IP> roamed from <old> to <new>`).
+  4. **Признак проблемы, если что-то пошло не так:** если после хопа идут `ICMP port unreachable` на старый порт — не сработал 2-секундный drain; если после хопа на сервере сыпятся `no session for <old_addr>` — сервер потерял `old_addr` раньше миграции QUIC; если при `port_hop_ports` нет ответов — на сервере отсутствует правило `iptables`/`nftables` REDIRECT.
+
+---
+
+### 3.4. Фрейминг IP-пакетов внутри QUIC Bi-Stream (`stream_framing.rs`)
 После установки QUIC-соединения клиент открывает один долгоживущий двунаправленный поток (`connection.open_bi()`), внутри которого передаются L3 IP-пакеты с 2-байтным префиксом длины:
 
 ```text
@@ -127,7 +271,7 @@
 
 ---
 
-## 4. Тонкая настройка QUIC, BDP и MTU (`quic_settings.rs`)
+## 4. Тонкая настройка QUIC, BDP, MTU и `Port Hopping` (`quic_settings.rs`, `socket.rs`)
 
 ### 4.1. Автоматический расчёт окон потока по BDP (Bandwidth-Delay Product)
 Поскольку весь туннельный трафик мультиплексируется в один двунаправленный QUIC-стрим, окно уровня стрима (`stream_receive_window`) по умолчанию приравнивается к окну всего соединения (`receive_window`), чтобы не ограничивать скорость скачивания:
@@ -147,17 +291,42 @@ config.enable_segmentation_offload(false);
 ```
 **Причина:** Каждый UDP-пакет шифруется в `AnetUdpSocket::try_send` со своим уникальным `sequence` (nonce) и тегом Poly1305. Если бы `quinn` склеивал несколько QUIC-пакетов в один GSO супер-сегмент, криптографический адаптер зашифровал бы их как единую датаграмму, нарушив границы пакетов при расшифровке.
 
-### 4.3. Согласование MTU и PMTUD
-Чтобы зашифрованный конверт (`+38` байт) гарантированно помещался в `PADDING_MTU = 1450` без IP-фрагментации во внешней сети:
-* Верхний потолок для QUIC (`envelope_limit`) рассчитывается как:
-  $$\text{envelope\_limit} = 1450 - 38 = 1412\text{ байт}$$
-* `initial_mtu = mtu.min(1412).max(1200)`.
-* Верхняя граница Path MTU Discovery (`MtuDiscoveryConfig::upper_bound`) ограничивается `cfg.max_mtu.min(1412).max(initial_mtu)`.
+### 4.3. Согласование MTU и PMTUD с учётом `udp_mask`
+Чтобы зашифрованный конверт (`+38` Б для `none`/`xor`, `+53` Б для `rtp_vp8`, `+58` Б для `stun`) гарантированно помещался в `PADDING_MTU = 1450` без IP-фрагментации во внешней сети:
+* Верхний потолок для QUIC (`envelope_limit`) рассчитывается динамически от выбранного `udp_mask`:
+  $$\text{envelope\_limit} = 1450 - \text{udp\_mask.total\_overhead()} \in \{1412,\; 1397,\; 1392\}\text{ байт}$$
+* `initial_mtu = mtu.min(envelope_limit).max(1200)`.
+* Верхняя граница Path MTU Discovery (`MtuDiscoveryConfig::upper_bound`) ограничивается `cfg.max_mtu.min(envelope_limit).max(initial_mtu)`.
+* На клиенте `EndpointConfig::max_udp_payload_size(envelope_limit)` передаётся серверу в QUIC Transport Parameters (RFC 9000), поэтому сервер автоматически ограничивает размер Downlink-пакетов под маску каждого конкретного клиента без изменения `server.toml`.
 
 ### 4.4. Защита от вымывания NAT на клиенте
-В `anet-client-core/src/transport/quic.rs` клиент принудительно корректирует таймауты перед сборкой `TransportConfig`:
-* `keep_alive_interval_seconds` зажимается сверху пределом **$\le 10$ секунд** (по умолчанию **7 секунд**), чтобы NAT-таблицы домашних роутеров и мобильных операторов (CGNAT) не закрывали UDP-трансляцию при простое.
-* `idle_timeout_seconds` гарантированно устанавливается **$\ge 60$ секунд**, чтобы кратковременный сетевой джиттер или потеря 1–2 пингов не приводили к обрыву сессии.
+В `anet-client-core/src/transport/quic.rs` клиент задаёт дефолты таймаутов перед сборкой `TransportConfig`, если пользователь не переопределил их явно:
+* `keep_alive_interval_seconds` — по умолчанию **7 секунд**, чтобы NAT-таблицы домашних роутеров и мобильных операторов (CGNAT) не закрывали UDP-трансляцию при простое.
+* `idle_timeout_seconds` — по умолчанию **60 секунд**, чтобы кратковременный сетевой джиттер или потеря 1–2 пингов не приводили к обрыву сессии.
+
+### 4.5. Принудительная ротация UDP 5-tuple (`Port Hopping`)
+Поскольку сервер поддерживает бесшовный NAT Rebinding по 4-байтному `nonce_prefix` (`registry.update_client_addr`), клиент периодически меняет UDP 5-tuple без разрыва `quinn`-соединения и без сброса `TUN`:
+
+1. **Базовый режим — прыжок клиентским `src_port` (`port_hop_interval = "120..300"`):**
+   * **Не требует никаких изменений на сервере и не требует `iptables`!** Сервер продолжает слушать свой единственный `quic_bind_to`.
+   * Каждый клиент самостоятельно выбирает случайный интервал из диапазона `port_hop_interval` (формат `"min..max"` в секундах, нижний защитный предел `5` с; `"0"` или `""` отключают).
+   * В момент хопа (`AnetUdpSocket::perform_port_hop`):
+     * Открывается новый локальный `UdpSocket` на случайном `src_port` (`0.0.0.0:0` или `[::]:0`) с тюнингом буферов `SO_RCVBUF`/`SO_SNDBUF` (4 МиБ) и атомарно подменяется в `ArcSwap<UdpSocket>` (`AnetUdpPoller` автоматически опрашивает новый сокет).
+     * Старый локальный сокет переводится в `ArcSwapOption<DrainingSocket>` на **2 секунды**, чтобы все пакеты в полёте дошли до `quinn` и BBR не сбросил окно.
+     * Сохраняемый `recv_waker` будит драйвер `quinn`, если соединение находилось в idle-состоянии на старом сокете.
+     * В режиме `udp_mask = "rtp_vp8"` первым пакетом по новому 5-tuple улетает короткий `STUN Binding Request` с 4-байтным `nonce_prefix` клиента (сервер отвечает 20-байтным `STUN Binding Success Response`, не сбрасывая преждевременно `old_addr` в `clients_by_addr` до прихода первого реального QUIC-пакета с нового порта).
+   * Фоновая задача Port Hopping завершается автоматически по `connection.closed()` и через `ConnectionResult.shutdown_hook`.
+2. **Расширенный опциональный режим — прыжок ещё и серверным `dst_port` (`port_hop_ports = "20000..30000"`):**
+   * Если провайдер вешает ограничение не на 5-tuple, а на сам серверный порт, клиент при каждом хопе дополнительно выбирает случайный целевой порт из `port_hop_ports`.
+   * **Прозрачность для `quinn`:** `AnetUdpSocket::try_send` подменяет `destination.port` на `active_dst_port`, а `poll_recv` возвращает в `RecvMeta.addr` исходный `initial_server_addr`.
+   * **На сервере код `anet-server` не меняется** — достаточно одного правила DNAT/REDIRECT (если `port_hop_ports = ""`, правило не нужно):
+     ```bash
+     # iptables (Linux сервер, проброс диапазона 20000..30000 на локальный порт QUIC 8443):
+     iptables -t nat -A PREROUTING -p udp --dport 20000:30000 -j REDIRECT --to-ports 8443
+
+     # nftables (альтернатива):
+     nft add rule ip nat prerouting udp dport 20000-30000 redirect to :8443
+     ```
 
 ---
 
@@ -171,42 +340,65 @@ config.enable_segmentation_offload(false);
 
 ### 5.2. Неблокирующий Backpressure, лимит конкурентных рукопожатий и вытеснение старых `writer_task` (`servers/quic.rs`)
 1. **Ограничение числа параллельных рукопожатий (`QUIC_HANDSHAKE_CONCURRENCY_LIMIT = 128`):**
-   * В `serve_udp_auth_layer` и в цикле `endpoint.accept().await` используется `Semaphore::new(QUIC_HANDSHAKE_CONCURRENCY_LIMIT)` (`try_acquire_owned()`), защищающий сервер от исчерпания памяти и CPU при всплесках одновременных подключений или UDP-флуде.
-2. **Мгновенная отмена устаревшего `writer_task` при переподключении (`active_writers: DashMap<IpAddr, AbortHandle>`):**
-   * При открытии нового двунаправленного QUIC-стрима для уже выделенного туннельного `assigned_ip` сервер сохраняет `AbortHandle` новой задачи `writer_task` в `active_writers.insert(assigned_ip, writer_abort.clone())` и немедленно вызывает `old_abort.abort()` для предыдущей задачи записи этого же IP. По завершении сессии запись удаляется атомарно через `active_writers.remove_if(&assigned_ip, |_, h| h.id() == writer_abort.id())`. Это полностью исключает ситуацию, когда старая задача `bridge_with_jitter` перехватывает пакеты у нового соединения до срабатывания QUIC idle timeout.
+   * В `serve_udp_auth_layer` используется `Semaphore::new(QUIC_HANDSHAKE_CONCURRENCY_LIMIT)` (`try_acquire_owned()`), защищающий сервер от исчерпания памяти и CPU при всплесках одновременных подключений или UDP-флуде.
+2. **Мгновенная отмена устаревшего `writer_task` при переподключении (`downlink_tasks: DashMap<String, (String, AbortHandle)>`):**
+   * При открытии нового двунаправленного QUIC-стрима для уже выделенного туннельного `assigned_ip` сервер немедленно вызывает `old_handle.abort()` для предыдущей задачи записи этого же IP. По завершении сессии запись удаляется атомарно через `remove_if` с проверкой `session_id`.
 3. **Неблокирующая запись в TUN (`try_send`):**
-   * В задаче чтения потока от клиента (`reader_task` в `anet-server/src/servers/quic.rs`) запись в очередь TUN-интерфейса выполняется через **`t_tx.try_send(pkt)`**. Если очередь `client_pkt_tx` (`CHANNEL_BUFFER_SIZE = 4096`) заполнена, сервер **отбрасывает** пакет с предупреждением `[QUIC] TUN queue full, dropping uplink packet`, не приостанавливая чтение из QUIC-стрима. Это предотвращает раздувание буферов (Bufferbloat) и позволяет алгоритму BBR внутри туннеля вовремя отреагировать на потерю пакета.
+   * В задаче чтения потока от клиента (`reader_task` в `anet-server/src/servers/quic.rs`) запись в очередь TUN-интерфейса выполняется через **`t_tx.try_send(pkt)`**. Если очередь `CHANNEL_BUFFER_SIZE = 4096` заполнена, сервер **отбрасывает** пакет с предупреждением `[QUIC] TUN queue full, dropping uplink packet`, не приостанавливая чтение из QUIC-стрима и предотвращая Bufferbloat.
 
 ---
 
 ## 6. Конфигурация
 
 ### 6.1. Настройка клиента (`client.toml`)
+Параметры `udp_mask`, `port_hop_interval` и `port_hop_ports` можно задавать на трёх уровнях (в порядке возрастания приоритета):
+1. Глобально в `[quic_transport]`;
+2. Точечно для ноды в `[[servers]]`;
+3. Через query-параметры в `dsn`: `quic://vpn.example.com:8443?mask=rtp_vp8&hop_interval=120..300&hop_ports=20000..30000`.
+
 ```toml
 [[servers]]
 name = "Frankfurt QUIC"
-dsn = "quic://vpn.example.com:8443" # Если порт не указан (quic://host), по умолчанию используется 443
+# Порт по умолчанию (если не указан в quic://host): 443
+# Можно переопределять параметры прямо в DSN: ?mask=rtp_vp8&hop_interval=120..300&hop_ports=20000..30000
+dsn = "quic://vpn.example.com:8443"
 timeout_secs = 10
 server_pub_key = "<BASE64_ED25519_PUBLIC_KEY>" # Опциональное переопределение глобального ключа
+# udp_mask = "rtp_vp8"                          # Опциональное переопределение [quic_transport].udp_mask
+# port_hop_interval = "120..300"                # Опциональное переопределение интервала Port Hopping
+# port_hop_ports = ""                           # Опциональное переопределение диапазона dst_port
 
 [quic_transport]
 algorithm = "bbr"                   # "bbr" (по умолчанию) или "cubic"
 expected_rtt_ms = 60
 bandwidth_down_mbps = 200
 bandwidth_up_mbps = 100
-max_mtu = 1500                      # Автоматически зажимается до 1412 байт под крипто-конверт
-keep_alive_interval_seconds = 7     # На клиенте ограничивается <= 10 сек
-idle_timeout_seconds = 60           # На клиенте ограничивается >= 60 сек
+max_mtu = 1400                      # Автоматически зажимается до 1412 / 1397 / 1392 Б под выбранный udp_mask
+keep_alive_interval_seconds = 7     # По умолчанию на клиенте 7 сек (защита от NAT timeout)
+idle_timeout_seconds = 60
+
+# Режим маскировки UDP-заголовка (настраивается только на клиенте, сервер определяет автоматически):
+#   "none"    — классический ASTP (+38 Б, max MTU 1412 Б; статичные первые 8 байт, под ТСПУ триггерит полисер)
+#   "xor"     — динамический XOR счётчика с тегом Poly1305 (+38 Б, чистый шум, без мимикрии под ВКС)
+#   "rtp_vp8" — [рекомендуемый] STUN на хендшейке + RTP VP8 на Data Plane (+53 Б, профиль WebRTC/ВКС)
+#   "stun"    — все пакеты в STUN Data Indication (+58 Б, для сетей с жёстким белым списком STUN/TURN)
+udp_mask = "rtp_vp8"
+
+# Принудительная ротация UDP 5-tuple (Port Hopping):
+port_hop_interval = "120..300"      # Интервал смены клиентского src_port в сек ("0" или "" — отключить)
+port_hop_ports = ""                 # Опциональный диапазон dst_port сервера (напр. "20000..30000" при DNAT)
 
 [stealth]
-padding_step = 64                   # Выравнивание размера UDP-датаграмм (до 1450 байт)
+padding_step = 64                   # Выравнивание размера UDP-датаграмм (до 1450 байт с учётом маски)
 min_jitter_ns = 0
 max_jitter_ns = 0
-frag_enabled = true                 # Старая ASTP-фрагментация UDP-датаграмм хендшейка (Phase I / Phase III)
+frag_enabled = false                # ASTP-фрагментация UDP-датаграмм хендшейка (Phase I / Phase III)
 frag_chunks = "2..4"                # Диапазон числа чанков в стиле Xcore (приоритет над min/max)
 frag_min_chunks = 2
 frag_max_chunks = 4
 ```
+
+> **Примечание о зондировании нод (`probe_quic`):** `anet-common/src/probe_nodes.rs` автоматически читает `udp_mask` из `[quic_transport]`, `[[servers]]` и `?mask=...` в `dsn` и оборачивает проверочные пакеты `TransportProbeRequest` / `DhClientExchange` в `STUN` для режимов `rtp_vp8` и `stun`.
 
 ### 6.2. Настройка сервера (`server.toml`)
 ```toml
@@ -230,7 +422,7 @@ algorithm = "bbr"
 expected_rtt_ms = 60
 bandwidth_down_mbps = 200
 bandwidth_up_mbps = 100
-max_mtu = 1500
+max_mtu = 1400
 keep_alive_interval_seconds = 20
 idle_timeout_seconds = 3600
 
@@ -240,101 +432,6 @@ min_jitter_ns = 0
 max_jitter_ns = 0
 ```
 
-> **Примечание о сертификате `quic_cert`:** Клиент **не использует** системные корневые УЦ при проверке TLS внутри QUIC. Сервер передаёт свой PEM-сертификат `quic_cert` внутри зашифрованного и аутентифицированного ответа `AuthResponse` (Phase IV), а клиент добавляет ровно этот сертификат в изолированный `rustls::RootCertStore` и подключается с фиксированным SNI `"alco"`.
-
----
-
-## 7. Архитектурное ТЗ: обход двустороннего шейпинга ТСПУ (`UDP Finalmask` + `Port Hopping`)
-
-> **Статус:** Согласованное архитектурное ТЗ для следующей итерации реализации.
-
-### 7.1. Причина просадки скорости как на выгрузку (Uplink), так и на скачивание (Downlink)
-По результатам замеров на российских провайдерах наблюдается симметричное срабатывание полисера ТСПУ на транспорте `QUIC` (`~64 Mbps` Downlink / `~65 Mbps` Uplink с ростом подгрузочного RTT до `313 ms`), тогда как транспорт `WRTC VIDEO` на том же канале выдаёт полную скорость (`~83.5 Mbps` / `~80.7 Mbps`, RTT `93 ms`).
-
-Причина кроется в структуре заголовка датаграммы `AnetUdpSocket` (`anet-client-core/src/socket.rs`) и `MultiKeyAnetUdpSocket` (`anet-server/src/multikey_udp_socket.rs`):
-1. **Открытый статический паттерн первых 12 байт (`Nonce`) в обе стороны:**
-   * Каждая датаграмма начинается с `nonce[0..12] = [nonce_prefix(4B), 0x00, 0x00, 0x00, 0x00, seq(u32 BE)]`.
-   * Первые **4 байта** (`nonce_prefix`) абсолютно одинаковы в каждом пакете сессии **как от клиента к серверу, так и от сервера к клиенту**.
-   * Байты **`4..8`** всегда равны нулям (`00 00 00 00`), а байты **`8..12`** — монотонно растущий счётчик `00 00 00 01`, `00 00 00 02`...
-2. **Stateful-классификация 5-tuple потока на ТСПУ:**
-   * Классификатор ТСПУ отслеживает UDP-поток в обоих направлениях по 5-tuple `(client_ip, client_port, server_ip, server_port, udp)`.
-   * Неизвестный высокоинтенсивный UDP-протокол без заголовков STUN/RTP/DTLS/QUIC v1 и с константными 8 байтами в начале каждого пакета попадает под эвристику *«Unknown Encrypted UDP Tunnel / Custom WireGuard-like»*.
-   * Как только поток помечен классификатором, аппаратный policer ТСПУ режет полосу (применяет искусственный packet drop / token bucket) **на весь 5-tuple в обе стороны** (и на `Uplink`, и на `Downlink`).
-
-### 7.2. Режимы `udp_mask` (`none` | `xor` | `rtp_vp8` | `stun`): конкретная разница и формат на проводе
-
-Настройка задаётся **исключительно на клиенте** (`[quic_transport] udp_mask = "..."` / `[[servers]] udp_mask = "..."` или query-параметр `dsn`: `quic://host:port?mask=rtp_vp8`). Сервер (`MultiKeyAnetUdpSocket`) автоматически определяет режим по первым пакетам клиента и отвечает тем же форматом (полная обратная совместимость со старыми клиентами).
-
-| Режим `udp_mask` | Оверхед конверта | `envelope_limit` (при MTU 1450) | Что видит DPI / ТСПУ на проводе | Когда выбирать |
-| :--- | :---: | :---: | :--- | :--- |
-| **`none`** | **+38 Б** | `1412 Б` | Классический ASTP: открытые `[nonce_prefix(4B), 0,0,0,0, seq(4B)]` + шифротекст + Poly1305 tag. | Старые серверы, локальные/доверенные каналы без ТСПУ, максимальный MTU. **Под ТСПУ триггерит полисер.** |
-| **`xor`** | **+38 Б** | `1412 Б` | Тот же размер, что `none`, но байты `4..12` (`seq`) **динамически** XOR-ятся с `poly1305_tag[0..8]` (а не статичной маской!). Пропадают нули `00 00 00 00` и монотонный счётчик; статичным остаётся только 4-байтный `nonce_prefix` для $O(1)$ роутинга. | Нужен «чистый высокоэнтропийный шум» без потери MTU и без имитации конкретного протокола. Пробивает сигнатуры `00 00 00 00 + counter`, но **не попадает в белые списки ВКС**. |
-| **`rtp_vp8`** *(рекомендуемый)* | **+53 Б** *(+15 Б к ASTP)* | `1397 Б` | **Хендшейк (Phase I–IV):** завёрнут в валидный `STUN Binding Request / Success Response` (`Magic Cookie 0x2112A442`, 0 лишних RTT).<br>**Data Plane:** валидный 12-байтный заголовок **RTP** (`0x80 0x60`, PT=96, честный `seq++`, реалистичный 90 kHz `timestamp += delta_ms * 90`, `SSRC = nonce_prefix` — по RFC 3550 обязан быть константой в потоке!) + 3-байтный **VP8 Payload Descriptor** + динамическое маскирование `seq ^ tag[0..8]` внутри ASTP. | **Основной режим против шейпинга ТСПУ.** Поток с первого пакета выглядит как WebRTC/ICE видеозвонок (STUN → RTP VP8) и проходит по профилю ВКС без включения полисера. |
-| **`stun`** | **+58 Б** *(+20 Б к ASTP)* | `1392 Б` | **Все пакеты** (и хендшейк Phase I–IV, и весь Data Plane) завёрнуты в валидный 20-байтный заголовок `STUN Data Indication` с `Magic Cookie 0x2112A442` и динамической маской `seq ^ tag[0..8]` внутри. | Запасной режим для корпоративных/мобильных сетей, где жёстко пропускают STUN/TURN, но фильтруют «голый» RTP без внешнего SDP. |
-
-#### Детали криптографического и протокольного оформления режимов:
-1. **Динамическая маска `seq` с нулевым оверхедом (используется в `xor`, `rtp_vp8`, `stun`):**
-   * *Почему нельзя XOR-ить на константную маску от `shared_key`:* при константной маске первые 8 байт `[nonce_prefix, 0, 0, 0, 0]` просто превращаются в другие 8 константных байт в каждом пакете сессии — классификатор инвариантного префикса всё равно это видит.
-   * *Реализация:* сначала выполняется штатное шифрование `ChaCha20-Poly1305` с получением 16-байтного `tag` в конце датаграммы, после чего байты `4..12` (`seq`) на месте XOR-ятся с `tag[0..8]`:
-     `wire_seq[0..8] = seq[0..8] ^ poly1305_tag[0..8]`.
-   * Поскольку тег Poly1305 криптографически случаен на каждом пакете, счётчик и нули исчезают за 1 операцию XOR без лишних хешей и оверхеда. На приёме сервер до проверки AEAD снимает маску `seq = wire_seq ^ wire_tag[0..8]`, восстанавливает `nonce` и проверяет тег (поддельный пакет не пройдёт аутентификацию).
-2. **Автоматическое определение режима на сервере (`MultiKeyAnetUdpSocket`):**
-   * В `ClientTransportInfo` добавляется атомарное поле `detected_udp_mask: AtomicU8`.
-   * При приёме пакета Data Plane в `MultiKeyAnetUdpSocket::poll_recv`:
-     * `raw[0..2] == [0x80, 0x60]` (или `raw[0] & 0xC0 == 0x80`) и `ssrc = raw[8..12]` совпадает с `nonce_prefix` в `ClientRegistry` → `UdpMask::RtpVp8` (сервер снимает RTP+VP8 шапку и автоматически оборачивает все Downlink-пакеты этой сессии в `RTP VP8` со своим `seq++` и 90 kHz `timestamp`).
-     * `raw[4..8] == [0x21, 0x12, 0xA4, 0x42]` (STUN Magic Cookie) → снятие 20-байтной STUN-шапки (если внутри `nonce_prefix` из `ClientRegistry` → `UdpMask::Stun`, иначе передача в `DatagramReassembler` как обёрнутый STUN-хендшейк Phase I/III и ответ сервера в `STUN Binding Success Response`).
-     * `raw[0..4]` совпал с `nonce_prefix` напрямую → проверка сначала с обычным `seq` (`UdpMask::None`), при несовпадении тега — попытка снятия маски `seq ^ tag[0..8]` (`UdpMask::Xor`), с запоминанием режима в `detected_udp_mask` (чтобы не делать двойную проверку на следующих пакетах).
-3. **Учёт увеличенного оверхеда в `quic_settings.rs`:**
-   * `envelope_limit` рассчитывается динамически от выбранной маски (`1450 - 38 = 1412` для `none`/`xor`, `1450 - 53 = 1397` для `rtp_vp8`, `1450 - 58 = 1392` для `stun`), чтобы PMTUD никогда не приводил к IP-фрагментации.
-
-### 7.3. `Port Hopping` (принудительная ротация UDP 5-tuple поверх NAT Rebinding)
-Поскольку сервер уже поддерживает бесшовный NAT Rebinding по 4-байтному `nonce_prefix` (`registry.update_client_addr`), клиент может периодически принудительно менять UDP 5-tuple без разрыва `quinn`-соединения и без сброса `TUN`:
-
-1. **Базовый режим — прыжок клиентским `src_port` (`port_hop_interval = "120..300"`):**
-   * **Не требует никаких изменений на сервере и не требует `iptables`!** Сервер продолжает слушать свой единственный `quic_bind_to` (например, `:8443`).
-   * Каждый клиент самостоятельно выбирает случайный интервал из диапазона `port_hop_interval` (формат `"min..max"` в секундах; `"0"` или `""` отключает).
-   * В момент хопа `AnetUdpSocket` открывает новый локальный `UdpSocket` на случайном `src_port` (`0.0.0.0:0`):
-     * Все новые исходящие пакеты начинают уходить с нового `src_port` → сервер мгновенно обновляет `remote_addr` в `ClientRegistry` и шлёт ответы на новый порт.
-     * Старый локальный сокет остаётся открытым на чтение на переходный период **~2 секунды** (drain in-flight пакетов), чтобы ни один пакет в полёте не потерялся и BBR не сбросил окно.
-     * В режиме `udp_mask = "rtp_vp8"` первым пакетом по новому 5-tuple улетает короткий валидный `STUN Binding Request` (с `nonce_prefix` клиента), чтобы ТСПУ сразу классифицировал новый 5-tuple как WebRTC.
-2. **Расширенный опциональный режим — прыжок ещё и серверным `dst_port` (`port_hop_ports = "20000..30000"`):**
-   * Если провайдер вешает ограничение не на 5-tuple, а на сам серверный порт (`server_ip:8443`), клиент при каждом хопе дополнительно выбирает случайный целевой порт из `port_hop_ports`.
-   * **Прозрачность для `quinn`:** `AnetUdpSocket` на отправке подменяет `destination.port` на текущий активный порт, а в `poll_recv` возвращает в `RecvMeta.addr` исходный `server_addr`, благодаря чему `quinn` не дропает пакеты и не рвёт соединение.
-   * **На сервере код `anet-server` не меняется** — достаточно одного правила DNAT (если режим не используется, правило не нужно):
-     ```bash
-     # iptables (Linux сервер, проброс диапазона 20000..30000 на локальный порт QUIC 8443):
-     iptables -t nat -A PREROUTING -p udp --dport 20000:30000 -j REDIRECT --to-ports 8443
-
-     # nftables (альтернатива):
-     nft add rule ip nat prerouting udp dport 20000-30000 redirect to :8443
-     ```
-
-### 7.4. Планируемая конфигурация клиента (`client.toml`)
-```toml
-[[servers]]
-name = "Frankfurt QUIC"
-# Можно задавать и через query-параметры: quic://vpn.example.com:8443?mask=rtp_vp8&hop_interval=120..300
-dsn = "quic://vpn.example.com:8443"
-timeout_secs = 10
-server_pub_key = "<BASE64_ED25519_PUBLIC_KEY>"
-
-[quic_transport]
-algorithm = "bbr"                   # "bbr" (по умолчанию) или "cubic"
-expected_rtt_ms = 60
-bandwidth_down_mbps = 200
-bandwidth_up_mbps = 100
-max_mtu = 1500
-keep_alive_interval_seconds = 7
-idle_timeout_seconds = 60
-
-# Режим маскировки UDP-заголовка (настраивается только на клиенте, сервер определяет автоматически):
-#   "none"    — классический ASTP (+38 Б, макс. MTU; видны статичные первые 8 байт, триггерит полисер ТСПУ)
-#   "xor"     — динамический XOR счётчика с тегом Poly1305 (+38 Б, чистый шум, без мимикрии под ВКС)
-#   "rtp_vp8" — [рекомендуемый] STUN на хендшейке + RTP VP8 на Data Plane (+53 Б, профиль WebRTC/ВКС)
-#   "stun"    — все пакеты в STUN Data Indication (+58 Б, для сетей с жёстким белым списком STUN/TURN)
-udp_mask = "rtp_vp8"
-
-# Принудительная ротация UDP 5-tuple (Port Hopping):
-port_hop_interval = "120..300"      # Интервал смены клиентского src_port в сек ("0" или "" — отключить; на сервере ничего не нужно)
-port_hop_ports = ""                 # Опциональный диапазон dst_port сервера (напр. "20000..30000" при наличии DNAT на сервере)
-```
+> **Примечания:**
+> * **Автоопределение на сервере:** `server.toml` не требует указания `udp_mask` или включения базового `Port Hopping` — сервер обслуживает клиентов в режимах `none`, `xor`, `rtp_vp8` и `stun` одновременно на одном `quic_bind_to`.
+> * **Сертификат `quic_cert`:** Клиент **не использует** системные корневые УЦ при проверке TLS внутри QUIC. Сервер передаёт свой PEM-сертификат `quic_cert` внутри зашифрованного и аутентифицированного ответа `AuthResponse` (Phase IV), а клиент добавляет ровно этот сертификат в изолированный `rustls::RootCertStore` и подключается с фиксированным SNI `"alco"`.

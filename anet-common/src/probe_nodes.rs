@@ -7,6 +7,9 @@ use crate::protocol::{
     DhClientExchange, Message, TransportProbeRequest, TransportProbeResponse, message::Content,
 };
 use crate::stream_framing::{frame_packet, read_next_packet};
+use crate::udp_finalmask::{
+    UdpMask, parse_stun_packet, random_stun_tx_id, wrap_stun_packet,
+};
 use crate::vnc::{
     CLIENT_CUT_TEXT, RFB_VERSION, SECURITY_TYPE_NONE, SERVER_CUT_TEXT, read_cut_text,
     write_cut_text,
@@ -104,6 +107,7 @@ pub struct ProbeTarget {
     pub ahttp_handshake_path: String,
     pub ssh_user: String,
     pub server_pub_key: String,
+    pub quic_udp_mask: UdpMask,
 }
 
 #[derive(Debug, Clone)]
@@ -532,6 +536,37 @@ async fn measure_host_pure_rtt(addr: SocketAddr, max_wait: Duration) -> Option<u
     None
 }
 
+fn unwrap_quic_probe_response(mask: UdpMask, raw: &[u8]) -> Option<&[u8]> {
+    if mask.uses_stun_handshake() {
+        let (_msg_type, _tx_id, payload) = parse_stun_packet(raw)?;
+        if payload.is_empty() {
+            return None;
+        }
+        Some(payload)
+    } else {
+        Some(raw)
+    }
+}
+
+async fn send_quic_probe_packet(
+    socket: &UdpSocket,
+    pkt: &[u8],
+    frag_cfg: &FragmentConfig,
+    mask: UdpMask,
+) -> std::io::Result<()> {
+    let stun_msg_type = mask.handshake_stun_msg_type();
+    send_fragmented_datagrams(pkt, frag_cfg, |frag| async move {
+        if let Some(msg_type) = stun_msg_type {
+            let tx_id = random_stun_tx_id();
+            let wire = wrap_stun_packet(msg_type, &tx_id, &frag);
+            socket.send(&wire).await.map(|_| ())
+        } else {
+            socket.send(&frag).await.map(|_| ())
+        }
+    })
+    .await
+}
+
 async fn probe_quic(target: &ProbeTarget, timeout_dur: Duration) -> Result<(u32, u32, String)> {
     let addr = resolve_socket_addr(&target.host_port).await?;
     let bind_addr = if addr.is_ipv4() {
@@ -544,63 +579,63 @@ async fn probe_quic(target: &ProbeTarget, timeout_dur: Duration) -> Result<(u32,
 
     let (probe_pkt, expected_nonce) = build_transport_probe_packet(&target.server_pub_key)?;
     let frag_cfg = FragmentConfig::default();
+    let mask = target.quic_udp_mask;
     let mut recv_buf = [0u8; 2048];
 
     // 1. Быстрая попытка через легковесный TransportProbeRequest (с 2-байтным заголовком [0, 1] для DatagramReassembler)
     let full_started = Instant::now();
     let pure_started = Instant::now();
-    send_fragmented_datagrams(&probe_pkt, &frag_cfg, |frag| {
-        let s = &socket;
-        async move { s.send(&frag).await.map(|_| ()) }
-    })
-    .await?;
+    send_quic_probe_packet(&socket, &probe_pkt, &frag_cfg, mask).await?;
 
     let fast_wait = Duration::from_millis(340).min(timeout_dur / 3);
     if let Ok(Ok(len)) = timeout(fast_wait, socket.recv(&mut recv_buf)).await {
         let first_rtt = pure_started.elapsed().as_millis().max(1) as u32;
-        if let Ok(resp) = parse_transport_probe_response(
-            &target.server_pub_key,
-            &recv_buf[..len],
-            &expected_nonce,
-        ) {
-            if !resp.accepting_connections {
-                return Err(anyhow!("QUIC node not accepting connections"));
-            }
-            let mut best_pure_rtt = first_rtt;
-            if let Ok((pkt2, nonce2)) = build_transport_probe_packet(&target.server_pub_key) {
-                let warm_started = Instant::now();
-                if send_fragmented_datagrams(&pkt2, &frag_cfg, |frag| {
-                    let s = &socket;
-                    async move { s.send(&frag).await.map(|_| ()) }
-                })
-                .await
-                .is_ok()
-                {
-                    if let Ok(Ok(len2)) =
-                        timeout(Duration::from_millis(400), socket.recv(&mut recv_buf)).await
-                    {
-                        if parse_transport_probe_response(
-                            &target.server_pub_key,
-                            &recv_buf[..len2],
-                            &nonce2,
-                        )
+        if let Some(unwrapped) = unwrap_quic_probe_response(mask, &recv_buf[..len]) {
+            if let Ok(resp) = parse_transport_probe_response(
+                &target.server_pub_key,
+                unwrapped,
+                &expected_nonce,
+            ) {
+                if !resp.accepting_connections {
+                    return Err(anyhow!("QUIC node not accepting connections"));
+                }
+                let mut best_pure_rtt = first_rtt;
+                if let Ok((pkt2, nonce2)) = build_transport_probe_packet(&target.server_pub_key) {
+                    let warm_started = Instant::now();
+                    if send_quic_probe_packet(&socket, &pkt2, &frag_cfg, mask)
+                        .await
                         .is_ok()
+                    {
+                        if let Ok(Ok(len2)) =
+                            timeout(Duration::from_millis(400), socket.recv(&mut recv_buf)).await
                         {
-                            let warm_rtt = warm_started.elapsed().as_millis().max(1) as u32;
-                            best_pure_rtt = best_pure_rtt.min(warm_rtt);
+                            if let Some(unwrapped2) =
+                                unwrap_quic_probe_response(mask, &recv_buf[..len2])
+                            {
+                                if parse_transport_probe_response(
+                                    &target.server_pub_key,
+                                    unwrapped2,
+                                    &nonce2,
+                                )
+                                .is_ok()
+                                {
+                                    let warm_rtt = warm_started.elapsed().as_millis().max(1) as u32;
+                                    best_pure_rtt = best_pure_rtt.min(warm_rtt);
+                                }
+                            }
                         }
                     }
                 }
+                let full_rtt = full_started
+                    .elapsed()
+                    .as_millis()
+                    .max(best_pure_rtt as u128) as u32;
+                return Ok((
+                    best_pure_rtt,
+                    full_rtt,
+                    format!("QUIC ASTP OK ({} / {} ms)", full_rtt, best_pure_rtt),
+                ));
             }
-            let full_rtt = full_started
-                .elapsed()
-                .as_millis()
-                .max(best_pure_rtt as u128) as u32;
-            return Ok((
-                best_pure_rtt,
-                full_rtt,
-                format!("QUIC ASTP OK ({} / {} ms)", full_rtt, best_pure_rtt),
-            ));
         }
     }
 
@@ -617,17 +652,15 @@ async fn probe_quic(target: &ProbeTarget, timeout_dur: Duration) -> Result<(u32,
     let dh_fut = async {
         for attempt in 0..2 {
             let dh_started = Instant::now();
-            send_fragmented_datagrams(&dh_pkt, &frag_cfg, |frag| {
-                let s = &socket;
-                async move { s.send(&frag).await.map(|_| ()) }
-            })
-            .await?;
+            send_quic_probe_packet(&socket, &dh_pkt, &frag_cfg, mask).await?;
             match timeout(per_dh_attempt, socket.recv(&mut recv_buf)).await {
                 Ok(Ok(len)) => {
                     let dh_rtt = dh_started.elapsed().as_millis().max(1) as u32;
+                    let unwrapped = unwrap_quic_probe_response(mask, &recv_buf[..len])
+                        .ok_or_else(|| anyhow!("Invalid STUN response on QUIC probe"))?;
                     let accepting = parse_any_astp_probe_response(
                         &target.server_pub_key,
-                        &recv_buf[..len],
+                        unwrapped,
                         None,
                     )?;
                     if !accepting {
@@ -1510,6 +1543,14 @@ pub fn extract_probe_targets_from_toml(raw_toml: &str) -> Vec<ProbeTarget> {
         .trim()
         .to_string();
 
+    let default_quic_udp_mask = root_map
+        .get("quic_transport")
+        .and_then(|q| q.as_table())
+        .and_then(|q| q.get("udp_mask"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse::<UdpMask>().ok())
+        .unwrap_or(UdpMask::None);
+
     let Some(servers_arr) = root_map.get("servers").and_then(|v| v.as_array()) else {
         return Vec::new();
     };
@@ -1658,6 +1699,23 @@ pub fn extract_probe_targets_from_toml(raw_toml: &str) -> Vec<ProbeTarget> {
             .clone()
             .unwrap_or_else(|| protocol.as_str().to_string());
 
+        let mut quic_udp_mask = tbl
+            .get("udp_mask")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<UdpMask>().ok())
+            .unwrap_or(default_quic_udp_mask);
+        if protocol == ProbeProtocol::Quic {
+            if let Ok(parsed_url) = url::Url::parse(&dsn) {
+                for (k, v) in parsed_url.query_pairs() {
+                    if matches!(k.as_ref(), "mask" | "udp_mask") {
+                        if let Ok(mask) = v.parse::<UdpMask>() {
+                            quic_udp_mask = mask;
+                        }
+                    }
+                }
+            }
+        }
+
         targets.push(ProbeTarget {
             endpoint_index: idx,
             group_id,
@@ -1670,6 +1728,7 @@ pub fn extract_probe_targets_from_toml(raw_toml: &str) -> Vec<ProbeTarget> {
             ahttp_handshake_path: ahttp_handshake_path.clone(),
             ssh_user,
             server_pub_key,
+            quic_udp_mask,
         });
     }
 

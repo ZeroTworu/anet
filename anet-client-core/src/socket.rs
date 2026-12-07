@@ -1,32 +1,73 @@
 use anet_common::config::StealthConfig;
 use anet_common::consts::{
-    MAX_PACKET_SIZE, NONCE_PREFIX_LEN, PADDING_MTU, TRANSPORT_ENVELOPE_OVERHEAD,
+    CLIENT_SEQUENCE_START, MAX_PACKET_SIZE, NONCE_PREFIX_LEN, PADDING_MTU,
 };
 use anet_common::encryption::Cipher;
 use anet_common::padding_utils::calculate_padding_needed;
-use anet_common::transport;
-use anet_common::udp_poller::TokioUdpPoller;
+use anet_common::udp_finalmask::{
+    RtpClockState, UdpMask, build_hop_stun_binding, is_empty_stun_binding_response,
+    unwrap_masked_datagram_in_place, wrap_masked_datagram,
+};
+use arc_swap::{ArcSwap, ArcSwapOption};
 use log::debug;
 use quinn::{
     AsyncUdpSocket, UdpPoller,
     udp::{RecvMeta, Transmit},
 };
 use std::fmt::{Debug, Formatter};
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::task::{Context, Poll};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 
-/// Улучшенная реализация AsyncUdpSocket с полным сокрытием QUIC
-pub struct AnetUdpSocket {
+/// Переходное окно чтения со старого сокета при Port Hopping, чтобы не терять
+/// in-flight пакеты и не сбрасывать окно BBR.
+const PORT_HOP_DRAIN_DURATION: Duration = Duration::from_secs(2);
+
+struct DrainingSocket {
     io: Arc<UdpSocket>,
+    expires_at: Instant,
+}
+
+#[derive(Debug)]
+struct AnetUdpPoller {
+    io: Arc<ArcSwap<UdpSocket>>,
+}
+
+impl Future for AnetUdpPoller {
+    type Output = io::Result<()>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let sock = self.io.load();
+        sock.poll_send_ready(cx).map(|res| res.map(|_| ()))
+    }
+}
+
+impl UdpPoller for AnetUdpPoller {
+    fn poll_writable(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self).poll(cx)
+    }
+}
+
+/// Улучшенная реализация AsyncUdpSocket с полным сокрытием QUIC,
+/// поддержкой UDP Finalmask (`none`/`xor`/`rtp_vp8`/`stun`) и бесшовного Port Hopping.
+pub struct AnetUdpSocket {
+    io: Arc<ArcSwap<UdpSocket>>,
+    draining: ArcSwapOption<DrainingSocket>,
     cipher: Arc<Cipher>,
     nonce_prefix: [u8; NONCE_PREFIX_LEN],
     sequence: Arc<AtomicU64>,
     stealth_config: StealthConfig,
+    udp_mask: UdpMask,
+    rtp_clock: RtpClockState,
+    initial_server_addr: SocketAddr,
+    active_dst_port: AtomicU16,
+    recv_waker: Mutex<Option<Waker>>,
 }
 
 impl AnetUdpSocket {
@@ -35,28 +76,149 @@ impl AnetUdpSocket {
         cipher: Arc<Cipher>,
         nonce_prefix: [u8; NONCE_PREFIX_LEN],
         stealth_config: StealthConfig,
+        udp_mask: UdpMask,
+        server_addr: SocketAddr,
     ) -> Self {
         Self {
-            io,
+            io: Arc::new(ArcSwap::new(io)),
+            draining: ArcSwapOption::empty(),
             cipher,
             nonce_prefix,
-            sequence: Arc::new(AtomicU64::new(0)),
+            sequence: Arc::new(AtomicU64::new(CLIENT_SEQUENCE_START)),
             stealth_config,
+            udp_mask,
+            rtp_clock: RtpClockState::new(),
+            initial_server_addr: server_addr,
+            active_dst_port: AtomicU16::new(server_addr.port()),
+            recv_waker: Mutex::new(None),
         }
+    }
+
+    /// Атомарно переключает сокет на новый локальный `src_port` (и опционально на новый
+    /// `dst_port` сервера при наличии DNAT), оставляя старый сокет открытым на чтение на 2 секунды.
+    pub fn perform_port_hop(
+        &self,
+        new_socket: Arc<UdpSocket>,
+        new_dst_port: Option<u16>,
+    ) -> io::Result<(SocketAddr, SocketAddr)> {
+        let new_local = new_socket.local_addr()?;
+        let old_socket = self.io.swap(new_socket.clone());
+        self.draining.store(Some(Arc::new(DrainingSocket {
+            io: old_socket,
+            expires_at: Instant::now() + PORT_HOP_DRAIN_DURATION,
+        })));
+
+        let dst_port = if let Some(port) = new_dst_port {
+            self.active_dst_port.store(port, Ordering::Relaxed);
+            port
+        } else {
+            self.active_dst_port.load(Ordering::Relaxed)
+        };
+        let dest = SocketAddr::new(self.initial_server_addr.ip(), dst_port);
+
+        // В режиме rtp_vp8 первым пакетом по новому 5-tuple улетает короткий валидный
+        // STUN Binding Request с nonce_prefix клиента, чтобы ТСПУ сразу классифицировал
+        // новый 5-tuple как WebRTC, а сервер мгновенно обновил remote_addr в ClientRegistry.
+        if self.udp_mask == UdpMask::RtpVp8 {
+            let stun_probe = build_hop_stun_binding(&self.nonce_prefix);
+            let _ = new_socket.try_send_to(&stun_probe, dest);
+        }
+
+        // Будим драйвер Quinn, если он заснул на waker старого сокета в idle-состоянии.
+        if let Ok(mut guard) = self.recv_waker.lock() {
+            if let Some(waker) = guard.take() {
+                waker.wake();
+            }
+        }
+
+        Ok((new_local, dest))
+    }
+
+    #[inline]
+    fn poll_socket_into(
+        &self,
+        sock: &UdpSocket,
+        cx: &mut Context<'_>,
+        bufs: &mut [io::IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+        count: &mut usize,
+        recv_buf: &mut [u8; MAX_PACKET_SIZE],
+    ) -> Result<(), io::Error> {
+        let max_count = bufs.len().min(meta.len());
+        while *count < max_count {
+            let mut read_buf = tokio::io::ReadBuf::new(&mut recv_buf[..]);
+            match sock.poll_recv_from(cx, &mut read_buf) {
+                Poll::Ready(Ok(remote_addr)) => {
+                    let filled_len = read_buf.filled().len();
+                    if filled_len == 0 {
+                        continue;
+                    }
+
+                    let raw_packet_mut = &mut recv_buf[..filled_len];
+
+                    // Игнорируем пустой STUN Binding Success Response на наш прогрев Port Hopping.
+                    if is_empty_stun_binding_response(raw_packet_mut) {
+                        continue;
+                    }
+
+                    match unwrap_masked_datagram_in_place(
+                        self.udp_mask,
+                        &self.cipher,
+                        raw_packet_mut,
+                    ) {
+                        Ok(quic_payload) => {
+                            let buf = &mut bufs[*count];
+                            let copy_len = std::cmp::min(quic_payload.len(), buf.len());
+                            buf[..copy_len].copy_from_slice(&quic_payload[..copy_len]);
+
+                            // Возвращаем Quinn исходный server_addr, чтобы прыжки dst_port (DNAT)
+                            // оставались полностью прозрачными для состояния QUIC-соединения.
+                            meta[*count] = RecvMeta {
+                                addr: self.initial_server_addr,
+                                len: copy_len,
+                                stride: copy_len,
+                                dst_ip: None,
+                                ecn: None,
+                            };
+                            *count += 1;
+                        }
+                        Err(e) => {
+                            debug!(
+                                "[ANet] Drop bad packet from {} (mask={}): {}",
+                                remote_addr, self.udp_mask, e
+                            );
+                        }
+                    }
+                }
+                Poll::Ready(Err(e)) => {
+                    if *count > 0 {
+                        break;
+                    }
+                    return Err(e);
+                }
+                Poll::Pending => {
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
 impl Debug for AnetUdpSocket {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let local = self.io.load().local_addr();
         f.debug_struct("AnetUdpSocket")
-            .field("local_addr", &self.io.local_addr())
+            .field("local_addr", &local)
+            .field("udp_mask", &self.udp_mask)
+            .field("active_dst_port", &self.active_dst_port.load(Ordering::Relaxed))
             .finish()
     }
 }
 
 impl AsyncUdpSocket for AnetUdpSocket {
     fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        Box::pin(TokioUdpPoller {
+        Box::pin(AnetUdpPoller {
             io: self.io.clone(),
         })
     }
@@ -64,21 +226,22 @@ impl AsyncUdpSocket for AnetUdpSocket {
     #[inline]
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
         let seq = self.sequence.fetch_add(1, Ordering::Relaxed);
-        // 1. Считаем полный размер пакета на проводе
-        // Overhead = 38 байт (12 Nonce + 16 Tag + 8 Seq + 2 Len)
-        let total_len = transmit.contents.len() + TRANSPORT_ENVELOPE_OVERHEAD;
+        // 1. Считаем полный размер пакета на проводе с учётом маски (38 / 53 / 58 байт)
+        let total_len = transmit.contents.len() + self.udp_mask.total_overhead();
 
         // 2. Считаем сколько нулей добавить
         let padding = calculate_padding_needed(total_len, self.stealth_config.padding_step);
 
         // *Safety check: не превышаем MTU ~1450*
-        let safe_padding = if total_len + (padding as usize) > PADDING_MTU {
+        let safe_padding = if total_len + usize::from(padding) > PADDING_MTU {
             0
         } else {
             padding
         };
 
-        let wrapped_packet = transport::wrap_packet_slice(
+        let wrapped_packet = wrap_masked_datagram(
+            self.udp_mask,
+            &self.rtp_clock,
             &self.cipher,
             &self.nonce_prefix,
             seq,
@@ -87,9 +250,12 @@ impl AsyncUdpSocket for AnetUdpSocket {
         )
         .map_err(io::Error::other)?;
 
-        self.io
-            .try_send_to(&wrapped_packet, transmit.destination)
-            .map(|_| ())
+        let dest = SocketAddr::new(
+            transmit.destination.ip(),
+            self.active_dst_port.load(Ordering::Relaxed),
+        );
+        let sock = self.io.load();
+        sock.try_send_to(&wrapped_packet, dest).map(|_| ())
     }
 
     #[inline]
@@ -99,63 +265,31 @@ impl AsyncUdpSocket for AnetUdpSocket {
         bufs: &mut [io::IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        let mut count = 0;
-        // Используем один буфер для чтения из сокета
+        let mut count = 0usize;
         let mut recv_buf = [0u8; MAX_PACKET_SIZE];
 
-        // Пытаемся заполнить столько буферов, сколько дал Quinn
-        for (buf, meta_item) in bufs.iter_mut().zip(meta.iter_mut()) {
-            let mut read_buf = tokio::io::ReadBuf::new(&mut recv_buf);
+        let active_sock = self.io.load_full();
+        if let Err(e) =
+            self.poll_socket_into(&active_sock, cx, bufs, meta, &mut count, &mut recv_buf)
+        {
+            return Poll::Ready(Err(e));
+        }
 
-            match self.io.poll_recv_from(cx, &mut read_buf) {
-                Poll::Ready(Ok(remote_addr)) => {
-                    let filled_len = read_buf.filled().len();
-                    if filled_len == 0 {
-                        break;
-                    }
-
-                    let raw_packet_mut = &mut recv_buf[..filled_len];
-
-                    // Пытаемся расшифровать
-                    match transport::unwrap_packet_in_place(&self.cipher, raw_packet_mut) {
-                        Ok(quic_payload) => {
-                            let copy_len = std::cmp::min(quic_payload.len(), buf.len());
-                            buf[..copy_len].copy_from_slice(&quic_payload[..copy_len]);
-
-                            *meta_item = RecvMeta {
-                                addr: remote_addr,
-                                len: copy_len,
-                                stride: copy_len,
-                                dst_ip: None,
-                                ecn: None,
-                            };
-                            count += 1;
-                        }
-                        Err(e) => {
-                            debug!("[ANet] Drop bad packet from {}: {}", remote_addr, e);
-                            // Если пакет битый, мы не инкрементируем count,
-                            // но продолжаем цикл, чтобы попытаться вычитать следующий нормальный пакет.
-                            // Однако, буфер `buf` мы не заполнили. Quinn ожидает непрерывный заполненный слайс.
-                            // Поэтому при ошибке проще прервать батч (или нужно хитро сдвигать итераторы, но break безопаснее).
-                            // В реальной сети ошибки редки, break не сильно ударит.
-                            if count == 0 {
-                                // Если это был первый пакет и он битый - нужно перерегистрировать waker
-                                cx.waker().wake_by_ref();
-                                return Poll::Pending;
-                            }
-                            break;
-                        }
-                    }
-                }
-                Poll::Ready(Err(e)) => {
-                    if count > 0 {
-                        // Если мы уже что-то прочитали, возвращаем успех. Ошибку вернем в след. раз.
-                        break;
-                    }
-                    return Poll::Ready(Err(e));
-                }
-                Poll::Pending => {
-                    break; // Больше пакетов нет
+        // Если недавно был Port Hop — дочитываем in-flight пакеты со старого сокета в окне 2 сек.
+        if count < bufs.len() {
+            if let Some(draining) = self.draining.load_full() {
+                if Instant::now() >= draining.expires_at {
+                    self.draining.store(None);
+                } else {
+                    // Ошибки на умирающем сокете не должны обрывать активную сессию
+                    let _ = self.poll_socket_into(
+                        &draining.io,
+                        cx,
+                        bufs,
+                        meta,
+                        &mut count,
+                        &mut recv_buf,
+                    );
                 }
             }
         }
@@ -163,12 +297,15 @@ impl AsyncUdpSocket for AnetUdpSocket {
         if count > 0 {
             Poll::Ready(Ok(count))
         } else {
+            if let Ok(mut guard) = self.recv_waker.lock() {
+                *guard = Some(cx.waker().clone());
+            }
             Poll::Pending
         }
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.io.local_addr()
+        self.io.load().local_addr()
     }
 
     fn may_fragment(&self) -> bool {

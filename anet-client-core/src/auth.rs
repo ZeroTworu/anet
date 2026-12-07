@@ -10,6 +10,9 @@ use anet_common::protocol::{
     Message as AnetMessage, message::Content,
 };
 use anet_common::stream_framing::{frame_packet, read_next_packet};
+use anet_common::udp_finalmask::{
+    UdpMask, parse_stun_packet, random_stun_tx_id, wrap_stun_packet,
+};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use base64::prelude::*;
@@ -67,34 +70,72 @@ pub trait AuthChannel: Send + Sync {
 pub struct UdpAuthChannel {
     socket: Arc<UdpSocket>,
     target: SocketAddr,
+    udp_mask: UdpMask,
 }
 
 impl UdpAuthChannel {
     pub fn new(socket: Arc<UdpSocket>, target: SocketAddr) -> Self {
-        Self { socket, target }
+        Self {
+            socket,
+            target,
+            udp_mask: UdpMask::None,
+        }
+    }
+
+    pub fn with_udp_mask(mut self, udp_mask: UdpMask) -> Self {
+        self.udp_mask = udp_mask;
+        self
     }
 }
 
 #[async_trait]
 impl AuthChannel for UdpAuthChannel {
     async fn send(&self, data: Bytes, frag: &FragmentConfig) -> Result<()> {
+        let stun_msg_type = self.udp_mask.handshake_stun_msg_type();
         send_fragmented_datagrams(&data, frag, |chunk| async move {
-            self.socket.send_to(&chunk, self.target).await.map(|_| ())
+            if let Some(msg_type) = stun_msg_type {
+                let tx_id = random_stun_tx_id();
+                let wire = wrap_stun_packet(msg_type, &tx_id, &chunk);
+                self.socket.send_to(&wire, self.target).await.map(|_| ())
+            } else {
+                self.socket.send_to(&chunk, self.target).await.map(|_| ())
+            }
         })
-            .await?;
+        .await?;
         Ok(())
     }
 
     async fn recv(&self, timeout: Duration) -> Result<Bytes> {
         let mut buf = vec![0u8; MAX_PACKET_SIZE];
-        let (len, addr) = tokio::time::timeout(timeout, self.socket.recv_from(&mut buf))
-            .await
-            .context("UDP recv timeout")??;
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(anyhow::anyhow!("UDP recv timeout"));
+            }
+            let (len, addr) = tokio::time::timeout(remaining, self.socket.recv_from(&mut buf))
+                .await
+                .context("UDP recv timeout")??;
 
-        if addr != self.target {
-            return Err(anyhow::anyhow!("Received packet from unexpected address"));
+            if addr != self.target {
+                log::debug!("[AUTH] Ignored UDP packet from unexpected address {}", addr);
+                continue;
+            }
+
+            let raw = &buf[..len];
+            if self.udp_mask.uses_stun_handshake() {
+                if let Some((_msg_type, _tx_id, payload)) = parse_stun_packet(raw) {
+                    if !payload.is_empty() {
+                        return Ok(Bytes::copy_from_slice(payload));
+                    }
+                    continue;
+                }
+                log::debug!("[AUTH] Ignored non-STUN UDP packet during STUN handshake");
+                continue;
+            }
+
+            return Ok(Bytes::copy_from_slice(raw));
         }
-        Ok(Bytes::copy_from_slice(&buf[..len]))
     }
 }
 

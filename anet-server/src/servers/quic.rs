@@ -57,7 +57,7 @@ async fn serve_udp_auth_layer(
 ) {
     info!("[QUIC Auth Worker] Running isolated UDP DHCP acceptor");
     let semaphore = Arc::new(Semaphore::new(QUIC_HANDSHAKE_CONCURRENCY_LIMIT));
-    while let Some((packet, remote_addr)) = rx_from_auth.recv().await {
+    while let Some((packet, remote_addr, wire_mode)) = rx_from_auth.recv().await {
         let Ok(permit) = semaphore.clone().try_acquire_owned() else {
             warn!("[QUIC Handshake] Auth concurrency limit reached, dropping packet from {remote_addr}");
             continue;
@@ -68,7 +68,8 @@ async fn serve_udp_auth_layer(
             let _permit = permit;
             match handler.process_handshake_packet(packet, remote_addr, "quic").await {
                 Ok((Some(resp), _)) => {
-                    let _ = s.send_to(&resp, remote_addr).await;
+                    let wire_resp = wire_mode.wrap_response(&resp);
+                    let _ = s.send_to(&wire_resp, remote_addr).await;
                 }
                 Err(e) => {
                     error!("[QUIC Handshake fail] {}: {}", remote_addr, e);

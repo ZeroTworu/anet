@@ -1390,6 +1390,10 @@ mod tests {
             created_at: 0,
             quic_conn: ArcSwapOption::empty(),
             traffic_counters: OnceLock::new(),
+            detected_udp_mask: std::sync::atomic::AtomicU8::new(
+                anet_common::udp_finalmask::DetectedUdpMask::Unknown.as_u8(),
+            ),
+            rtp_clock: anet_common::udp_finalmask::RtpClockState::new(),
         })
     }
 
