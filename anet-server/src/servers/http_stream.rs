@@ -717,11 +717,9 @@ async fn serve_streaming_downlink(
 
     let mut payload_buf = BytesMut::with_capacity(coalesce_budget + 2048);
     let mut wire_buf = BytesMut::with_capacity(coalesce_budget + 2048);
-    let mut clean_eof = false;
 
     loop {
         if tokio::time::Instant::now() >= max_age_deadline {
-            clean_eof = true;
             break;
         }
 
@@ -757,7 +755,6 @@ async fn serve_streaming_downlink(
                 }
             }
             DownlinkPop::ClosedOrPreempted => {
-                clean_eof = true;
                 break;
             }
             DownlinkPop::Empty => {
@@ -765,18 +762,15 @@ async fn serve_streaming_downlink(
                     biased;
                     res = close_rx.changed() => {
                         if res.is_err() || *close_rx.borrow() {
-                            clean_eof = true;
                             break;
                         }
                     }
                     res = epoch_rx.changed() => {
                         if res.is_err() || *epoch_rx.borrow_and_update() != my_epoch {
-                            clean_eof = true;
                             break;
                         }
                     }
                     _ = tokio::time::sleep_until(max_age_deadline) => {
-                        clean_eof = true;
                         break;
                     }
                     _ = &mut keepalive_sleep, if keepalive_opt.is_some() => {
@@ -809,18 +803,14 @@ async fn serve_streaming_downlink(
 
     // При штатном выходе передаём эстафету уведомлений (если появился новый GET) и закрываем chunked-поток `0\r\n\r\n`.
     session.downlink.wake_consumer();
-    if clean_eof {
-        tokio::time::timeout(write_timeout, async {
-            stream.write_all(b"0\r\n\r\n").await?;
-            stream.flush().await?;
-            Ok::<(), std::io::Error>(())
-        })
-        .await
-        .context("Timed out writing HTTP chunked EOF terminator")??;
-        return Ok(!close_requested);
-    }
-
-    Ok(false)
+    tokio::time::timeout(write_timeout, async {
+        stream.write_all(b"0\r\n\r\n").await?;
+        stream.flush().await?;
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .context("Timed out writing HTTP chunked EOF terminator")??;
+    Ok(!close_requested)
 }
 
 /// Буферизованный Long-Poll Downlink (`GET /traffic?cdn=1` или `?poll=1`, `Content-Length: N`).
