@@ -1,12 +1,14 @@
 # Транспорт `ahttp` (`http://` / `https://`): архитектура, режимы работы и настройка
 
-> Актуально на @6cc9319
+> Актуально на @d0d1357
 
-## 1. Назначение и режимы работы (Напрямую, Cloudflare и CDNVideo)
+## 1. Назначение и режимы работы (Напрямую, Cloudflare и строгие CDN)
 
-Транспорт `ahttp` (`Asymmetric HTTP Stream` / Stateless Packet-Exchange) инкапсулирует шифрованный трафик ASTP в серию стандартных HTTP/1.1 и HTTP/2 запросов (`POST`, `GET`, `PUT`) без использования заголовков `Upgrade: websocket`. Для внешнего наблюдателя, корпоративного прокси, WAF или ТСПУ обмен выглядит как обычная отправка телеметрии или подгрузка медиа-фрагментов (`video/mp4`, `application/octet-stream`) современным браузером.
+Транспорт `ahttp` (`Asymmetric HTTP Stream` / Split UP/DOWN XHTTP-конвейер) инкапсулирует шифрованный трафик ASTP в **два полностью независимых HTTP-тракта** без использования заголовков `Upgrade: websocket`:
+* **Uplink (клиент $\to$ сервер):** fire-and-forget `POST .../traffic` (или другой метод через `?method=`) через пул HTTP/2-клиентов (`uplink_client_pool`), который принимает батч из TUN, отправляет его на сервер и сразу получает пустой `200 OK` (`Content-Length: 0`).
+* **Downlink (сервер $\to$ клиент):** непрерывный потоковый `GET .../traffic` поверх HTTP/1.1 `Transfer-Encoding: chunked` / HTTP/2 `DATA` (через выделенный `downlink_client` без общего таймаута `TotalTimeoutBody`). Сервер отдаёт приходящие пакеты в открытый поток с нулевой задержкой ожидания (`0 мс`), шлёт зашифрованные `0`-байтные keepalive-кадры в простое и планово закрывает поток (`0\r\n\r\n`) каждые `55` секунд (безопасно ниже лимита Cloudflare), после чего клиент мгновенно открывает следующий `GET`.
 
-Хотя изначально `ahttp` создавался для прохождения через жёсткие HTTP-прокси и облачные **CDN**, не поддерживающие WebSocket или режущие длинные стримы, **транспорт штатно и стабильно работает в трёх сценариях**:
+Для внешнего наблюдателя, корпоративного прокси, WAF или ТСПУ обмен выглядит как обычная отправка телеметрии и потоковая подгрузка медиа-фрагментов (`video/mp4`). **Транспорт работает в трёх сценариях:**
 
 ### Режим 1: Напрямую до сервера (Direct Mode — без CDN)
 ```text
@@ -15,30 +17,34 @@
 ```
 *(либо напрямую `http://203.0.113.10:8081/api/v2/telemetry` без Nginx)*
 
-В прямом режиме отсутствуют промежуточные буферы и rate-лимитеры CDN-нод:
-* Включается автоматическое масштабирование окон HTTP/2 (`http2_adaptive_window = true`), позволяющее окну соединения расширяться под реальный Bandwidth-Delay Product (BDP) канала.
-* Размер HTTP/2 DATA-фрейма поднимается до `65536` байт (64 КБ), а бюджет одного батча (`coalesce_budget_bytes`) составляет `65536`–`131072` байт (64–128 КБ).
-* Снятие искусственных лимитов окна HTTP/2 позволяет развивать полную скорость канала как на скачивание (Downlink), так и на выгрузку (Uplink).
+* `stream_downlink = true` (по умолчанию): Uplink и Downlink полностью развязаны по разным HTTP/2-стримам — загрузка и выгрузка больше не блокируют друг друга и не зависят от `poll_timeout_ms`.
+* При `http2_adaptive_window = true` окна HTTP/2 динамически расширяются под реальный BDP канала, `http2_max_frame_size = 65536`, а бюджет батча (`coalesce_budget_bytes`) составляет `65536`–`131072` байт.
 
 ### Режим 2: Через Cloudflare Proxy (`CF`)
 ```text
 [клиент] --https:// (HTTP/2, TLS 1.3)--> [Cloudflare Edge] --http(s):// (HTTP/1.1 / chunked)--> [Nginx на сервере]
                                                                                                 --> [anet-server]
 ```
-Cloudflare поддерживает WebSocket (`wss://`), однако также активно используется для `ahttp` (`https://`), где раньше классический polling быстро упирался в `429 Too Many Requests` или ломал парсинг на сервере при конвертации HTTP/2 $\to$ HTTP/1.1. В обновлённой реализации учтены все особенности Cloudflare:
-* **Инкрементальный парсер `Transfer-Encoding: chunked` (RFC 9112 §7.1):** `anet-server` корректно принимает POST-запросы как с `Content-Length`, так и в `chunked`-кодировании (с chunk extensions, трейлерами и защитой от превышения `max_body_bytes`).
-* **Smart Long-Poll в простое (`max_idle_polls = 1` + серверный `idle_poll_timeout_ms = 1500`):** вместо флуда сотнями пустых запросов в секунду клиент держит не более `1` фонового long-poll запроса с адаптивным backoff (`25..500 мс`), а сервер удерживает его до `1500 мс` (глубоко внутри лимита Cloudflare в 100 секунд), просыпаясь за `0 мс` при появлении первого downlink-пакета. В покое нагрузка падает до `< 1 RPS`.
-* **Учёт `429` / `503` и `Retry-After`:** при срабатывании rate-limiter CDN клиент синхронизирует общий backoff-гейт на весь пул воркеров (`pool_backoff_ms`) и повторяет запрос с экспоненциальной задержкой и джиттером (`max_retries`, `retry_base_ms..retry_max_ms`).
-* **Профиль для CF:** обычно достаточно `concurrency = 8`, `tcp_pool_size = 2`, `coalesce_budget_bytes = 65536`, `http2_adaptive_window = true` и `send_session_in_header = true` (скрывает `?session_id=` из access-логов CDN/Nginx).
+Cloudflare штатно пропускает как входящий chunked/HTTP2 `POST`, так и потоковый chunked `GET`-ответ при соблюдении лимита простоя/длительности транзакции (`100 с` у CF):
+* **Раздельный дуплекс в базе (без `?cdn=1`):** на сервере `POST /traffic` сразу отвечает `200 OK`, а один активный `GET /traffic` держит поток открытым:
+  * **`stream_max_duration_secs = 55`:** сервер принудительно завершает `GET` чистым `0\r\n\r\n` на `55`-й секунде (как в простое, так и под непрерывной 100% нагрузкой) и переводит сокет к Nginx в keep-alive, а клиент тут же открывает новый `GET`. Пакеты, пришедшие в зазор ротации (`~1 RTT`), не теряются — они копятся в `DownlinkHub` и отдаются в первом же чанке нового `GET`.
+  * **`stream_keepalive_secs = 20` и `stream_read_timeout_secs = 35`:** при полном отсутствии трафика сервер раз в `20 с` шлёт лёгкий зашифрованный keepalive-кадр (полезная нагрузка `0` байт — клиент обновляет окно `ReassemblyQueue`, но в TUN ничего не пишет), чтобы CF и NAT не уронили idle-поток, а клиент ловит зависшее соединение не позже `35 с`.
+  * **Минимум RPS в покое:** в полном простое генерируется ~1 `GET`-запрос раз в `55 с` (вместо постоянного poll-флуда) при мгновенной доставке первого же downlink-пакета.
+* **Инкрементальный парсер `Transfer-Encoding: chunked` (RFC 9112 §7.1):** `anet-server` корректно принимает POST-запросы как с `Content-Length`, так и в `chunked`-кодировании от Cloudflare (с chunk extensions, трейлерами и проверкой `max_body_bytes`).
+* **Учёт `429` / `503` и `Retry-After`:** при срабатывании rate-limiter CDN клиент синхронизирует общий backoff-гейт на весь пул (`pool_backoff_ms`) и повторяет запрос с экспоненциальной задержкой и джиттером (`max_retries`, `retry_base_ms..retry_max_ms`).
+* **Рекомендуемые штрихи для CF:** `send_session_in_header = true` (прячет `session_id` в заголовок `X-Session-Id` вместо query-строки) и настройка Nginx с `proxy_buffering off` / `proxy_request_buffering off`.
 
-### Режим 3: Через строгие CDN (CDNVideo и др.)
+### Режим 3: Через строгие буферизующие CDN (CDNVideo и др. — `?cdn=1` / `?poll=1`)
 ```text
 [клиент] --https:// (HTTP/2)--> [Edge-нода CDN] --http(s):// (HTTP/1.1)--> [Nginx на сервере]
                                                                            --> [anet-server]
 ```
-На пограничных узлах ряда CDN (например, CDNVideo) действует жёсткое стартовое окно потока HTTP/2 по RFC 7540 (`65535` байт) и буферизация крупных POST-тел при конвертации HTTP/2 $\to$ HTTP/1.1:
-* Достаточно добавить параметр `?cdn=1` в `dsn` сервера (например, `https://example.com/api/v2/telemetry?cdn=1`) либо задать `uplink_coalesce_budget_bytes = 49152` (48 КБ) и `http2_adaptive_window = false` в `[ahttp]`.
-* Тогда каждый исходящий POST-батч клиента гарантированно укладывается в стартовое окно `65535` байт и уходит за один RTT без паузы на ожидание кадра `WINDOW_UPDATE`.
+Некоторые edge-ноды CDN буферизуют chunked-ответы целиком до конца HTTP-транзакции и имеют жёсткое стартовое окно потока HTTP/2 по RFC 7540 (`65535` байт):
+* Добавьте **`?cdn=1`** в `dsn` сервера (например, `https://cdn.example.com/api/v2/telemetry?cdn=1`).
+* Что делает `?cdn=1`:
+  1. Ограничивает Uplink-батч до `49152` байт (48 КБ) и при `http2_adaptive_window = false` выставляет окна H2 `49152` байт — каждый POST уходит за один RTT без ожидания `WINDOW_UPDATE`.
+  2. Переключает Downlink клиента и сервера в **буферизованный long-poll (`GET /traffic?poll=1`)** с конечным `Content-Length: N` (если явно не задано `&stream=1`). На сервере `serve_poll_downlink` ждёт появления пакета до `idle_poll_timeout_ms` (`1500 мс`) без удержания мьютексов и мгновенно отдаёт собранную пачку.
+* Переключиться в буферизованный опрос без урезания H2-окон и батчей до 48 КБ можно отдельно через `?poll=1` или `?stream=0` в `dsn` (либо `stream_downlink = false` в `[ahttp]`).
 
 ---
 
@@ -48,28 +54,34 @@ Cloudflare поддерживает WebSocket (`wss://`), однако такж�
 Весь обмен разделён на три HTTP-пути относительно базового префикса из `dsn` (например, `/api/v2/telemetry`):
 1. **`POST .../handshake` (Phase I–II):** клиент отправляет `ClientHello`, сервер отвечает подписанным `ServerHello` и создаёт запись в `PendingHandshakes`.
 2. **`POST .../auth` (Phase III–IV):** клиент отправляет зашифрованные учётные данные (при реконнекте — с `resume_session_id`), сервер валидирует их, выделяет/восстанавливает туннельный IP и возвращает параметры сессии (`session_id`, `nonce_prefix`, `ip`, `gateway`).
-3. **`POST .../traffic` (Data Plane):** двусторонний обмен батчами. Идентификатор сессии передаётся в HTTP-заголовке с настраиваемым именем `session_id_header` (по умолчанию `X-Session-Id`, если `send_session_in_header = true`) либо в настраиваемом query-параметре `session_id_query_param` (по умолчанию `?session_id=<HEX>`); сервер принимает оба варианта.
+3. **`/traffic` (Раздельный Data Plane):**
+   * `POST .../traffic` — только передача исходящих пакетов клиента (Uplink), ответ всегда конечный `200 OK` (`Content-Length: 0`).
+   * `GET .../traffic` (без тела) — только приём входящих пакетов от сервера (Downlink): потоковый `Transfer-Encoding: chunked` по умолчанию либо конечный long-poll при `?cdn=1` / `?poll=1` / `?stream=0`.
+   * Идентификатор сессии передаётся в настраиваемом HTTP-заголовке `session_id_header` (по умолчанию `X-Session-Id`, если `send_session_in_header = true`) либо в query-параметре `session_id_query_param` (по умолчанию `?session_id=<HEX>`); сервер принимает оба варианта.
 
 **Автоматическое восстановление (`resume_session_id`):**
-* Если сервер вернул `401 Unauthorized` / `404 Not Found` (например, сессия вытеснена после простоя или рестарта) или число подряд проваленных транзакций достигло `max_consecutive_failures`, клиент сериализованно (под `reauth_lock`) запускает `try_reconnect_ahttp` с `resume_session_id`.
-* При успешном resume/переавторизации с тем же IP/шлюзом воркеры и `ReassemblyQueue` плавно переходят на новое поколение сессии (`gen_id`) без разрыва `DuplexStream` и TUN-интерфейса.
-* Если сервер выдал новый туннельный IP и включён `abort_on_ip_change = true` (либо сервер отказал `AuthDenyError` / истёк `reconnect_timeout_secs`), транспорт корректно закрывает `DuplexStream`, передавая управление failover-ядру клиента.
+* Если любая из задач (`uplink_task` или `downlink_task`) получила `401 Unauthorized` / `404 Not Found` либо число подряд проваленных транзакций достигло `max_consecutive_failures`, клиент сериализованно (под `reauth_lock`) запускает `try_reconnect_ahttp` с `resume_session_id`.
+* При успешном resume с тем же IP/шлюзом публикуется новое поколение `AhttpSessionState` (`gen_id`) через `watch`; `downlink_task` и `uplink_task` бесшовно переходят на новую сессию, а `ReassemblyQueue` сбрасывает счётчик под новый ключ без разрыва `DuplexStream` и TUN-интерфейса.
+* Если сервер выдал новый туннельный IP при `abort_on_ip_change = true` (либо получен `AuthDenyError` / истёк `reconnect_timeout_secs`), транспорт закрывает `DuplexStream`, передавая управление failover-ядру клиента.
 
-### 2.2. Разделение AEAD nonce, >64 КБ фрейминг и `ReassemblyQueue`
-* **Непересекающиеся пространства `sequence`:**
-  * Uplink (клиент $\to$ сервер) всегда нумеруется от `CLIENT_SEQUENCE_START` (`2^63`, старший бит `1`).
-  * Downlink (сервер $\to$ клиент) всегда нумеруется от `SERVER_SEQUENCE_START` (`0`, старший бит `0`).
-  * При одном общем `shared_key` и `nonce_prefix` направления криптографически изолированы — коллизия `(key, nonce)` в ChaCha20-Poly1305 полностью исключена.
-* **Общий кодек пакетов > 64 КБ:** оба конца используют `anet_common::transport::unwrap_packet_with_seq`, корректно распаковывающий пакеты с `LARGE_PACKET_LEN_SENTINEL`.
-* **Выделенный sink Downlink и скользящее окно `ReassemblyQueue`:**
-  * Клиентский `ReassemblyQueue` вынесен в отдельную фоновую задачу `run_downlink_sink`, освобождая HTTP-воркеры от мьютекса и точно отрабатывая таймер `gap_remaining()` $\to$ `flush_expired()` даже при полном прекращении входящего трафика (нет HoL-зависаний хвостовых пакетов).
-  * Серверный `ReassemblyQueue` также сбрасывает просроченные дыры при получении пустых poll-запросов, а при смене `nonce_prefix` (после `resume`) сессия переинициализируется с новым `rx_router` и чистым ресемблером.
+### 2.2. Сервер: `DownlinkHub`, насос и отсутствие мьютексов на `.await`
+Раньше конкурентные HTTP/2-стримы на сервере блокировались в очереди на одном `tokio::sync::Mutex<mpsc::Receiver<Bytes>>` поверх длинного poll-ожидания. В новой архитектуре:
+* **Атомарная инициализация сессии:** `get_or_create_session` использует шардовый лок `DashMap::entry()`, полностью исключая гонку создания дублирующихся `tx_router`/`rx_router` на стартовом бурсте параллельных запросов. При смене `nonce_prefix` (после `resume`) старая сессия корректно закрывается и пересоздаётся.
+* **`run_downlink_pump` + `DownlinkHub`:** при старте `ServerSession` запускается лёгкая задача-насос `run_downlink_pump`, которая единолично вычитывает `rx_router` и складывает пакеты в `VecDeque<Bytes>` (ёмкостью `downlink_queue_capacity`, по умолчанию `4096`).
+* **Только `std::sync::Mutex` без `.await`:** блокировка берётся строго на время быстрого push/pop указателей `Bytes` и атомарного резервирования `base_seq = sequence.fetch_add(...)` (чтобы вытесненный и новый `GET` никогда не обогнали друг друга по `sequence`). Всё асинхронное ожидание пакетов, смены эпохи (вытеснения старого `GET` новым через `epoch_tx`) и закрытия (`close_tx`) реализовано через `tokio::sync::Notify` и `tokio::sync::watch`.
+* **RFC 9112 для потоковых заголовков (`format_streaming_response_headers`):** сервер автоматически вырезает `Content-Length:` и старые `Transfer-Encoding:` из шаблона `response_headers`, подставляя `Transfer-Encoding: chunked`, но сохраняя `Content-Type`, куки, `Cache-Control` и прочие заголовки мимикрии. Нулевые HTTP-чанки в середине потока никогда не пишутся (`0\r\n\r\n` отправляется только в самом конце транзакции).
 
-### 2.3. Механизмы минимизации задержек и защиты от таймаутов
-1. **Мгновенный ответ сервера на тяжёлые Uplink-батчи ($\ge$ `heavy_uplink_threshold_bytes`, 8 КБ):** сервер проверяет очередь через `try_recv` (таймаут 1 мс) и сразу отдаёт `200 OK`, не задерживая слот `concurrency` при активной выгрузке.
-2. **Self-Clocking при активном скачивании (`downlink_credits`):** при получении непустого ответа воркер клиента начисляет кредиты (`+3` при батче $\ge 1300$ байт или $\ge 2$ пакетах, `+1` при одиночном пакете) и мгновенно отправляет следующий запрос без ожидания `poll_timeout_ms`.
-3. **Умное ожидание в покое:** при отсутствии трафика работает ограничение `max_idle_polls` (`1`), адаптивная пауза `idle_poll_interval_ms..idle_backoff_max_ms` (`25..500 мс`) и серверный `idle_poll_timeout_ms` (`1500 мс`).
-4. **Таймауты и сборка мусора на сервере:** чтение заголовков и тела ограничено `read_timeout_ms` (`15000 мс`), запись ответа — `write_timeout_ms` (`15000 мс`), простаивающие keep-alive сокеты — `idle_keepalive_timeout_secs` (`75 с`, больше стандартных `60 с` в Nginx во избежание гонки закрытия сокета), а фоновый GC каждые `session_gc_interval_secs` (`15 с`) удаляет уже выселенные из `ClientRegistry` сессии.
+### 2.3. Клиент: две независимые задачи, `downlink_client` и `ReassemblyQueue`
+* **Раздельные HTTP-клиенты (`uplink_client_pool` и `downlink_client`):**
+  * В патченом `reqwest-boring` задание `ClientBuilder::timeout(timeout_secs)` вешает `TotalTimeoutBody` от начала запроса на всё чтение тела, что обрывало бы потоковый `GET` каждые 10 секунд. Поэтому пул `uplink_client_pool` (размером `tcp_pool_size` / `?pool=`) строится с `.timeout(timeout_secs)` для быстрых `POST`, а выделенный `downlink_client` строится **без `ClientBuilder::timeout()`** — с явным `tokio::time::timeout` на заголовки и `stream_read_timeout_secs` (`35 с`) на каждый входящий чанк `resp.chunk().await`.
+  * Оба клиента разделяют общий `cookie_jar` и `BrowserProfile` (TLS/HTTP мимикрия) и используют pre-resolved адрес `resolve(&target_host, resolved_addr)` (с корректным разбором портов и IPv6 `[...]`).
+* **Инкрементальный потоковый декодер `decode_ready_stream_frames`:** вычитывает `resp.chunk().await` в `BytesMut`, мгновенно расшифровывает все готовые `[u16 len][encrypted]` кадры и аккуратно оставляет неполный хвост между границами HTTP-чанков до прихода следующего чанка.
+* **Криптографическое разделение AEAD nonce:**
+  * Uplink (клиент $\to$ сервер): `CLIENT_SEQUENCE_START` (`2^63`, старший бит `1`).
+  * Downlink (сервер $\to$ клиент): `SERVER_SEQUENCE_START` (`0`, старший бит `0`).
+  * При одном `shared_key` и `nonce_prefix` направления криптографически изолированы.
+* **Изоляция `ReassemblyQueue` и keepalive:** расшифрованные пачки передаются в фоновую задачу `run_downlink_sink` с `ReassemblyQueue` (`gap_remaining()` -> `flush_expired()`). Пустые `0`-байтные пакеты keepalive обновляют счётчик последовательности ресемблера (не создавая дыр), но отфильтровываются до записи в `DuplexStream`/TUN.
+* **Диагностика (`{e:#}`):** ошибки сети, таймауты заголовков/чанков, ошибки `FrameReader` / `decode_ready_stream_frames` и `unwrap_packet_with_seq` логируются на уровне `warn!` с полной цепочкой причин `{e:#}`.
 
 ---
 
@@ -86,7 +98,8 @@ Cloudflare поддерживает WebSocket (`wss://`), однако такж�
 upstream anet_ahttp_backend {
     server 127.0.0.1:8081;
     keepalive 64;
-    keepalive_timeout 60s;
+    keepalive_requests 100000;
+    keepalive_timeout 3600s;
 }
 
 server {
@@ -109,9 +122,14 @@ server {
     ssl_certificate_key /etc/letsencrypt/live/example.com/privkey.pem;
     ssl_protocols       TLSv1.2 TLSv1.3;
     ssl_ciphers         HIGH:!aNULL:!MD5;
+    ssl_buffer_size     4k;
 
     # Разрешаем крупные батчи в теле POST-запросов (согласовано с max_body_bytes = 4m..16m)
     client_max_body_size 16m;
+    http2_body_preread_size 128k;
+    http2_max_concurrent_streams 256;
+    keepalive_requests 100000;
+    keepalive_timeout 3600s;
     tcp_nodelay on;
 
     # 1. Сайт-прикрытие (Decoy) на всех остальных путях
@@ -135,14 +153,15 @@ server {
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
 
-        # КРИТИЧНО: полностью отключаем буферизацию запросов и ответов в Nginx
+        # КРИТИЧНО: полностью отключаем буферизацию запросов и чанков потокового GET в Nginx
         proxy_buffering off;
         proxy_request_buffering off;
         proxy_cache off;
         proxy_socket_keepalive on;
+        tcp_nodelay on;
 
         # Таймауты удержания соединений
-        proxy_connect_timeout 60s;
+        proxy_connect_timeout 10s;
         proxy_read_timeout 3600s;
         proxy_send_timeout 3600s;
 
@@ -160,7 +179,8 @@ server {
 upstream anet_ahttp_backend {
     server 127.0.0.1:8081;
     keepalive 64;
-    keepalive_timeout 60s;
+    keepalive_requests 100000;
+    keepalive_timeout 3600s;
 }
 
 server {
@@ -188,8 +208,9 @@ server {
         proxy_buffering off;
         proxy_request_buffering off;
         proxy_cache off;
+        proxy_socket_keepalive on;
 
-        proxy_connect_timeout 60s;
+        proxy_connect_timeout 10s;
         proxy_read_timeout 3600s;
         proxy_send_timeout 3600s;
     }
@@ -202,13 +223,15 @@ server {
 
 ### 4.1. Клиент (`client.toml`)
 
-В `dsn` сервера поддерживаются необязательные query-параметры для точечной подстройки под маршрут:
-* `?cdn=1` — включает профиль совместимости с CDNVideo (ограничивает Uplink-батч до `49152` байт и при `http2_adaptive_window = false` выставляет окна `49152` байт); для Cloudflare `?cdn=1` обычно **не нужен**;
+В `dsn` сервера поддерживаются query-параметры для точечной подстройки под маршрут:
+* `?stream=1|0` — принудительно включить (`1`) или выключить (`0`) потоковый chunked `GET /traffic` (по умолчанию включён);
+* `?poll=1|0` — инверсный алиас для буферизованного long-poll (`?poll=1` эквивалентно `?stream=0`);
+* `?cdn=1` — профиль совместимости со строгими CDN (ограничивает Uplink-батч до `49152` байт, при `http2_adaptive_window = false` ставит окна `49152` байт и переключает downlink в `?poll=1`, если не переопределено `&stream=1`);
 * `?budget=65536` — явное переопределение лимита Uplink-батча в байтах для данного сервера;
-* `?pool=2` — переопределение числа TCP/TLS соединений в пуле (`tcp_pool_size`);
-* `?method=POST` — переопределение HTTP-метода отправки (`POST`, `PUT` и т.д.);
-* `?fp=auto|chrome|firefox|safari|randomized` — переопределение профиля TLS ClientHello (BoringSSL) и HTTP-заголовков;
-* `?verify=1|0` и `?pin=<SHA256>` — управление защитой от активного спуфинга ТСПУ (`tls_verify_peer = true` по умолчанию);
+* `?pool=2` — переопределение `[ahttp].tcp_pool_size` (число HTTP/2-клиентов в Uplink-пуле);
+* `?method=POST` — переопределение HTTP-метода для Uplink (`POST`, `PUT` и т.д.);
+* `?fp=auto|chrome|firefox|safari|randomized` (`tls_fingerprint`) — профиль TLS ClientHello (BoringSSL) и HTTP-заголовков;
+* `?verify=1|0` (`tls_verify_peer`) и `?pin=<SHA256>` (`tls_pin_sha256`) — защита от активного спуфинга ТСПУ (`tls_verify_peer = true` по умолчанию);
 * `?tls_frag=1` (`?tls_frag=0`), `?tfrag=10..20`, `?tdelay=0` — L4 TCP-фрагментация первого TLS `ClientHello` (`tlshello`) для обхода DPI по открытому SNI.
 
 ```toml
@@ -219,21 +242,21 @@ tls_frag_enabled = false
 tls_frag_length = "10..20"
 tls_frag_delay_ms = "0"
 
-# Пример 1: Прямое подключение к серверу (без CDN)
+# Пример 1: Прямое подключение или через Cloudflare Proxy (раздельный chunked дуплекс по умолчанию)
 [[servers]]
-name = "Direct Node [AHTTP]"
+name = "Direct / CF Node [AHTTP]"
 dsn = "https://example.com/api/v2/telemetry"
 timeout_secs = 10
 server_pub_key = "<BASE64_ED25519_PUBLIC_KEY>"
 
-# Пример 2: Подключение через Cloudflare Proxy (CF)
+# Пример 2: Cloudflare с пулом из 2 H2-соединений для Uplink и фиксированным TLS-профилем
 # [[servers]]
 # name = "Cloudflare Node [AHTTP]"
-# dsn = "https://cf.example.com/api/v2/telemetry?pool=2"
+# dsn = "https://cf.example.com/api/v2/telemetry?fp=chrome&pool=2"
 # timeout_secs = 15
 # server_pub_key = "<BASE64_ED25519_PUBLIC_KEY>"
 
-# Пример 3: Подключение через строгую CDN (CDNVideo)
+# Пример 3: Строгая буферизующая CDN (CDNVideo): 48 КБ Uplink + буферизованный ?poll=1 Downlink
 # [[servers]]
 # name = "CDNVideo Node [AHTTP]"
 # dsn = "https://cdn.example.com/api/v2/telemetry?cdn=1"
@@ -241,6 +264,10 @@ server_pub_key = "<BASE64_ED25519_PUBLIC_KEY>"
 # server_pub_key = "<BASE64_ED25519_PUBLIC_KEY>"
 
 [ahttp]
+# --- Режим потокового Downlink ---
+stream_downlink = true
+stream_read_timeout_secs = 35
+
 # --- Параметры параллельности и коалесценции пакетов ---
 concurrency = 12
 # concurrency = 8 # для CDN / Cloudflare
@@ -258,7 +285,7 @@ coalesce_budget_bytes = 131072
 micro_coalesce_us = 500
 micro_coalesce_min_bytes = 256
 
-# --- Управление фоновым опросом (защита от idle RPS-флуда на Cloudflare / CDN) ---
+# --- Управление фоновым опросом (только для ?cdn=1 / ?poll=1 / stream_downlink = false) ---
 poll_timeout_ms = 10
 max_idle_polls = 1
 idle_poll_interval_ms = 25
@@ -305,7 +332,7 @@ pool_idle_timeout_secs = 90
 # pool_idle_timeout_secs = 45 # для CDN / Cloudflare
 tcp_nodelay = true
 timeout_secs = 10
-# timeout_secs = 15 # для CDN / Cloudflare (должно быть строго > серверного idle_poll_timeout_ms)
+# timeout_secs = 15 # для CDN / Cloudflare
 
 # Суффиксы эндпоинтов (прибавляются к базовому пути из dsn; должны совпадать с server.toml)
 handshake_path = "/handshake"
@@ -343,7 +370,9 @@ session_gc_interval_secs = 15
 session_id_header = "X-Session-Id"
 session_id_query_param = "session_id"
 
-# Шаблон HTTP-заголовков ответа ({} автоматически заменяется на Content-Length пачки)
+# Шаблон HTTP-заголовков ответа:
+# - для POST-квитанций и ?cdn=1/?poll=1 сервер подставляет размер в Content-Length: {};
+# - для потокового GET /traffic сервер автоматически вырезает Content-Length и подставляет Transfer-Encoding: chunked.
 response_headers = """
 HTTP/1.1 200 OK
 Content-Type: video/mp4
@@ -353,16 +382,21 @@ X-Accel-Buffering: no
 Content-Length: {}
 Connection: keep-alive\n\n"""
 
-# Скользящее окно ReassemblyQueue и таймаут дыры последовательности (мс)
+# --- Настройки раздельного дуплекса UP/DOWN ---
+stream_max_duration_secs = 55
+stream_keepalive_secs = 20
+downlink_queue_capacity = 4096
+
+# Скользящее окно ReassemblyQueue Uplink и таймаут дыры последовательности (мс)
 reassembly_queue_max_size = 1024
 reassembly_gap_timeout_ms = 150
 
-# Бюджет коалесценции Downlink-ответа сервера и окно добора пачки (мс / мкс)
+# Бюджет коалесценции одного HTTP chunk / poll-ответа (байт)
 coalesce_budget_bytes = 131072
+
+# Параметры ниже используются только для fallback-режима (?cdn=1 / ?poll=1 / ?stream=0):
 coalesce_max_wait_ms = 4
 coalesce_gap_timeout_us = 1000
-
-# Ожидание при мелком uplink (мс), длинный опрос в простое (мс) и порог мгновенного ответа на upload (байт)
 poll_timeout_ms = 25
 idle_poll_timeout_ms = 1500
 heavy_uplink_threshold_bytes = 8192
