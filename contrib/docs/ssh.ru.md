@@ -207,3 +207,64 @@ ssh-keygen -t ed25519 -f /etc/anet/ssh_host_ed25519_key -N ""
 ssh_host_key = "/etc/anet/ssh_host_ed25519_key"
 ```
 
+---
+
+## 7. Архитектурное ТЗ: анти-пробинг (`publickey`-привратник), профиль HASSH и фрагментация стартового хендшейка
+
+> **Статус:** Согласованное архитектурное ТЗ для следующей итерации реализации.
+
+### 7.1. Выявленные демаскирующие факторы текущего состояния
+1. **Приём `auth_none` на сервере (`anet-server/src/servers/ssh.rs`):** по RFC 4252 любой стандартный SSH-клиент и сканер активного зондирования первым запросом отправляет `SSH_MSG_USERAUTH_REQUEST` с методом `"none"`, чтобы получить список доступных методов аутентификации. Сейчас сервер отвечает `Auth::Accept`, пуская без пароля и ключа любого сканера, после чего обрывает `shell_request` — это мгновенно выделяет сервер как нестандартный туннель/ханипот.
+2. **Фингерпринт `KEXINIT` (HASSH) библиотеки `russh`:** порядок и состав алгоритмов `russh` по умолчанию отличается от реального `OpenSSH 9.x`, что позволяет пассивному DPI отличать `russh` даже при подменённом баннере `SSH-2.0-OpenSSH_...`.
+3. **Нефрагментированный стартовый TCP-хендшейк:** `SSH-2.0-...` и `SSH_MSG_KEXINIT` отправляются в голый `TcpStream` цельными сегментами без применения `write_fragmented`.
+4. **Захардкоженная команда `exec "anet-vpn"`:** имя команды запуска канала прошито в коде без возможности переопределения в конфиге.
+
+### 7.2. Двухслойная аутентификация (`publickey`-привратник → ASTP) без хардкодных солей
+Внешняя SSH-аутентификация (`publickey`) **не заменяет ASTP**, а служит непроходимым для сканеров порогом (anti-probing gate) перед открытием канала:
+1. **Отказ от `auth_none`:** метод `AnetSshHandler::auth_none` всегда возвращает `Auth::Reject { proceed_with_methods: Some(MethodSet::PUBLICKEY) }` — поведение на 100% идентично реальному OpenSSH с `PasswordAuthentication no`.
+2. **Опциональный секрет `ssh_auth_secret` (без захардкоженных строковых солей):**
+   * В `server.toml` (`[server] ssh_auth_secret = "..."`) и `client.toml` (`[transport]` / `[[servers]] ssh_auth_secret = "..."`, либо query `?secret=...` в DSN) добавляется опциональное поле секрета.
+   * Детерминированный вывод 32-байтного seed Ed25519-ключа привратника:
+     * если `ssh_auth_secret` задан и непуст: `seed = SHA256(server_pub_key || ssh_auth_secret.as_bytes())`;
+     * если `ssh_auth_secret` не задан (фолбэк): `seed = SHA256(server_pub_key)`.
+   * Клиент использует приватную часть пары Ed25519 в `session.authenticate_publickey(user, key)` (стандартная RFC 4252 подпись `session_id` с защитой от replay).
+   * Сервер при старте вычисляет и держит в памяти **только публичный ключ** (`expected_client_pubkey`) и проверяет его в `AnetSshHandler::auth_publickey`.
+3. **Поведение при активном зондировании:** любой сканер, не знающий `server_pub_key` (и `ssh_auth_secret`), получает стандартный ответ `Permission denied (publickey)` и закрытие сокета по таймауту/лимиту попыток. До `channel_open_session`, `exec_request` и ASTP чужак вообще не доходит.
+4. **Настраиваемая команда `ssh_exec_command`:** опциональное поле `ssh_exec_command` в `server.toml` и `client.toml` (если не задано — обратная совместимость с дефолтным значением; рекомендуется задавать нейтральную команду или `sftp`-подсистему).
+5. **Внутренний слой ASTP без изменений:** после прохождения `auth_publickey` внутри шифрованного канала выполняется штатный ASTP Phase I–IV (персональная авторизация клиента, X25519 сессионный ключ, выделение VPN IP).
+
+### 7.3. Профиль `KEXINIT` (OpenSSH HASSH) и фрагментация стартового хендшейка
+* **Выравнивание HASSH:** на клиенте и сервере поле `preferred: russh::Preferred` настраивается под актуальный порядок алгоритмов `OpenSSH 9.x` (`curve25519-sha256`, `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com`, `hmac-sha2-256-etm@openssh.com` и т.д., в рамках поддерживаемых `russh`).
+* **Фрагментация `SSH-2.0` и `KEXINIT` на уровне TCP:** `TcpStream` перед передачей в `russh::client::connect_stream` и `russh::server::run_stream` оборачивается в легковесный `SshHandshakeFragStream` (`AsyncRead + AsyncWrite`). При `stealth.frag_enabled = true` первые стартовые записи (идентификационный баннер `SSH-2.0-...` и первый открытый пакет `SSH_MSG_KEXINIT`) разрезаются через `write_fragmented` (`TCP_NODELAY = true`, `frag_chunks = "2..4"` + джиттер), после чего обёртка переходит в zero-overhead pass-through.
+
+### 7.4. Синхронное обновление `probe_nodes` и планируемые параметры конфигурации
+* Модуль измерения доступности нод (`anet-common/src/probe_nodes.rs`) переводится с `authenticate_none` на `authenticate_publickey` с тем же выводом ключа из `server_pub_key` + `ssh_auth_secret`.
+
+**Новые опциональные поля в `client.toml`:**
+```toml
+[transport]
+ssh_user = "deploy"
+ssh_banner = "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5"
+ssh_auth_secret = ""                # Опциональный секрет для publickey-привратника (должен совпадать с сервером; пусто -> SHA256(server_pub_key))
+ssh_exec_command = ""               # Опциональное переопределение команды exec (должно совпадать с сервером)
+
+[[servers]]
+name = "SSH Node"
+dsn = "ssh://vpn.example.com:22"
+ssh_auth_secret = ""                # Опциональное переопределение секрета для конкретной ноды
+ssh_exec_command = ""               # Опциональное переопределение команды exec для конкретной ноды
+
+[stealth]
+frag_enabled = true                 # Включает TCP-фрагментацию стартовых SSH-2.0 баннера и KEXINIT
+frag_chunks = "2..4"
+```
+
+**Новые опциональные поля в `server.toml`:**
+```toml
+[server]
+ssh_bind_to = "0.0.0.0:22"
+ssh_host_key = "/etc/anet/ssh_host_ed25519_key"
+ssh_banner = "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5"
+ssh_auth_secret = ""                # Опциональный секрет для publickey-привратника (пусто -> SHA256(server_pub_key))
+ssh_exec_command = ""               # Опциональное переопределение ожидаемой команды exec
+```

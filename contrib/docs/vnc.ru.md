@@ -192,3 +192,69 @@ max_jitter_ns = 0
 sudo tcpdump -ni any "tcp port 5900" -c 30 -A
 ```
 В начале TCP-потока будут видны стандартные ASCII-маркеры `RFB 003.008` и имя десктопа `Xvnc`, а последующие пакеты распознаются диссектором Wireshark (`VNC`) как сообщения `ClientCutText` и `FramebufferUpdate`.
+
+---
+
+## 7. Архитектурное ТЗ: `VNC Auth (SecurityType = 2)`, демультиплексор RFB и имитация живой активности
+
+> **Статус:** Согласованное архитектурное ТЗ для следующей итерации реализации.
+
+### 7.1. Выявленные демаскирующие факторы текущего состояния
+1. **Открытый VNC без пароля (`SECURITY_TYPE_NONE`) + заглушка чёрного экрана:** в реальном интернете открытый VNC без пароля — редкость, а текущая заглушка `send_rfb_probe_black_screen` (мгновенная заливка 3 МБ нулей и резкий `shutdown()` на первый же запрос) выглядит аномально при активном сканировании.
+2. **Нефрагментированный стартовый баннер `RFB 003.008\n`:** `emulate_rfb_client_handshake` и `emulate_rfb_server_handshake` шлют `RFB 003.008\n` цельным вызовом `write_all` (`write_fragmented` начинает работать только на этапе ASTP `ClientCutText`).
+3. **Стерильный uplink из одного `ClientCutText`:** поскольку заголовки RFB на проводе не зашифрованы, поток от клиента сейчас состоит исключительно из сообщений `0x06 (ClientCutText)` без единого `FramebufferUpdateRequest`, `PointerEvent` или `KeyEvent`, а парсер сервера `read_cut_text` рвёт соединение при приходе любого другого типа RFB-сообщения.
+
+### 7.2. Двухслойная аутентификация (`SecurityType = 2`, VNC Auth → ASTP) без хардкодных солей
+Внешний `VNC Auth` выступает привратником (anti-probing gate) перед ASTP:
+1. **Переход на `SecurityType = 2` (RFC 6143 §7.2.2):**
+   * Сервер объявляет только `[0x01, 0x02]` (`SecurityType = 2`, VNC Authentication). `SECURITY_TYPE_NONE` и отправка чёрного экрана `send_rfb_probe_black_screen` полностью удаляются.
+   * Сервер генерирует случайный 16-байтный `challenge` (`OsRng`) и отправляет клиенту.
+   * Клиент шифрует 16-байтный `challenge` в режиме **DES-ECB** (два 8-байтных блока со стандартным для RFB побитовым разворотом каждого байта ключа) и возвращает 16-байтный ответ.
+2. **Опциональный пароль `vnc_password` (без захардкоженных строковых солей):**
+   * В `server.toml` (`[server] vnc_password = "..."`) и `client.toml` (`[[servers]] vnc_password = "..."`, либо query `?pass=...` в DSN) добавляется опциональное поле пароля.
+   * Вывод 8-байтного ключа DES:
+     * если `vnc_password` задан и непуст: `key = SHA256(server_pub_key || vnc_password.as_bytes())[0..8]`;
+     * если `vnc_password` не задан (фолбэк): `key = SHA256(server_pub_key)[0..8]`.
+3. **Поведение при активном зондировании:** сканер или обычный VNC-клиент с неверным паролем получает стандартный RFB-ответ `SecurityResult = 1 (Failed)` с текстом `"Authentication failed"` и корректное закрытие сокета. До `ClientInit`, `ServerInit` и ASTP чужак не доходит.
+4. **Внутренний слой ASTP без изменений:** после `SecurityResult = 0 (OK)` и обмена `ClientInit`/`ServerInit` выполняется штатный ASTP Phase I–IV.
+
+### 7.3. Фрагментация `RFB 003.008\n` и типизированный `enum`-демультиплексор RFB
+* **Фрагментация стартового баннера:** отправка `RFB 003.008\n` на клиенте и сервере прогоняется через `write_fragmented` (при `stealth.frag_enabled = true`, `TCP_NODELAY = true`, `frag_chunks = "2..4"`).
+* **Типизированный демультиплексор (`anet-common/src/vnc.rs`):** вместо хардкодных байтовых констант вводится аккуратный `enum RfbClientMessage` (с `TryFrom<u8>` и `match`-обработкой на сервере в `authenticate()` и `receive_from_client()`):
+  * `SetPixelFormat` (`0x00`, 20 байт) → вычитать и проигнорировать;
+  * `SetEncodings` (`0x02`, `4 + 4 * num_encodings` байт, с лимитом `num_encodings` против OOM) → вычитать и проигнорировать;
+  * `FramebufferUpdateRequest` (`0x03`, 10 байт) → вычитать и проигнорировать;
+  * `KeyEvent` (`0x04`, 8 байт) → вычитать и проигнорировать;
+  * `PointerEvent` (`0x05`, 6 байт) → вычитать и проигнорировать;
+  * `ClientCutText` (`0x06`, `8 + len` байт) → передать полезную нагрузку в ASTP / дешифратор Data Plane.
+
+### 7.4. Имитация живой активности клиента (`vnc_decoy_interval = "2..6"`)
+* **Стартовая инициализация:** сразу после получения `ServerInit` клиент отправляет однократную стандартную связку `SetPixelFormat` + `SetEncodings` + `FramebufferUpdateRequest` (`1024x768`), как реальный VNC-клиент.
+* **Периодические decoy-сообщения (`vnc_decoy_interval`):**
+  * Настраивается на клиенте в формате диапазона `"min..max"` секунд (по аналогии с `frag_chunks` / `tls_frag`, например `"2..6"`; значение `"0"` или `""` отключает).
+  * По случайному таймеру из заданного диапазона (независимо от наличия полезного трафика) клиент подмешивает в исходящий TCP-поток валидные мелкие RFB-сообщения:
+    * `FramebufferUpdateRequest` (`0x03`, 10 Б — логично объясняет поток `FramebufferUpdate` от сервера);
+    * `PointerEvent` (`0x05`, 6 Б — случайные координаты внутри `1024x768`);
+    * `KeyEvent` (`0x04`, 8 Б — имитация нажатия/отпускания клавиши).
+  * Запись выполняется через тот же сериализованный writer-поток, что и `ClientCutText`, исключая перемешивание байтов внутри RFB-фреймов.
+
+### 7.5. Синхронное обновление `probe_nodes` и планируемые параметры конфигурации
+* Модуль проверки доступности нод (`anet-common/src/probe_nodes.rs`) переводится с `SECURITY_TYPE_NONE` на `SecurityType = 2 (VNC Auth)` с тем же выводом 8-байтного ключа из `server_pub_key` + `vnc_password`.
+
+**Новые опциональные поля в `client.toml`:**
+```toml
+[[servers]]
+name = "VNC Node"
+dsn = "vnc://vpn.example.com:5900"
+vnc_password = ""                   # Опциональный секрет для VNC Auth (должен совпадать с сервером; пусто -> SHA256(server_pub_key)[0..8])
+vnc_decoy_interval = "2..6"         # Интервал отправки имитационных RFB-сообщений (сек, формат "min..max"; "0" или "" — отключить)
+vnc_min_session_secs = 480
+vnc_max_session_secs = 1500
+```
+
+**Новые опциональные поля в `server.toml`:**
+```toml
+[server]
+vnc_bind_to = "0.0.0.0:5900"
+vnc_password = ""                   # Опциональный секрет для VNC Auth (пусто -> SHA256(server_pub_key)[0..8])
+```
