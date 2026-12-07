@@ -3,20 +3,23 @@ use crate::client_registry::ClientRegistry;
 use crate::config::Config;
 use anet_common::consts::{CHANNEL_BUFFER_SIZE, CLIENT_SEQUENCE_START};
 use anet_common::reassembly::ReassemblyQueue;
-use anet_common::stream_framing::read_next_packet;
+use anet_common::stream_framing::{frame_packet_into, read_next_packet};
 use anet_common::transport::{unwrap_packet_with_seq, wrap_packet_padded};
 use anyhow::{Context, Result};
 use bytes::{Bytes, BytesMut};
+use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use httparse::{Request, Status};
 use log::{debug, info, warn};
+use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, watch, Notify};
+use tokio::task::AbortHandle;
 use url::Url;
 
 fn get_real_ip(req: &httparse::Request, fallback: SocketAddr) -> SocketAddr {
@@ -26,7 +29,7 @@ fn get_real_ip(req: &httparse::Request, fallback: SocketAddr) -> SocketAddr {
     )
 }
 
-/// Отправка базового ответа HTTP/1.1 с таймаутом записи
+/// Отправка базового ответа HTTP/1.1 с фиксированным Content-Length и таймаутом записи
 async fn send_http_response(
     stream: &mut TcpStream,
     status_code: u16,
@@ -70,6 +73,25 @@ fn extract_query_param(path: &str, param: &str) -> Option<String> {
     url.query_pairs()
         .find(|(k, _)| k == param)
         .map(|(_, v)| v.into_owned())
+}
+
+fn query_flag_is_truthy(path: &str, param: &str) -> Option<bool> {
+    let raw = extract_query_param(path, param)?;
+    let norm = raw.trim().to_ascii_lowercase();
+    Some(!matches!(norm.as_str(), "0" | "false" | "no" | "off"))
+}
+
+/// Определяет, запросил ли клиент буферизованный long-poll вместо потокового `Transfer-Encoding: chunked`.
+/// По умолчанию (включая Cloudflare) используется потоковый `GET /traffic`;
+/// `?poll=1`, `?stream=0` или `?cdn=1` (если не переопределено `?stream=1`) переводят downlink в конечные ответы.
+fn is_buffered_poll_request(path: &str) -> bool {
+    if let Some(poll) = query_flag_is_truthy(path, "poll") {
+        return poll;
+    }
+    if let Some(stream) = query_flag_is_truthy(path, "stream") {
+        return !stream;
+    }
+    query_flag_is_truthy(path, "cdn") == Some(true)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -159,27 +181,382 @@ fn try_parse_chunked_body(
     }
 }
 
-fn format_response_headers(template: &str, body_len: usize) -> String {
-    let mut hdr = template
-        .replace("\r\n", "\n")
-        .replace('\n', "\r\n")
-        .replace("{}", &body_len.to_string());
-    if !hdr.ends_with("\r\n\r\n") {
-        if hdr.ends_with("\r\n") {
-            hdr.push_str("\r\n");
-        } else {
-            hdr.push_str("\r\n\r\n");
+/// Форматирует заголовки конечного HTTP/1.1 ответа с `Content-Length` (для POST-квитанций и `?cdn=1`/`?poll=1`).
+fn format_response_headers(template: &str, body_len: usize, close_connection: bool) -> String {
+    let normalized = template.replace("\r\n", "\n");
+    let mut lines: Vec<String> = Vec::new();
+    let mut has_connection = false;
+
+    for raw in normalized.split('\n') {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
         }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("transfer-encoding:") {
+            continue;
+        }
+        if lower.starts_with("connection:") {
+            has_connection = true;
+            lines.push(if close_connection {
+                "Connection: close".to_string()
+            } else {
+                trimmed.to_string()
+            });
+            continue;
+        }
+        lines.push(trimmed.replace("{}", &body_len.to_string()));
     }
-    hdr
+
+    if !has_connection {
+        lines.push(if close_connection {
+            "Connection: close".to_string()
+        } else {
+            "Connection: keep-alive".to_string()
+        });
+    }
+
+    let mut out = lines.join("\r\n");
+    out.push_str("\r\n\r\n");
+    out
 }
 
-/// Контекст сессии на сервере (Очередь вывода + Скользящее окно ввода)
+/// Форматирует заголовки потокового HTTP/1.1 ответа (`Transfer-Encoding: chunked`).
+/// Удаляет `Content-Length` из шаблона (по RFC 9112 смешивание Content-Length и chunked запрещено),
+/// сохраняя пользовательские заголовки мимикрии (`Content-Type`, `Cache-Control`, cookies и т.д.).
+fn format_streaming_response_headers(template: &str, close_connection: bool) -> String {
+    let normalized = template.replace("\r\n", "\n");
+    let mut lines: Vec<String> = Vec::new();
+    let mut has_connection = false;
+
+    for raw in normalized.split('\n') {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("content-length:") || lower.starts_with("transfer-encoding:") {
+            continue;
+        }
+        if lower.starts_with("connection:") {
+            has_connection = true;
+            lines.push(if close_connection {
+                "Connection: close".to_string()
+            } else {
+                trimmed.to_string()
+            });
+            continue;
+        }
+        lines.push(trimmed.to_string());
+    }
+
+    lines.push("Transfer-Encoding: chunked".to_string());
+    if !has_connection {
+        lines.push(if close_connection {
+            "Connection: close".to_string()
+        } else {
+            "Connection: keep-alive".to_string()
+        });
+    }
+
+    let mut out = lines.join("\r\n");
+    out.push_str("\r\n\r\n");
+    out
+}
+
+struct DownlinkInner {
+    queue: VecDeque<Bytes>,
+    closed: bool,
+    active_epoch: u64,
+    next_epoch: u64,
+}
+
+enum DownlinkPop {
+    Batch {
+        base_seq: u64,
+        packets: Vec<Bytes>,
+        raw_bytes_accum: usize,
+    },
+    Empty,
+    ClosedOrPreempted,
+}
+
+/// Неблокирующий маршрутизатор Downlink-пакетов для одной HTTP-сессии.
+///
+/// ПОЧЕМУ ЗДЕСЬ `std::sync::Mutex`, А НЕ `tokio::sync::Mutex<mpsc::Receiver>`:
+/// `mpsc::Receiver` из `ClientRegistry::finalize_client` не клонируется. Раньше все HTTP/2 потоки
+/// захватывали `tokio::sync::Mutex<mpsc::Receiver>` и держали его поверх `.await`-ожиданий
+/// (до 1500 мс), выстраивая весь трафик в очередь.
+///
+/// Теперь одна лёгкая задача `run_downlink_pump` перекладывает пакеты из `rx_router` в `VecDeque`,
+/// а синхронный `std::sync::Mutex` берётся строго на наносекунды (push/pop указателей `Bytes` +
+/// резервирование `sequence`) без единого `.await` внутри лока. Ожидание данных и смена активного
+/// `GET /traffic` потока идут снаружи через `Notify` и `watch`.
+struct DownlinkHub {
+    state: StdMutex<DownlinkInner>,
+    capacity: usize,
+    data_notify: Notify,
+    space_notify: Notify,
+    epoch_tx: watch::Sender<u64>,
+    close_tx: watch::Sender<bool>,
+}
+
+impl DownlinkHub {
+    fn new(capacity: usize) -> Self {
+        let (epoch_tx, _) = watch::channel(0u64);
+        let (close_tx, _) = watch::channel(false);
+        Self {
+            state: StdMutex::new(DownlinkInner {
+                queue: VecDeque::with_capacity(capacity.min(512)),
+                closed: false,
+                active_epoch: 0,
+                next_epoch: 0,
+            }),
+            capacity,
+            data_notify: Notify::new(),
+            space_notify: Notify::new(),
+            epoch_tx,
+            close_tx,
+        }
+    }
+
+    /// Регистрирует новый активный `GET /traffic` поток (streaming или poll) и
+    /// мгновенно вытесняет предыдущий `GET` через `epoch_tx` без потери пакетов в очереди.
+    fn claim_epoch(&self) -> (u64, watch::Receiver<u64>, watch::Receiver<bool>) {
+        let my_epoch = {
+            let mut inner = self.state.lock().unwrap();
+            inner.next_epoch = inner.next_epoch.wrapping_add(1).max(1);
+            let ep = inner.next_epoch;
+            inner.active_epoch = ep;
+            ep
+        };
+        let _ = self.epoch_tx.send(my_epoch);
+        let mut epoch_rx = self.epoch_tx.subscribe();
+        let _ = epoch_rx.borrow_and_update();
+        let close_rx = self.close_tx.subscribe();
+        (my_epoch, epoch_rx, close_rx)
+    }
+
+    /// Передаёт сигнал о доступных данных следующему потребителю при выходе текущего `GET`.
+    fn wake_consumer(&self) {
+        self.data_notify.notify_one();
+    }
+
+    fn close(&self) {
+        {
+            let mut inner = self.state.lock().unwrap();
+            if inner.closed {
+                return;
+            }
+            inner.closed = true;
+        }
+        let _ = self.close_tx.send(true);
+        self.data_notify.notify_waiters();
+        self.space_notify.notify_waiters();
+    }
+
+    /// Синхронно забирает пачку готовых пакетов и атомарно резервирует `base_seq`
+    /// строго внутри того же короткого лока, гарантируя монотонный порядок `sequence`.
+    fn pop_batch_for_epoch(
+        &self,
+        expected_epoch: u64,
+        coalesce_budget: usize,
+        sequence: &AtomicU64,
+    ) -> DownlinkPop {
+        let mut packets = Vec::with_capacity(64);
+        let mut raw_bytes_accum = 0usize;
+        let base_seq: u64;
+
+        {
+            let mut inner = self.state.lock().unwrap();
+            if inner.closed || inner.active_epoch != expected_epoch {
+                return DownlinkPop::ClosedOrPreempted;
+            }
+            if inner.queue.is_empty() {
+                return DownlinkPop::Empty;
+            }
+
+            while raw_bytes_accum < coalesce_budget {
+                let Some(pkt) = inner.queue.pop_front() else {
+                    break;
+                };
+                raw_bytes_accum += pkt.len() + 40;
+                packets.push(pkt);
+            }
+
+            // Резервируем sequence строго до выхода из лока, чтобы следующий GET не обогнал по seq.
+            base_seq = sequence.fetch_add(packets.len() as u64, Ordering::Relaxed);
+        }
+
+        self.space_notify.notify_one();
+        DownlinkPop::Batch {
+            base_seq,
+            packets,
+            raw_bytes_accum,
+        }
+    }
+}
+
+/// Выделенная задача-насос: единолично читает `rx_router` и складывает пакеты в `DownlinkHub`.
+/// Как только `ClientRegistry` выселяет клиента (дропает `tx_router`), насос закрывает `DownlinkHub`.
+async fn run_downlink_pump(mut rx_router: mpsc::Receiver<Bytes>, hub: Arc<DownlinkHub>) {
+    let mut close_rx = hub.close_tx.subscribe();
+    loop {
+        if *close_rx.borrow() {
+            break;
+        }
+
+        let first = tokio::select! {
+            biased;
+            res = close_rx.changed() => {
+                if res.is_err() || *close_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            pkt = rx_router.recv() => match pkt {
+                Some(p) => p,
+                None => break,
+            }
+        };
+
+        if first.len() < 20 {
+            continue;
+        }
+
+        let mut pending = Some(first);
+        while let Some(pkt) = pending.take() {
+            // Создаём Future до взятия лока, чтобы notify_one() от потребителя не потерялся.
+            let space_fut = hub.space_notify.notified();
+            let wait_needed = {
+                let mut inner = hub.state.lock().unwrap();
+                if inner.closed {
+                    return;
+                }
+                if inner.queue.len() < hub.capacity {
+                    inner.queue.push_back(pkt);
+                    // Дренируем все уже готовые в канале пакеты без лишних переключений контекста.
+                    while inner.queue.len() < hub.capacity {
+                        match rx_router.try_recv() {
+                            Ok(next_pkt) => {
+                                if next_pkt.len() >= 20 {
+                                    inner.queue.push_back(next_pkt);
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    false
+                } else {
+                    pending = Some(pkt);
+                    true
+                }
+            };
+
+            if !wait_needed {
+                hub.data_notify.notify_one();
+                break;
+            }
+
+            tokio::select! {
+                biased;
+                res = close_rx.changed() => {
+                    if res.is_err() || *close_rx.borrow() {
+                        return;
+                    }
+                }
+                _ = space_fut => {}
+            }
+        }
+    }
+
+    hub.close();
+}
+
+/// Контекст сессии на сервере: независимые тракты Downlink (`DownlinkHub`) и Uplink (`reassembler`)
 struct ServerSession {
     nonce_prefix: [u8; 4],
-    rx_router: Arc<Mutex<mpsc::Receiver<Bytes>>>,
-    // Синхронный Mutex для неблокирующего доступа без .await внутри ресемблера
+    downlink: Arc<DownlinkHub>,
+    pump_abort: AbortHandle,
+    // Синхронный Mutex только на вставку в ReassemblyQueue (без .await внутри)
     reassembler: Arc<StdMutex<ReassemblyQueue>>,
+}
+
+impl Drop for ServerSession {
+    fn drop(&mut self) {
+        self.downlink.close();
+        self.pump_abort.abort();
+    }
+}
+
+fn spawn_session_instance(
+    registry: &ClientRegistry,
+    assigned_ip: &str,
+    nonce_prefix: [u8; 4],
+    reassembly_max_size: usize,
+    reassembly_gap_timeout: Duration,
+    downlink_capacity: usize,
+) -> Arc<ServerSession> {
+    let (tx_router, rx_router) = mpsc::channel::<Bytes>(CHANNEL_BUFFER_SIZE);
+    let downlink = Arc::new(DownlinkHub::new(downlink_capacity));
+    let pump_handle = tokio::spawn(run_downlink_pump(rx_router, downlink.clone()));
+    registry.finalize_client(assigned_ip, tx_router);
+
+    Arc::new(ServerSession {
+        nonce_prefix,
+        downlink,
+        pump_abort: pump_handle.abort_handle(),
+        reassembler: Arc::new(StdMutex::new(ReassemblyQueue::with_config(
+            reassembly_max_size.max(1),
+            CLIENT_SEQUENCE_START,
+            reassembly_gap_timeout,
+        ))),
+    })
+}
+
+/// Атомарно возвращает существующую `ServerSession` или создаёт новую под шардовым локом `DashMap::entry`.
+/// Исключает гонку на стартовом бурсте, когда параллельные Uplink `POST` и Downlink `GET` приходят одновременно.
+fn get_or_create_session(
+    sessions: &DashMap<String, Arc<ServerSession>>,
+    registry: &ClientRegistry,
+    session_id: &str,
+    assigned_ip: &str,
+    nonce_prefix: [u8; 4],
+    reassembly_max_size: usize,
+    reassembly_gap_timeout: Duration,
+    downlink_capacity: usize,
+) -> Arc<ServerSession> {
+    match sessions.entry(session_id.to_string()) {
+        Entry::Occupied(mut occ) => {
+            if occ.get().nonce_prefix == nonce_prefix {
+                return occ.get().clone();
+            }
+            // После resume_session_id сменился nonce_prefix — закрываем старый тракт и пересоздаём.
+            occ.get().downlink.close();
+            let replacement = spawn_session_instance(
+                registry,
+                assigned_ip,
+                nonce_prefix,
+                reassembly_max_size,
+                reassembly_gap_timeout,
+                downlink_capacity,
+            );
+            *occ.get_mut() = replacement.clone();
+            replacement
+        }
+        Entry::Vacant(vac) => {
+            let created = spawn_session_instance(
+                registry,
+                assigned_ip,
+                nonce_prefix,
+                reassembly_max_size,
+                reassembly_gap_timeout,
+                downlink_capacity,
+            );
+            vac.insert(created.clone());
+            created
+        }
+    }
 }
 
 pub async fn run_http_stream_server(
@@ -189,7 +566,10 @@ pub async fn run_http_stream_server(
     auth_handler: ServerAuthHandler,
 ) -> Result<()> {
     let bind_to = &config.server.ahttp_bind_to;
-    info!("[AHTTP-Stream] Initializing XHTTP pipeline on {}", bind_to);
+    info!(
+        "[AHTTP-Stream] Initializing Split UP/DOWN XHTTP pipeline on {}",
+        bind_to
+    );
 
     // Глобальная карта активных сессионных контекстов
     let active_sessions: Arc<DashMap<String, Arc<ServerSession>>> = Arc::new(DashMap::new());
@@ -203,7 +583,14 @@ pub async fn run_http_stream_server(
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
-            gc_sessions.retain(|sid, _| gc_registry.get_by_session(sid).is_some());
+            gc_sessions.retain(|sid, session| {
+                if gc_registry.get_by_session(sid).is_some() {
+                    true
+                } else {
+                    session.downlink.close();
+                    false
+                }
+            });
         }
     });
 
@@ -212,7 +599,8 @@ pub async fn run_http_stream_server(
         let (stream, remote_addr) = match listener.accept().await {
             Ok(conn) => conn,
             Err(e) => {
-                warn!("[AHTTP-Stream] Accept error: {}", e);
+                let e = anyhow::Error::from(e);
+                warn!("[AHTTP-Stream] Accept error: {e:#}");
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             }
@@ -233,40 +621,294 @@ pub async fn run_http_stream_server(
             if let Err(e) =
                 handle_http_connection(stream, remote_addr, rg, cfg, tx, auth, sessions).await
             {
-                debug!("[AHTTP-Stream] Connection {} closed: {}", remote_addr, e);
+                debug!("[AHTTP-Stream] Connection {} closed: {e:#}", remote_addr);
             }
         });
     }
 }
 
-fn get_or_create_session(
-    sessions: &DashMap<String, Arc<ServerSession>>,
+/// Записывает непустой HTTP/1.1 chunk (`<hex>\r\n<payload>\r\n`) в сокет за одну системную запись.
+/// ВАЖНО: пустой chunk (`0\r\n\r\n`) в HTTP/1.1 означает конец ответа, поэтому пустые данные не пишутся.
+async fn write_http_chunk(
+    stream: &mut TcpStream,
+    wire_buf: &mut BytesMut,
+    payload: &[u8],
+    write_timeout: Duration,
+) -> Result<()> {
+    if payload.is_empty() {
+        return Ok(());
+    }
+    let chunk_hdr = format!("{:x}\r\n", payload.len());
+    wire_buf.clear();
+    wire_buf.reserve(chunk_hdr.len() + payload.len() + 2);
+    wire_buf.extend_from_slice(chunk_hdr.as_bytes());
+    wire_buf.extend_from_slice(payload);
+    wire_buf.extend_from_slice(b"\r\n");
+
+    tokio::time::timeout(write_timeout, async {
+        stream.write_all(wire_buf).await?;
+        stream.flush().await?;
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .context("Timed out writing HTTP chunked downlink frame")??;
+    Ok(())
+}
+
+/// Шифрует пачку сырых IP-пакетов в ASTP-конверты с фреймингом `[u16 len][encrypted]`.
+fn encode_downlink_batch(
+    packets: Vec<Bytes>,
+    base_seq: u64,
+    raw_bytes_accum: usize,
+    cipher: &anet_common::encryption::Cipher,
+    nonce_prefix: &[u8; 4],
+    padding_step: u16,
+    out_buf: &mut BytesMut,
+) {
+    out_buf.clear();
+    out_buf.reserve(raw_bytes_accum + packets.len() * (padding_step as usize + 32));
+    for (idx, packet) in packets.into_iter().enumerate() {
+        let seq = base_seq + idx as u64;
+        if let Ok(encrypted) = wrap_packet_padded(cipher, nonce_prefix, seq, packet, padding_step) {
+            frame_packet_into(out_buf, &encrypted);
+        }
+    }
+}
+
+/// Потоковый Downlink (`GET /traffic`, `Transfer-Encoding: chunked`).
+/// Не держит никаких мьютексов через `.await` и немедленно отдаёт каждый пакет из `DownlinkHub`.
+/// Планово завершается (`0\r\n\r\n`) по `stream_max_duration_secs` (до 100s таймаута Cloudflare)
+/// либо при появлении нового `GET /traffic` (вытеснение по epoch), оставляя keep-alive сокет к Nginx живым.
+async fn serve_streaming_downlink(
+    stream: &mut TcpStream,
     registry: &ClientRegistry,
-    session_id: &str,
-    assigned_ip: &str,
-    nonce_prefix: [u8; 4],
-    reassembly_max_size: usize,
-    reassembly_gap_timeout: Duration,
-) -> Arc<ServerSession> {
-    if let Some(existing) = sessions.get(session_id) {
-        if existing.nonce_prefix == nonce_prefix {
-            return existing.value().clone();
+    client_info: &Arc<crate::client_registry::ClientTransportInfo>,
+    session: &Arc<ServerSession>,
+    config: &Config,
+    close_requested: bool,
+) -> Result<bool> {
+    let write_timeout = config.ahttp.write_timeout();
+    let padding_step = config.stealth.padding_step;
+    let coalesce_budget = config.ahttp.coalesce_budget_bytes.max(4096);
+    let max_duration = config.ahttp.effective_stream_max_duration();
+    let keepalive_opt = config.ahttp.effective_stream_keepalive();
+
+    // Регистрируем себя как актуальный GET-поток и вытесняем старый, если он ещё висел.
+    let (my_epoch, mut epoch_rx, mut close_rx) = session.downlink.claim_epoch();
+    if *close_rx.borrow() {
+        session.downlink.wake_consumer();
+        return Ok(false);
+    }
+
+    // Немедленно отдаём HTTP-заголовки `200 OK` + `Transfer-Encoding: chunked`, чтобы Nginx/CF открыли поток.
+    let headers = format_streaming_response_headers(&config.ahttp.response_headers, close_requested);
+    tokio::time::timeout(write_timeout, async {
+        stream.write_all(headers.as_bytes()).await?;
+        stream.flush().await?;
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .context("Timed out writing streaming response headers")??;
+
+    let max_age_deadline = tokio::time::Instant::now() + max_duration;
+
+    let keepalive_sleep = tokio::time::sleep(keepalive_opt.unwrap_or(Duration::from_secs(3600)));
+    tokio::pin!(keepalive_sleep);
+
+    let mut payload_buf = BytesMut::with_capacity(coalesce_budget + 2048);
+    let mut wire_buf = BytesMut::with_capacity(coalesce_budget + 2048);
+    let mut clean_eof = false;
+
+    loop {
+        if tokio::time::Instant::now() >= max_age_deadline {
+            clean_eof = true;
+            break;
+        }
+
+        // Регистрируем future уведомления ДО pop_batch, чтобы не пропустить сигнал от pump между шагами.
+        let data_notified = session.downlink.data_notify.notified();
+        match session.downlink.pop_batch_for_epoch(
+            my_epoch,
+            coalesce_budget,
+            &client_info.sequence,
+        ) {
+            DownlinkPop::Batch {
+                base_seq,
+                packets,
+                raw_bytes_accum,
+            } => {
+                encode_downlink_batch(
+                    packets,
+                    base_seq,
+                    raw_bytes_accum,
+                    &client_info.cipher,
+                    &client_info.nonce_prefix,
+                    padding_step,
+                    &mut payload_buf,
+                );
+                if !payload_buf.is_empty() {
+                    write_http_chunk(stream, &mut wire_buf, &payload_buf, write_timeout).await?;
+                    registry.touch_client(client_info);
+                    if let Some(ka_dur) = keepalive_opt {
+                        keepalive_sleep
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + ka_dur);
+                    }
+                }
+            }
+            DownlinkPop::ClosedOrPreempted => {
+                clean_eof = true;
+                break;
+            }
+            DownlinkPop::Empty => {
+                tokio::select! {
+                    biased;
+                    res = close_rx.changed() => {
+                        if res.is_err() || *close_rx.borrow() {
+                            clean_eof = true;
+                            break;
+                        }
+                    }
+                    res = epoch_rx.changed() => {
+                        if res.is_err() || *epoch_rx.borrow_and_update() != my_epoch {
+                            clean_eof = true;
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep_until(max_age_deadline) => {
+                        clean_eof = true;
+                        break;
+                    }
+                    _ = &mut keepalive_sleep, if keepalive_opt.is_some() => {
+                        // Отправляем лёгкий зашифрованный keepalive-кадр (0 Б полезной нагрузки),
+                        // чтобы прокси/CDN и NAT видели живой chunk-поток при полном простое туннеля.
+                        let ka_seq = client_info.sequence.fetch_add(1, Ordering::Relaxed);
+                        if let Ok(encrypted) = wrap_packet_padded(
+                            &client_info.cipher,
+                            &client_info.nonce_prefix,
+                            ka_seq,
+                            Bytes::new(),
+                            padding_step,
+                        ) {
+                            payload_buf.clear();
+                            frame_packet_into(&mut payload_buf, &encrypted);
+                            write_http_chunk(stream, &mut wire_buf, &payload_buf, write_timeout).await?;
+                            registry.touch_client(client_info);
+                        }
+                        if let Some(ka_dur) = keepalive_opt {
+                            keepalive_sleep
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + ka_dur);
+                        }
+                    }
+                    _ = data_notified => {}
+                }
+            }
         }
     }
 
-    let (tx_router, rx_router) = mpsc::channel::<Bytes>(CHANNEL_BUFFER_SIZE);
-    registry.finalize_client(assigned_ip, tx_router);
-    let new_session = Arc::new(ServerSession {
-        nonce_prefix,
-        rx_router: Arc::new(Mutex::new(rx_router)),
-        reassembler: Arc::new(StdMutex::new(ReassemblyQueue::with_config(
-            reassembly_max_size.max(1),
-            CLIENT_SEQUENCE_START,
-            reassembly_gap_timeout,
-        ))),
-    });
-    sessions.insert(session_id.to_string(), new_session.clone());
-    new_session
+    // При штатном выходе передаём эстафету уведомлений (если появился новый GET) и закрываем chunked-поток `0\r\n\r\n`.
+    session.downlink.wake_consumer();
+    if clean_eof {
+        tokio::time::timeout(write_timeout, async {
+            stream.write_all(b"0\r\n\r\n").await?;
+            stream.flush().await?;
+            Ok::<(), std::io::Error>(())
+        })
+        .await
+        .context("Timed out writing HTTP chunked EOF terminator")??;
+        return Ok(!close_requested);
+    }
+
+    Ok(false)
+}
+
+/// Буферизованный Long-Poll Downlink (`GET /traffic?cdn=1` или `?poll=1`, `Content-Length: N`).
+/// Используется как fallback для жёстких CDN, которые буферизуют chunked-ответы до конца транзакции.
+/// Также работает полностью без блокировки мьютекса на `.await`.
+async fn serve_poll_downlink(
+    stream: &mut TcpStream,
+    registry: &ClientRegistry,
+    client_info: &Arc<crate::client_registry::ClientTransportInfo>,
+    session: &Arc<ServerSession>,
+    config: &Config,
+    close_requested: bool,
+) -> Result<bool> {
+    let write_timeout = config.ahttp.write_timeout();
+    let padding_step = config.stealth.padding_step;
+    let coalesce_budget = config.ahttp.coalesce_budget_bytes.max(4096);
+    let poll_timeout = config.ahttp.effective_idle_poll_timeout();
+
+    let (my_epoch, mut epoch_rx, mut close_rx) = session.downlink.claim_epoch();
+    let deadline = tokio::time::Instant::now() + poll_timeout;
+    let mut body_buf = BytesMut::new();
+
+    if !*close_rx.borrow() {
+        loop {
+            let data_notified = session.downlink.data_notify.notified();
+            match session.downlink.pop_batch_for_epoch(
+                my_epoch,
+                coalesce_budget,
+                &client_info.sequence,
+            ) {
+                DownlinkPop::Batch {
+                    base_seq,
+                    packets,
+                    raw_bytes_accum,
+                } => {
+                    encode_downlink_batch(
+                        packets,
+                        base_seq,
+                        raw_bytes_accum,
+                        &client_info.cipher,
+                        &client_info.nonce_prefix,
+                        padding_step,
+                        &mut body_buf,
+                    );
+                    registry.touch_client(client_info);
+                    break;
+                }
+                DownlinkPop::ClosedOrPreempted => break,
+                DownlinkPop::Empty => {
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    tokio::select! {
+                        biased;
+                        res = close_rx.changed() => {
+                            if res.is_err() || *close_rx.borrow() {
+                                break;
+                            }
+                        }
+                        res = epoch_rx.changed() => {
+                            if res.is_err() || *epoch_rx.borrow_and_update() != my_epoch {
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep_until(deadline) => break,
+                        _ = data_notified => {}
+                    }
+                }
+            }
+        }
+    }
+
+    session.downlink.wake_consumer();
+    let response_header =
+        format_response_headers(&config.ahttp.response_headers, body_buf.len(), close_requested);
+    tokio::time::timeout(write_timeout, async {
+        stream.write_all(response_header.as_bytes()).await?;
+        if !body_buf.is_empty() {
+            stream.write_all(&body_buf).await?;
+        }
+        stream.flush().await?;
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .context("Timed out writing HTTP poll response")??;
+
+    Ok(!close_requested)
 }
 
 async fn handle_http_connection(
@@ -291,6 +933,7 @@ async fn handle_http_connection(
     let max_body_bytes = config.ahttp.effective_max_body_bytes();
     let session_id_header = config.ahttp.session_id_header.trim();
     let session_id_query_param = config.ahttp.effective_session_id_query_param();
+    let downlink_capacity = config.ahttp.effective_downlink_queue_capacity();
 
     loop {
         if buffer.is_empty() {
@@ -313,11 +956,13 @@ async fn handle_http_connection(
         enum ParsedHead {
             Complete {
                 header_len: usize,
+                method: String,
                 path: String,
                 real_addr: SocketAddr,
                 header_session_id: Option<String>,
                 is_chunked: bool,
                 content_length: Option<usize>,
+                close_requested: bool,
                 invalid: bool,
             },
             Partial,
@@ -325,10 +970,12 @@ async fn handle_http_connection(
 
         let parsed = match req.parse(&buffer) {
             Ok(Status::Complete(header_len)) => {
+                let method = req.method.unwrap_or("GET").to_string();
                 let path = req.path.unwrap_or_default().to_string();
                 let real_addr = get_real_ip(&req, remote_addr);
                 let mut is_chunked = false;
                 let mut content_length: Option<usize> = None;
+                let mut close_requested = false;
                 let mut invalid = false;
                 let mut header_session_id: Option<String> = None;
 
@@ -362,6 +1009,15 @@ async fn handle_http_connection(
                                 invalid = true;
                             }
                         }
+                    } else if header.name.eq_ignore_ascii_case("connection") {
+                        if let Ok(val) = std::str::from_utf8(header.value) {
+                            if val
+                                .split(',')
+                                .any(|tok| tok.trim().eq_ignore_ascii_case("close"))
+                            {
+                                close_requested = true;
+                            }
+                        }
                     } else if !session_id_header.is_empty()
                         && header.name.eq_ignore_ascii_case(session_id_header)
                     {
@@ -376,11 +1032,13 @@ async fn handle_http_connection(
 
                 ParsedHead::Complete {
                     header_len,
+                    method,
                     path,
                     real_addr,
                     header_session_id,
                     is_chunked,
                     content_length,
+                    close_requested,
                     invalid,
                 }
             }
@@ -400,49 +1058,62 @@ async fn handle_http_connection(
             }
         };
 
-        let (header_len, path, real_addr, header_session_id, is_chunked, content_length, invalid) =
-            match parsed {
-                ParsedHead::Complete {
-                    header_len,
-                    path,
-                    real_addr,
-                    header_session_id,
-                    is_chunked,
-                    content_length,
-                    invalid,
-                } => (
-                    header_len,
-                    path,
-                    real_addr,
-                    header_session_id,
-                    is_chunked,
-                    content_length,
-                    invalid,
-                ),
-                ParsedHead::Partial => {
-                    if buffer.len() > config.ahttp.max_header_bytes {
-                        let _ = send_http_response(
-                            &mut stream,
-                            431,
-                            "Request Header Fields Too Large",
-                            "text/plain",
-                            b"Header Too Large",
-                            false,
-                            write_timeout,
-                        )
-                        .await;
-                        return Ok(());
-                    }
-                    buffer.reserve(8192);
-                    let n = tokio::time::timeout(read_timeout, stream.read_buf(&mut buffer))
-                        .await
-                        .context("Timed out reading HTTP headers")??;
-                    if n == 0 {
-                        return Ok(());
-                    }
-                    continue;
+        let (
+            header_len,
+            method,
+            path,
+            real_addr,
+            header_session_id,
+            is_chunked,
+            content_length,
+            close_requested,
+            invalid,
+        ) = match parsed {
+            ParsedHead::Complete {
+                header_len,
+                method,
+                path,
+                real_addr,
+                header_session_id,
+                is_chunked,
+                content_length,
+                close_requested,
+                invalid,
+            } => (
+                header_len,
+                method,
+                path,
+                real_addr,
+                header_session_id,
+                is_chunked,
+                content_length,
+                close_requested,
+                invalid,
+            ),
+            ParsedHead::Partial => {
+                if buffer.len() > config.ahttp.max_header_bytes {
+                    let _ = send_http_response(
+                        &mut stream,
+                        431,
+                        "Request Header Fields Too Large",
+                        "text/plain",
+                        b"Header Too Large",
+                        false,
+                        write_timeout,
+                    )
+                    .await;
+                    return Ok(());
                 }
-            };
+                buffer.reserve(8192);
+                let n = tokio::time::timeout(read_timeout, stream.read_buf(&mut buffer))
+                    .await
+                    .context("Timed out reading HTTP headers")??;
+                if n == 0 {
+                    return Ok(());
+                }
+                continue;
+            }
+        };
 
         let _ = buffer.split_to(header_len);
 
@@ -567,10 +1238,13 @@ async fn handle_http_connection(
                             "OK",
                             "application/octet-stream",
                             &resp,
-                            true,
+                            !close_requested,
                             write_timeout,
                         )
                         .await?;
+                        if close_requested {
+                            return Ok(());
+                        }
                     }
                     Ok((None, _)) => {
                         send_http_response(
@@ -579,13 +1253,19 @@ async fn handle_http_connection(
                             "No Content",
                             "application/octet-stream",
                             &[],
-                            true,
+                            !close_requested,
                             write_timeout,
                         )
                         .await?;
+                        if close_requested {
+                            return Ok(());
+                        }
                     }
                     Err(e) => {
-                        debug!("[AHTTP-Stream] Invalid handshake packet from {}: {}", real_addr, e);
+                        debug!(
+                            "[AHTTP-Stream] Invalid handshake packet from {}: {e:#}",
+                            real_addr
+                        );
                         let _ = send_http_response(
                             &mut stream,
                             404,
@@ -600,7 +1280,9 @@ async fn handle_http_connection(
                     }
                 }
             }
-            // ЕДИНАЯ ТОЧКА ТРАФИКА ДЛЯ UPLINK И DOWNLINK
+            // РАЗДЕЛЬНЫЙ ДУПЛЕКС НА ОДНОМ МАРШРУТЕ /traffic:
+            //   - GET без тела -> независимый тракт Downlink (потоковый chunked либо ?poll=1 / ?cdn=1)
+            //   - POST (или любой запрос с телом) -> независимый fire-and-forget Uplink с мгновенным 200 OK
             p if p == path_traffic => {
                 let Some(session_id) = header_session_id
                     .or_else(|| extract_query_param(&path, session_id_query_param))
@@ -618,32 +1300,108 @@ async fn handle_http_connection(
                     return Ok(());
                 };
 
-                if let Some(client_info) = registry.get_by_session(&session_id) {
-                    registry.touch_client(&client_info);
+                let Some(client_info) = registry.get_by_session(&session_id) else {
+                    sessions.remove(&session_id);
+                    let _ = send_http_response(
+                        &mut stream,
+                        401,
+                        "Unauthorized",
+                        "text/plain",
+                        b"Unauthorized",
+                        false,
+                        write_timeout,
+                    )
+                    .await;
+                    return Ok(());
+                };
 
-                    // Получаем или переинициализируем контекст сессии (при смене nonce_prefix после resume)
-                    let session = get_or_create_session(
-                        &sessions,
-                        &registry,
-                        &session_id,
-                        &client_info.assigned_ip,
-                        client_info.nonce_prefix,
-                        config.ahttp.reassembly_queue_max_size,
-                        config.ahttp.effective_reassembly_gap_timeout(),
-                    );
+                registry.touch_client(&client_info);
 
-                    // 1. Прием Uplink-трафика (батчевая распаковка + окно упорядочивания)
-                    let uplink_len = body.len();
-                    let mut unpacked_batch = Vec::with_capacity(if uplink_len > 0 { 64 } else { 0 });
-                    if !body.is_empty() {
-                        let mut cursor = std::io::Cursor::new(&body[..]);
-                        while let Ok(Some(encrypted_packet)) = read_next_packet(&mut cursor).await {
-                            if let Ok((seq, decrypted)) =
-                                unwrap_packet_with_seq(&client_info.cipher, &encrypted_packet)
-                            {
-                                unpacked_batch.push((seq, decrypted));
+                // Атомарно получаем или инициализируем сессию (защита от гонки на стартовом бурсте)
+                let session = get_or_create_session(
+                    &sessions,
+                    &registry,
+                    &session_id,
+                    &client_info.assigned_ip,
+                    client_info.nonce_prefix,
+                    config.ahttp.reassembly_queue_max_size,
+                    config.ahttp.effective_reassembly_gap_timeout(),
+                    downlink_capacity,
+                );
+
+                // Ветка 1: Downlink (GET без тела запроса) — НИКОГДА не блокируется приёмом Uplink.
+                if method.eq_ignore_ascii_case("GET") && body.is_empty() {
+                    let keep_open = if is_buffered_poll_request(&path) {
+                        serve_poll_downlink(
+                            &mut stream,
+                            &registry,
+                            &client_info,
+                            &session,
+                            &config,
+                            close_requested,
+                        )
+                        .await?
+                    } else {
+                        serve_streaming_downlink(
+                            &mut stream,
+                            &registry,
+                            &client_info,
+                            &session,
+                            &config,
+                            close_requested,
+                        )
+                        .await?
+                    };
+                    if !keep_open {
+                        return Ok(());
+                    }
+                    continue;
+                }
+
+                // Ветка 2: Uplink (POST / PUT / любой непустой запрос) — распаковка и мгновенный 200 OK.
+                // Никакой привязки к Downlink-очереди и никаких ожиданий poll_timeout здесь больше нет.
+                let uplink_len = body.len();
+                if uplink_len > 0 {
+                    let mut unpacked_batch = Vec::with_capacity(64);
+                    let mut cursor = std::io::Cursor::new(&body[..]);
+                    let mut framing_err: Option<anyhow::Error> = None;
+                    let mut bad_packets: usize = 0;
+                    let mut first_unwrap_err: Option<anyhow::Error> = None;
+
+                    loop {
+                        match read_next_packet(&mut cursor).await {
+                            Ok(Some(encrypted_packet)) => {
+                                match unwrap_packet_with_seq(&client_info.cipher, &encrypted_packet) {
+                                    Ok((seq, decrypted)) => {
+                                        unpacked_batch.push((seq, decrypted));
+                                    }
+                                    Err(e) => {
+                                        bad_packets += 1;
+                                        if first_unwrap_err.is_none() {
+                                            first_unwrap_err = Some(e);
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(e) => {
+                                framing_err = Some(anyhow::Error::from(e));
+                                break;
                             }
                         }
+                    }
+
+                    if let Some(ref e) = framing_err {
+                        warn!(
+                            "[AHTTP-Stream] Uplink frame decode error from {} ({} B): {e:#}",
+                            real_addr, uplink_len
+                        );
+                    }
+                    if let Some(ref e) = first_unwrap_err {
+                        warn!(
+                            "[AHTTP-Stream] Failed to decrypt/unwrap {} uplink packet(s) from {} ({} B): {e:#}",
+                            bad_packets, real_addr, uplink_len
+                        );
                     }
 
                     let to_forward = {
@@ -664,160 +1422,37 @@ async fn handle_http_connection(
                         }
                         registry.record_rx(&client_info, packet_len, "ahttp");
                     }
-
-                    // 2. Отдача Downlink-трафика
-                    let mut body_buf = BytesMut::new();
-                    let padding_step = config.stealth.padding_step;
-                    let coalesce_budget = config.ahttp.coalesce_budget_bytes.max(4096);
-                    let is_heavy_uplink =
-                        uplink_len >= config.ahttp.heavy_uplink_threshold_bytes;
-                    let is_empty_poll = uplink_len == 0;
-
-                    // Для тяжёлых Uplink-батчей (>= 8 КБ по умолчанию) не удерживаем запрос на poll-таймаут.
-                    // Для пустых idle long-poll запросов держим окно `idle_poll_timeout_ms` (просыпаемся мгновенно при появлении пакета!).
-                    // Для мелких пакетов (TCP ACK / DNS) используем короткий `poll_timeout_ms`.
-                    let timeout_duration = if is_heavy_uplink {
-                        Duration::from_millis(1)
-                    } else if is_empty_poll {
-                        config.ahttp.effective_idle_poll_timeout()
-                    } else {
-                        config.ahttp.effective_active_poll_timeout()
-                    };
-                    let deadline = tokio::time::Instant::now() + timeout_duration;
-                    let max_coalesce_window = Duration::from_millis(config.ahttp.coalesce_max_wait_ms);
-                    let packet_gap_timeout =
-                        Duration::from_micros(config.ahttp.coalesce_gap_timeout_us.max(100));
-
-                    let mut raw_downlink_packets = Vec::new();
-                    let mut raw_bytes_accum = 0usize;
-                    let mut base_seq = 0u64;
-
-                    if let Ok(mut rx_router) =
-                        tokio::time::timeout_at(deadline, session.rx_router.lock()).await
-                    {
-                        let first_pkt = match rx_router.try_recv() {
-                            Ok(pkt) => Some(pkt),
-                            Err(_) if is_heavy_uplink => None,
-                            Err(_) => {
-                                match tokio::time::timeout_at(deadline, rx_router.recv()).await {
-                                    Ok(Some(pkt)) => Some(pkt),
-                                    _ => None,
-                                }
-                            }
-                        };
-
-                        if let Some(packet) = first_pkt {
-                            if packet.len() >= 20 {
-                                raw_bytes_accum += packet.len() + 40;
-                                raw_downlink_packets.push(packet);
-                            }
-
-                            while raw_bytes_accum < coalesce_budget {
-                                match rx_router.try_recv() {
-                                    Ok(next_packet) => {
-                                        if next_packet.len() >= 20 {
-                                            raw_bytes_accum += next_packet.len() + 40;
-                                            raw_downlink_packets.push(next_packet);
-                                        }
-                                    }
-                                    Err(_) => break,
-                                }
-                            }
-
-                            // Адаптивная коалесценция Downlink
-                            if !max_coalesce_window.is_zero() && raw_bytes_accum < coalesce_budget {
-                                let burst_deadline =
-                                    tokio::time::Instant::now() + max_coalesce_window;
-                                while raw_bytes_accum < coalesce_budget {
-                                    let now = tokio::time::Instant::now();
-                                    if now >= burst_deadline {
-                                        break;
-                                    }
-                                    let step_deadline =
-                                        (now + packet_gap_timeout).min(burst_deadline);
-                                    match tokio::time::timeout_at(step_deadline, rx_router.recv())
-                                        .await
-                                    {
-                                        Ok(Some(p)) => {
-                                            if p.len() >= 20 {
-                                                raw_bytes_accum += p.len() + 40;
-                                                raw_downlink_packets.push(p);
-                                            }
-                                            while raw_bytes_accum < coalesce_budget {
-                                                match rx_router.try_recv() {
-                                                    Ok(next_packet) => {
-                                                        if next_packet.len() >= 20 {
-                                                            raw_bytes_accum +=
-                                                                next_packet.len() + 40;
-                                                            raw_downlink_packets.push(next_packet);
-                                                        }
-                                                    }
-                                                    Err(_) => break,
-                                                }
-                                            }
-                                        }
-                                        _ => break,
-                                    }
-                                }
-                            }
-                        }
-
-                        // Резервируем sequence строго ВНУТРИ лока rx_router
-                        if !raw_downlink_packets.is_empty() {
-                            let count = raw_downlink_packets.len() as u64;
-                            base_seq = client_info.sequence.fetch_add(count, Ordering::Relaxed);
-                        }
-                    }
-
-                    if !raw_downlink_packets.is_empty() {
-                        body_buf.reserve(
-                            raw_bytes_accum
-                                + raw_downlink_packets.len() * (padding_step as usize + 32),
-                        );
-
-                        for (idx, packet) in raw_downlink_packets.into_iter().enumerate() {
-                            let seq = base_seq + idx as u64;
-                            if let Ok(encrypted) = wrap_packet_padded(
-                                &client_info.cipher,
-                                &client_info.nonce_prefix,
-                                seq,
-                                packet,
-                                padding_step,
-                            ) {
-                                anet_common::stream_framing::frame_packet_into(
-                                    &mut body_buf,
-                                    &encrypted,
-                                );
-                            }
-                        }
-                    }
-
-                    // 3. Отвечаем клиенту с таймаутом записи
-                    let response_header =
-                        format_response_headers(&config.ahttp.response_headers, body_buf.len());
-
-                    tokio::time::timeout(write_timeout, async {
-                        stream.write_all(response_header.as_bytes()).await?;
-                        if !body_buf.is_empty() {
-                            stream.write_all(&body_buf).await?;
-                        }
-                        stream.flush().await?;
-                        Ok::<(), std::io::Error>(())
-                    })
-                    .await
-                    .context("Timed out writing HTTP traffic response")??;
                 } else {
-                    sessions.remove(&session_id);
-                    let _ = send_http_response(
-                        &mut stream,
-                        401,
-                        "Unauthorized",
-                        "text/plain",
-                        b"Unauthorized",
-                        false,
-                        write_timeout,
-                    )
-                    .await;
+                    // Пустой POST при простое: дофлашим истёкшие пакеты ресемблера, если были дыры.
+                    let expired = {
+                        let mut reassembler = session.reassembler.lock().unwrap();
+                        if reassembler.gap_remaining().is_some_and(|d| d.is_zero()) {
+                            reassembler.flush_expired()
+                        } else {
+                            Vec::new()
+                        }
+                    };
+                    for packet in expired {
+                        let packet_len = packet.len();
+                        if tun_tx.send(packet).await.is_err() {
+                            return Err(anyhow::anyhow!("Server TUN channel closed"));
+                        }
+                        registry.record_rx(&client_info, packet_len, "ahttp");
+                    }
+                }
+
+                // Мгновенный пустой `200 OK` (0 байт): H2-поток аплинка освобождается сразу после записи в TUN.
+                let response_header =
+                    format_response_headers(&config.ahttp.response_headers, 0, close_requested);
+                tokio::time::timeout(write_timeout, async {
+                    stream.write_all(response_header.as_bytes()).await?;
+                    stream.flush().await?;
+                    Ok::<(), std::io::Error>(())
+                })
+                .await
+                .context("Timed out writing HTTP uplink ack")??;
+
+                if close_requested {
                     return Ok(());
                 }
             }
@@ -887,10 +1522,35 @@ mod tests {
 
     #[test]
     fn format_response_headers_normalizes_crlf_and_terminator() {
-        let out = format_response_headers("HTTP/1.1 200 OK\nContent-Length: {}\nConnection: keep-alive", 42);
+        let out = format_response_headers(
+            "HTTP/1.1 200 OK\nContent-Length: {}\nConnection: keep-alive",
+            42,
+            false,
+        );
         assert_eq!(
             out,
             "HTTP/1.1 200 OK\r\nContent-Length: 42\r\nConnection: keep-alive\r\n\r\n"
         );
+    }
+
+    #[test]
+    fn format_streaming_response_headers_strips_content_length_and_adds_chunked() {
+        let tpl = "HTTP/1.1 200 OK\nContent-Type: video/mp4\nContent-Length: {}\nConnection: keep-alive\n\n";
+        let out = format_streaming_response_headers(tpl, false);
+        assert_eq!(
+            out,
+            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn buffered_poll_flag_detection_respects_query_params() {
+        assert!(!is_buffered_poll_request("/api/v2/telemetry/traffic"));
+        assert!(is_buffered_poll_request("/api/v2/telemetry/traffic?cdn=1"));
+        assert!(is_buffered_poll_request("/api/v2/telemetry/traffic?poll=1"));
+        assert!(is_buffered_poll_request("/api/v2/telemetry/traffic?stream=0"));
+        assert!(!is_buffered_poll_request(
+            "/api/v2/telemetry/traffic?cdn=1&stream=1"
+        ));
     }
 }

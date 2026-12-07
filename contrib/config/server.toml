@@ -74,7 +74,7 @@ max_header_bytes = 16384
 # Максимальный размер тела входящего HTTP-запроса (поддерживаются Content-Length и Transfer-Encoding: chunked от Cloudflare)
 max_body_bytes = 4194304
 
-# Таймауты чтения HTTP-заголовков/тела, записи ответа (мс) и ожидания на idle keep-alive сокете (сек)
+# Таймауты чтения HTTP-заголовков/тела, записи ответа/чанка (мс) и ожидания на idle keep-alive сокете (сек)
 read_timeout_ms = 15000
 write_timeout_ms = 15000
 idle_keepalive_timeout_secs = 75
@@ -89,7 +89,10 @@ session_id_query_param = "session_id"
 # Маска HTTP-заголовков для ответа клиенту в фазе Traffic.
 # Вы можете менять Content-Type (например, на image/jpeg), добавлять любые фейковые куки
 # или кастомные заголовки вроде X-Cache-Status: HIT для мимикрии под кэш-промахи CDN.
-# ВАЖНО: Символы {} обязательны — в них сервер автоматически подставит размер бинарной пачки (Content-Length).
+# ВАЖНО:
+#   - Для POST-квитанций и `?cdn=1`/`?poll=1` сервер подставляет размер в `Content-Length: {}`.
+#   - Для потокового `GET /traffic` (по умолчанию) сервер автоматически вырезает `Content-Length`
+#     и добавляет `Transfer-Encoding: chunked` по RFC 9112, сохраняя остальные заголовки мимикрии.
 response_headers = """
 HTTP/1.1 200 OK
 Content-Type: video/mp4
@@ -99,24 +102,31 @@ X-Accel-Buffering: no
 Content-Length: {}
 Connection: keep-alive\n\n"""
 
-# Максимальный размер скользящего окна переупорядочивания на сервере и таймаут дыры последовательности (мс)
+# --- Настройки раздельного дуплекса UP/DOWN (POST Uplink + Chunked GET Downlink) ---
+
+# Максимальная длительность одного потокового `GET /traffic` (сек) до планового EOF (`0\r\n\r\n`).
+# Значение 55 сек держит поток безопасно ниже 100s таймаута Cloudflare; клиент тут же открывает следующий GET.
+stream_max_duration_secs = 55
+
+# Интервал отправки лёгких зашифрованных keepalive-кадров (0 Б нагрузки) в потоковый GET при простое (сек, 0 = выкл).
+# Должен быть меньше клиентского `[ahttp].stream_read_timeout_secs` (по умолчанию 35s).
+stream_keepalive_secs = 20
+
+# Ёмкость внутренней очереди downlink-пакетов на одну сессию (в пакетах; 0 = 4096).
+downlink_queue_capacity = 4096
+
+# Максимальный размер скользящего окна переупорядочивания Uplink на сервере и таймаут дыры последовательности (мс)
 reassembly_queue_max_size = 1024
 reassembly_gap_timeout_ms = 150
 
-# Бюджет коалесценции downlink-пакетов (в байтах) и окно добора пачки (мс / мкс).
-# Рекомендуется 128 КБ (131072) для баланса пропускной способности и низкого джиттера.
+# Бюджет коалесценции downlink-пакетов на один HTTP chunk / poll-ответ (байт)
 coalesce_budget_bytes = 131072
+
+# Параметры ниже используются только для fallback-режима (`?cdn=1` / `?poll=1` / `?stream=0`):
 coalesce_max_wait_ms = 4
 coalesce_gap_timeout_us = 1000
-
-# Задержка удержания запроса с мелким uplink-пакетом (TCP ACK / DNS) в ожидании ответа (мс)
 poll_timeout_ms = 25
-
-# Время удержания пустого idle long-poll запроса на сервере (мс, просыпается мгновенно при появлении пакета).
-# Для Cloudflare (лимит 100с) значение 1500 мс убирает холостой флуд RPS (< 1 RPS в простое) при 0 мс задержке старта ответа.
 idle_poll_timeout_ms = 1500
-
-# Порог размера uplink-тела (байт), выше которого сервер отвечает сразу без ожидания poll-таймаута
 heavy_uplink_threshold_bytes = 8192
 
 [websocket]

@@ -219,6 +219,13 @@ pub struct AhttpServerConfig {
     pub session_id_header: String,
     /// Имя query-параметра URL для извлечения `session_id` (если не передан в `session_id_header`).
     pub session_id_query_param: String,
+    /// Максимальная длительность одного потокового `GET /traffic` ответа (`Transfer-Encoding: chunked`, сек)
+    /// перед плановым завершением `0\r\n\r\n` (безопасно ниже ~100s таймаута Cloudflare).
+    pub stream_max_duration_secs: u64,
+    /// Интервал пустых зашифрованных keepalive-кадров в потоковом `GET /traffic` при простое (сек, 0 = отключить).
+    pub stream_keepalive_secs: u64,
+    /// Ёмкость внутренней неблокирующей очереди downlink-пакетов на сессию (в пакетах; 0 = `CHANNEL_BUFFER_SIZE`).
+    pub downlink_queue_capacity: usize,
 }
 
 impl Default for AhttpServerConfig {
@@ -257,6 +264,10 @@ impl Default for AhttpServerConfig {
             session_id_header: anet_common::consts::AHTTP_DEFAULT_SESSION_ID_HEADER.to_string(),
             session_id_query_param: anet_common::consts::AHTTP_DEFAULT_SESSION_ID_QUERY_PARAM
                 .to_string(),
+            stream_max_duration_secs:
+                anet_common::consts::AHTTP_DEFAULT_STREAM_MAX_DURATION_SECS,
+            stream_keepalive_secs: anet_common::consts::AHTTP_DEFAULT_STREAM_KEEPALIVE_SECS,
+            downlink_queue_capacity: anet_common::consts::CHANNEL_BUFFER_SIZE,
         }
     }
 }
@@ -301,6 +312,28 @@ impl AhttpServerConfig {
             anet_common::consts::AHTTP_DEFAULT_SESSION_ID_QUERY_PARAM
         } else {
             trimmed
+        }
+    }
+
+    pub fn effective_stream_max_duration(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.stream_max_duration_secs.clamp(5, 3600))
+    }
+
+    pub fn effective_stream_keepalive(&self) -> Option<std::time::Duration> {
+        if self.stream_keepalive_secs == 0 {
+            None
+        } else {
+            Some(std::time::Duration::from_secs(
+                self.stream_keepalive_secs.max(5),
+            ))
+        }
+    }
+
+    pub fn effective_downlink_queue_capacity(&self) -> usize {
+        if self.downlink_queue_capacity == 0 {
+            anet_common::consts::CHANNEL_BUFFER_SIZE
+        } else {
+            self.downlink_queue_capacity.max(64)
         }
     }
 }

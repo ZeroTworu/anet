@@ -170,19 +170,61 @@ block = []
 # 4. server_pub_key: (Опционально) Переопределение публичного ключа для этого конкретного
 #    сервера (если он отличается от глобального в секции [keys]).
 # 5. ssh_user: (Опционально) Переопределение имени пользователя для SSH-транспорта.
+#
+# -------------------------------------------------------------------------
+# Поддерживаемые query-параметры в dsn (можно комбинировать через `&`)
+# -------------------------------------------------------------------------
+# 1) Общие TLS / Stealth-флаги (работают для `wss://`, `https://`, `imaps://`, `wrtc://`):
+#    ?fp=auto|chrome|firefox|safari|randomized   (алиас: tls_fingerprint) — профиль TLS ClientHello и HTTP-заголовков
+#    ?verify=1|0  (true|false|yes|no|on|off, алиас: tls_verify_peer) — проверка сертификата сервера
+#    ?pin=<SHA256_HEX64_или_Base64>              (алиас: tls_pin_sha256) — пиннинг сертификата / SPKI
+#    ?tls_frag=1|0                               (алиас: tls_frag_enabled) — L4-фрагментация первого ClientHello (`tlshello`)
+#    ?tfrag=10..20                               (или одиночное число "16", алиас: tls_frag_length) — размер TCP-кусков ClientHello
+#    ?tdelay=0                                   (или "1..3", алиас: tls_frag_delay_ms) — задержка между кусками ClientHello (мс)
+#
+# 2) WebSocket (`ws://`, `wss://`):
+#    ?pool=N / ?mux=N   — число параллельных WebSocket-соединений (1..8, по умолчанию 4);
+#                         внутренние флаги ANET автоматически вырезаются из URL перед HTTP Upgrade
+#
+# 3) AHTTP (`http://`, `https://`):
+#    ?stream=1|0        — вкл/выкл потоковый `GET /traffic` (`Transfer-Encoding: chunked`, по умолчанию: 1)
+#    ?poll=1|0          — алиас переключения в буферизованный long-poll (`?poll=1` то же, что `?stream=0`)
+#    ?cdn=1             — профиль жёстких CDN (Uplink-батч и H2-окна 48 КБ + перевод Downlink в `?poll=1`, если не задан `?stream=1`)
+#    ?method=POST|PUT   — HTTP-метод для Uplink-запросов (по умолчанию POST)
+#    ?budget=BYTES      — переопределение бюджета коалесценции Uplink-батчи (в байтах)
+#    ?pool=N            — переопределение `[ahttp].tcp_pool_size` (число H2/TCP-клиентов для Uplink)
+#
+# 4) IMAP (`imap://`, `imaps://`):
+#    ?acc=user1@mail.ru:pass1&acc=user2@mail.ru:pass2 — пул аккаунтов Active-Active
+#    Переопределения параметров `[imap]` на лету:
+#      ?max_batch_kb=N (batch_kb), ?batch_coalesce_ms=N (coalesce_ms, batch_ms),
+#      ?fetch_max_messages=N (fetch_max), ?idle_active_poll_ms=N (idle_active_ms),
+#      ?idle_active_window_ms=N, ?idle_refresh_interval_ms=N (idle_ms),
+#      ?expunge_batch_size=N, ?expunge_idle_delay_ms=N,
+#      ?max_inflight_batches=N (max_inflight), ?tx_queue_capacity=N,
+#      ?literal_plus_auto=1|0 (literal_plus)
 # =========================================================================
 
 [ahttp]
 # =========================================================================
-# ANET Client: Транспорт AHTTP (напрямую, Cloudflare / CDNVideo)
+# ANET Client: Транспорт AHTTP (раздельный дуплекс: POST Uplink + Chunked GET Downlink)
 # =========================================================================
-# Поддерживает работу как напрямую к Nginx, так и через Cloudflare / CDN:
+# По умолчанию (напрямую и через Cloudflare) Uplink-пачки шлются через POST /traffic,
+# а Downlink идёт отдельным непрерывным потоком GET /traffic (`Transfer-Encoding: chunked` / H2 DATA).
 #   - Напрямую / Cloudflare: dsn = "https://example.com/api/v2/telemetry"
-#   - Через жёсткие CDN (CDNVideo и др.): dsn = "https://cdn.example.com/api/v2/telemetry?cdn=1"
-#     (ограничивает Uplink-батч до 48 КБ под окно CDN без ожидания WINDOW_UPDATE)
-# Также в dsn поддерживаются query-параметры:
-#   ?method=POST (или PUT / GET), ?cdn=1, ?budget=49152, ?pool=4
-#   ?tls_frag=1 (включить L4 tlshello-фрагментацию ClientHello), ?tfrag=10..20, ?tdelay=0..2
+#   - Через жёсткие буферизующие CDN (CDNVideo и др.): dsn = "https://cdn.example.com/api/v2/telemetry?cdn=1"
+#     (лимит Uplink-батча и H2-окон 48 КБ + откат Downlink в буферизованный ?poll=1)
+# Примечание: для принудительного chunked даже с ?cdn=1 допишите &stream=1;
+#             для буферизованного long-poll без CDN используйте ?poll=1 или ?stream=0.
+
+# --- Режим потокового Downlink ---
+
+# Включить непрерывный потоковый `GET /traffic` (true — по умолчанию; false — long-poll `?poll=1`)
+stream_downlink = true
+
+# Таймаут ожидания очередного чанка/keepalive из потокового `GET /traffic` (сек).
+# Должен быть больше серверного `[ahttp].stream_keepalive_secs` (по умолчанию 20s).
+stream_read_timeout_secs = 35
 
 # --- Параметры параллельности и коалесценции пакетов ---
 
@@ -205,15 +247,15 @@ coalesce_budget_bytes = 131072
 micro_coalesce_us = 500
 micro_coalesce_min_bytes = 256
 
-# --- Управление фоновым опросом (защита от idle RPS-флуда на Cloudflare / CDN) ---
+# --- Управление фоновым опросом (только для ?cdn=1 / ?poll=1 / stream_downlink = false) ---
 
 # Пауза перед запуском опроса при появлении свободного окна без активного скачивания (мс)
 poll_timeout_ms = 10
 
-# Максимум одновременно открытых пустых idle long-poll запросов (1 оптимально для CF/CDN; 0 = без лимита)
+# Максимум одновременно открытых пустых idle long-poll запросов (исторический параметр poll-режима; 1 по умолчанию)
 max_idle_polls = 1
 
-# Базовая пауза после пустого ответа сервера и потолок адаптивного idle backoff (мс)
+# Пауза после мгновенного (< 50мс) пустого poll-ответа (мс) и потолок backoff (мс)
 idle_poll_interval_ms = 25
 idle_backoff_max_ms = 500
 
@@ -385,7 +427,7 @@ timeout_secs = 8
 
 # 4. WebSocket: browser-like HTTP Upgrade и плановая ротация сессий.
 # Для обхода DPI по SNI можно включить L4 tlshello-фрагментацию точечно:
-# dsn = "wss://example.com:8443/socket?tls_frag=1&tfrag=10..20&tdelay=0"
+# dsn = "wss://example.com/socket?pool=4&tls_frag=1&tfrag=10..20&tdelay=0"
 # или полями tls_frag_enabled = true / tls_frag_length = "10..20" / tls_frag_delay_ms = "0"
 [[servers]]
 name = "GM Primary [WS]"
@@ -397,7 +439,14 @@ websocket_max_session_secs = 1500
 # tls_frag_delay_ms = "0"
 timeout_secs = 8
 
-# 5. WebRTC (Ktalk SFU): скрытный транспорт поверх корпоративной ВКС Контур.Толк
+# 5. AHTTP (HTTPS за Cloudflare / Nginx): раздельный дуплекс (POST Uplink + потоковый GET Downlink)
+# Для жёстких буферизующих CDN добавьте ?cdn=1 (или ?poll=1).
+# [[servers]]
+# name = "CF Edge [AHTTP]"
+# dsn = "https://example.com/api/v2/telemetry?fp=chrome&pool=2"
+# timeout_secs = 10
+
+# 6. WebRTC (Ktalk SFU): скрытный транспорт поверх корпоративной ВКС Контур.Толк
 # [[servers]]
 # name = "Ktalk Node [WRTC]"
 # dsn = "wrtc://example.ktalk.ru/example-room-id"

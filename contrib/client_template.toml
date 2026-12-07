@@ -40,15 +40,28 @@ enabled = true
 interval_minutes = 1
 
 [ahttp]
-# --- Параметры параллельности и коалесценции пакетов (напрямую, Cloudflare / CDNVideo) ---
-# В dsn ноды [[servers]] также поддерживаются точечные query-параметры:
-#   ?cdn=1 (профиль для CDNVideo, батч 48 КБ), ?budget=49152, ?pool=4, ?method=POST
+# --- Раздельный дуплекс AHTTP: POST Uplink + потоковый GET Downlink (напрямую, Cloudflare / CDNVideo) ---
+# В dsn ноды [[servers]] поддерживаются query-параметры (можно комбинировать через `&`):
+#   TLS/Stealth (все TLS-транспорты): ?fp=auto|chrome|firefox|safari|randomized, ?verify=1|0, ?pin=<SHA256>,
+#                                     ?tls_frag=1|0, ?tfrag=10..20, ?tdelay=0
+#   AHTTP: ?stream=1|0, ?poll=1|0, ?cdn=1 (48 КБ + ?poll=1), ?method=POST, ?budget=BYTES, ?pool=N
+#   WSS:   ?pool=N / ?mux=N (1..8)
+#   IMAP:  ?acc=user:pass&acc=..., ?max_batch_kb=N, ?batch_coalesce_ms=N, ?fetch_max_messages=N,
+#          ?idle_active_poll_ms=N, ?idle_active_window_ms=N, ?idle_refresh_interval_ms=N,
+#          ?expunge_batch_size=N, ?expunge_idle_delay_ms=N, ?max_inflight_batches=N,
+#          ?tx_queue_capacity=N, ?literal_plus_auto=1|0
 
-# Количество параллельно открываемых HTTP/2 запросов (потоков)
+# Потоковый chunked `GET /traffic` (true — по умолчанию; false — long-poll `?poll=1`)
+stream_downlink = true
+
+# Таймаут ожидания очередного чанка/keepalive из потокового `GET /traffic` (сек)
+stream_read_timeout_secs = 35
+
+# Количество параллельно открываемых HTTP/2 запросов (потоков Uplink)
 concurrency = 12
 # concurrency = 8 # для CDN / Cloudflare
 
-# Количество постоянных независимых TCP/TLS соединений (HTTP/2 клиентов) в Round-Robin пуле
+# Количество постоянных независимых TCP/TLS соединений (HTTP/2 клиентов) в Round-Robin пуле Uplink
 tcp_pool_size = 4
 # tcp_pool_size = 2 # для CDN / Cloudflare
 
@@ -63,7 +76,7 @@ coalesce_budget_bytes = 131072
 micro_coalesce_us = 500
 micro_coalesce_min_bytes = 256
 
-# Управление фоновым опросом (защита от idle RPS-флуда на Cloudflare / CDN)
+# Управление фоновым опросом (только для fallback-режима ?cdn=1 / ?poll=1 / stream_downlink = false)
 poll_timeout_ms = 10
 max_idle_polls = 1
 idle_poll_interval_ms = 25

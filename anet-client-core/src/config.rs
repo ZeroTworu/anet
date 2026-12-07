@@ -730,6 +730,11 @@ pub struct AhttpConfig {
     pub http2_keep_alive_interval_secs: Option<u64>,
     pub http2_keep_alive_timeout_secs: Option<u64>,
     pub http2_keep_alive_while_idle: bool,
+    /// Раздельный потоковый `GET /traffic` (HTTP/1.1 chunked / HTTP/2 DATA stream).
+    /// При `?cdn=1`, `?poll=1` или `?stream=0` в DSN автоматически отключается в пользу конечных poll-ответов.
+    pub stream_downlink: bool,
+    /// Таймаут ожидания очередного чанка/keepalive из потокового `GET /traffic` (сек).
+    pub stream_read_timeout_secs: u64,
 }
 
 impl Default for AhttpConfig {
@@ -779,6 +784,8 @@ impl Default for AhttpConfig {
             http2_keep_alive_interval_secs: Some(20),
             http2_keep_alive_timeout_secs: Some(10),
             http2_keep_alive_while_idle: true,
+            stream_downlink: anet_common::consts::AHTTP_DEFAULT_STREAM_DOWNLINK,
+            stream_read_timeout_secs: anet_common::consts::AHTTP_DEFAULT_STREAM_READ_TIMEOUT_SECS,
         }
     }
 }
@@ -830,6 +837,10 @@ impl AhttpConfig {
         } else {
             trimmed
         }
+    }
+
+    pub fn effective_stream_read_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.stream_read_timeout_secs.max(5))
     }
 }
 

@@ -335,3 +335,11 @@ pub const AHTTP_DEFAULT_RETRY_MAX_MS: u64 = 3_000;
 pub const AHTTP_DEFAULT_MAX_CONSECUTIVE_FAILURES: u32 = 6;
 pub const AHTTP_DEFAULT_RECONNECT_RETRY_MIN_MS: u64 = 350;
 pub const AHTTP_DEFAULT_RECONNECT_RETRY_MAX_MS: u64 = 1_500;
+/// По умолчанию используем потоковый `GET /traffic` (`Transfer-Encoding: chunked`) вместо короткого long-poll.
+pub const AHTTP_DEFAULT_STREAM_DOWNLINK: bool = true;
+/// Максимальная длительность одного потокового `GET /traffic` на сервере (сек) до плановой ротации (ниже 100s лимита Cloudflare).
+pub const AHTTP_DEFAULT_STREAM_MAX_DURATION_SECS: u64 = 55;
+/// Интервал пустых зашифрованных keepalive-кадров в потоковом `GET /traffic` при простое (сек, 0 = выкл).
+pub const AHTTP_DEFAULT_STREAM_KEEPALIVE_SECS: u64 = 20;
+/// Таймаут ожидания очередного чанка/keepalive из потокового `GET /traffic` на клиенте (сек).
+pub const AHTTP_DEFAULT_STREAM_READ_TIMEOUT_SECS: u64 = 35;
