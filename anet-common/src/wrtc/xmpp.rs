@@ -3,6 +3,7 @@ use crate::consts::WRTC_XMPP_CHANNEL_CAPACITY;
 use crate::http_help::BrowserProfile;
 use crate::transport_trait::VpnStream;
 use crate::wrtc::providers::ktalk::KonturTalkProvider;
+use crate::wrtc::jingle::JingleAcceptNegotiation;
 use crate::wrtc::providers::{ProviderKind, RoomBootstrapInfo, WrtcProviderRegistry};
 use crate::wrtc::stealth::generate_random_guest_name;
 use crate::wrtc::xmpp_xml::{parse_xmpp_stanzas, InboundXmpp, XmppBuilder, XmppIceServer};
@@ -43,6 +44,7 @@ impl XmppJsonSender {
 }
 
 pub struct XmppSession {
+    pub provider_kind: ProviderKind,
     pub endpoint_id: String,
     pub conference_id: String,
     pub jid: String,
@@ -1229,6 +1231,7 @@ impl XmppSession {
         });
 
         Ok(Self {
+            provider_kind: bootstrap.provider_kind,
             endpoint_id,
             conference_id: conference_id.to_string(),
             jid,
@@ -1289,6 +1292,7 @@ impl XmppSession {
         candidates: &[String],
         has_data_channel: bool,
         has_video: bool,
+        negotiation: JingleAcceptNegotiation,
     ) -> anyhow::Result<()> {
         let req_id = format!("accept_{:08x}", rand::random::<u32>());
         let cname = crate::wrtc::stealth::generate_random_uuid_v4();
@@ -1356,7 +1360,7 @@ impl XmppSession {
             log::warn!("[XMPP] No valid ICE candidates gathered for session-accept");
         }
 
-        let stanza = XmppBuilder::jingle_session_accept_with_endpoint(
+        let stanza = XmppBuilder::jingle_session_accept_with_negotiation(
             focus_jid,
             &req_id,
             &self.jid,
@@ -1374,6 +1378,7 @@ impl XmppSession {
             &candidate_xml,
             has_data_channel,
             has_video,
+            negotiation,
         );
 
         let effective_video_ssrc = if has_video { video_ssrc } else { 0 };

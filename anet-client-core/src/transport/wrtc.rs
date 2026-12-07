@@ -1101,7 +1101,7 @@ impl ClientTransport for WrtcTransport {
                                 last_stall_check_at = TokioInstant::now();
                                 let rx_age_ms = peer_tx.video_rx_age_ms();
                                 let warmed_ever = !first_client_rx_tx.load(Ordering::Relaxed);
-                                let next_stalled = if warmed_ever || uplink_started_at.elapsed() >= Duration::from_secs(15) {
+                                let next_stalled = if warmed_ever || uplink_started_at.elapsed() >= Duration::from_secs(6) {
                                     let age = rx_age_ms.unwrap_or(u64::MAX);
                                     if dl_video_stalled {
                                         age >= 3_000
@@ -1377,7 +1377,7 @@ impl ClientTransport for WrtcTransport {
                             if has_text_fallback {
                                 last_stall_check_at = TokioInstant::now();
                                 let warmed_ever = !first_client_rx_tx.load(Ordering::Relaxed);
-                                let next_stalled = if warmed_ever || uplink_started_at.elapsed() >= Duration::from_secs(15) {
+                                let next_stalled = if warmed_ever || uplink_started_at.elapsed() >= Duration::from_secs(6) {
                                     let age = rx_age_ms.unwrap_or(u64::MAX);
                                     if dl_video_stalled {
                                         age >= 3_000

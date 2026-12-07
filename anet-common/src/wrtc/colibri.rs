@@ -34,6 +34,18 @@ pub fn client_tag_from_ipv4(ip: Ipv4Addr) -> u16 {
     u16::from_be_bytes([octets[2], octets[3]])
 }
 
+/// Формат JSON-схемы `ReceiverVideoConstraints`, ожидаемый конкретным JVB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoConstraintsFormat {
+    /// Гибридный формат (`selectedEndpoints`/`onStageEndpoints` + `selectedSources`/`onStageSources`
+    /// и двойные ключи в `constraints`), совместимый со старыми форками JVB (Контур.Толк).
+    HybridLegacyEndpointsAndSources,
+    /// Строгая схема современного `jitsi-videobridge` (Colibri2 / JVB 2.3+):
+    /// только `selectedSources`/`onStageSources` и ключи `<ep>-v0` в `constraints`, без устаревших
+    /// полей `*Endpoints`, на которых падает Jackson-десериализатор JVB.
+    StrictSourceNames,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VideoConstraint {
     #[serde(rename = "maxHeight")]
@@ -116,6 +128,43 @@ impl ReceiverVideoConstraints {
             selected_sources: Some(sources.clone()),
             on_stage_sources: Some(sources),
             constraints: Some(map),
+        }
+    }
+
+    /// Приводит ограничения видео к JSON-формату, ожидаемому целевым JVB.
+    pub fn normalized_for(&self, format: VideoConstraintsFormat) -> Self {
+        match format {
+            VideoConstraintsFormat::HybridLegacyEndpointsAndSources => self.clone(),
+            VideoConstraintsFormat::StrictSourceNames => {
+                let normalized_constraints = self.constraints.as_ref().map(|map| {
+                    let mut filtered = HashMap::with_capacity(map.len());
+                    for (key, constraint) in map {
+                        let is_video_source_name = key
+                            .rsplit_once("-v")
+                            .map(|(_, idx)| !idx.is_empty() && idx.bytes().all(|b| b.is_ascii_digit()))
+                            .unwrap_or(false);
+                        let src_key = if is_video_source_name {
+                            key.clone()
+                        } else {
+                            format!("{key}-v0")
+                        };
+                        filtered.insert(src_key, constraint.clone());
+                    }
+                    filtered
+                });
+
+                Self {
+                    colibri_class: self.colibri_class.clone(),
+                    last_n: self.last_n,
+                    assumed_bandwidth_bps: self.assumed_bandwidth_bps,
+                    default_constraints: self.default_constraints.clone(),
+                    selected_endpoints: None,
+                    on_stage_endpoints: None,
+                    selected_sources: self.selected_sources.clone(),
+                    on_stage_sources: self.on_stage_sources.clone(),
+                    constraints: normalized_constraints,
+                }
+            }
         }
     }
 }

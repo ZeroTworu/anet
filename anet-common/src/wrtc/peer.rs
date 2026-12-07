@@ -17,8 +17,10 @@ use crate::wrtc::colibri::{
 };
 use crate::wrtc::jingle::{
     append_remote_audio_ssrc_to_sdp, append_remote_ssrcs_with_rtx_to_sdp,
-    append_remote_video_ssrc_to_sdp, is_valid_jvb_candidate_ip, parse_sdp_answer, JingleSession,
+    append_remote_video_ssrc_to_sdp, is_valid_jvb_candidate_ip, parse_sdp_answer,
+    JingleAcceptNegotiation, JingleSession,
 };
+use crate::wrtc::providers::ProviderKind;
 use crate::wrtc::stealth::generate_random_uuid_v4;
 use crate::wrtc::turns_proxy::{spawn_turns_udp_proxy, TurnsProxyHandle};
 use crate::wrtc::xmpp::XmppSession;
@@ -1316,6 +1318,7 @@ pub struct WrtcPeer {
     pub raw_outgoing_tx: mpsc::Sender<String>,
     pub incoming_rx: Mutex<mpsc::Receiver<ColibriMessage>>,
     pub video_incoming_rx: Mutex<mpsc::Receiver<Bytes>>,
+    pub provider_kind: ProviderKind,
     pub mode: WrtcMode,
     pub dc_is_open: Arc<AtomicBool>,
     pub has_ws: Arc<AtomicBool>,
@@ -1381,6 +1384,11 @@ impl WrtcPeer {
             .unwrap_or(WRTC_VP8_PRIMARY_PAYLOAD_TYPE);
         let has_video_flag = matches!(mode, WrtcMode::MediaVideo | WrtcMode::Auto)
             && (session_opt.map(|s| s.has_video).unwrap_or(false) || mode == WrtcMode::MediaVideo);
+        let provider_kind = xmpp_opt
+            .map(|x| x.provider_kind)
+            .unwrap_or(ProviderKind::KonturTalk);
+        let constraints_format = provider_kind.video_constraints_format();
+        let feedback_policy = provider_kind.jingle_feedback_policy();
         let use_sctp_dc = !matches!(mode, WrtcMode::Ws);
         let video_seq = Arc::new(AtomicU16::new(0));
         let video_ts = Arc::new(AtomicU32::new(0));
@@ -1619,7 +1627,8 @@ impl WrtcPeer {
                                 Some(ReceiverVideoConstraints::new_all(0))
                             };
                             if let Some(constraints) = initial_constraints {
-                                if let Ok(json) = serde_json::to_string(&constraints) {
+                                let normalized = constraints.normalized_for(constraints_format);
+                                if let Ok(json) = serde_json::to_string(&normalized) {
                                     let _ = timeout(
                                         Duration::from_secs(ws_write_timeout),
                                         ws_stream.send(WsMessage::Text(json.into())),
@@ -2217,7 +2226,9 @@ impl WrtcPeer {
                                                             WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
                                                         )
                                                     });
-                                                if let Ok(json) = serde_json::to_string(&constraints) {
+                                                let normalized =
+                                                    constraints.normalized_for(constraints_format);
+                                                if let Ok(json) = serde_json::to_string(&normalized) {
                                                     info!(
                                                         "[WRTC DataChannel] Sent initial ReceiverVideoConstraints on open: {json}"
                                                     );
@@ -2269,7 +2280,13 @@ impl WrtcPeer {
                     info!("[WRTC DataChannel] Operating strictly over Colibri-WS / XMPP with PacketBatcher (use_sctp_dc={use_sctp_dc}).");
                 }
 
-                let sdp_str = session.to_sdp(fallback_ip, fallback_port, 0, local_video_ssrc);
+                let sdp_str = session.to_sdp_with_policy(
+                    fallback_ip,
+                    fallback_port,
+                    0,
+                    local_video_ssrc,
+                    feedback_policy,
+                );
                 initial_remote_sdp = sdp_str.clone();
                 if let Ok(offer) = RTCSessionDescription::offer(sdp_str) {
                     if pc.set_remote_description(offer).await.is_ok() {
@@ -2343,6 +2360,7 @@ impl WrtcPeer {
                                     &local_params.candidates,
                                     session.has_data_channel && use_sctp_dc,
                                     has_video_flag,
+                                    JingleAcceptNegotiation::from_session(session, feedback_policy),
                                 )
                                 .await;
                         }
@@ -2867,6 +2885,7 @@ impl WrtcPeer {
             raw_outgoing_tx,
             incoming_rx: Mutex::new(incoming_rx),
             video_incoming_rx: Mutex::new(video_incoming_rx),
+            provider_kind,
             mode,
             dc_is_open,
             has_ws,
@@ -3298,10 +3317,11 @@ impl WrtcPeer {
     }
 
     pub async fn send_video_constraints(&self, constraints: &ReceiverVideoConstraints) -> AnyhowResult<()> {
+        let normalized = constraints.normalized_for(self.provider_kind.video_constraints_format());
         if let Ok(mut g) = self.active_video_constraints.lock() {
-            *g = Some(constraints.clone());
+            *g = Some(normalized.clone());
         }
-        let json = serde_json::to_string(constraints)?;
+        let json = serde_json::to_string(&normalized)?;
         self.raw_outgoing_tx
             .send(json)
             .await

@@ -3,6 +3,8 @@ pub mod ktalk;
 
 use crate::config::WrtcConfig;
 use crate::http_help::BrowserProfile;
+use crate::wrtc::colibri::VideoConstraintsFormat;
+use crate::wrtc::jingle::JingleFeedbackPolicy;
 use crate::wrtc::xmpp_xml::XmppIceServer;
 
 /// Тип провайдера ВКС-конференции.
@@ -12,6 +14,24 @@ pub enum ProviderKind {
     KonturTalk,
     /// Стандартный инстанс Jitsi Meet (`meet.riddlerx.org`, `meet.egovm.ru` и др.).
     StandardJitsi,
+}
+
+impl ProviderKind {
+    /// Возвращает формат `ReceiverVideoConstraints`, совместимый с JVB данного провайдера.
+    pub const fn video_constraints_format(self) -> VideoConstraintsFormat {
+        match self {
+            ProviderKind::KonturTalk => VideoConstraintsFormat::HybridLegacyEndpointsAndSources,
+            ProviderKind::StandardJitsi => VideoConstraintsFormat::StrictSourceNames,
+        }
+    }
+
+    /// Возвращает политику согласования RTCP-фидбека и RTP header extensions для данного провайдера.
+    pub const fn jingle_feedback_policy(self) -> JingleFeedbackPolicy {
+        match self {
+            ProviderKind::KonturTalk => JingleFeedbackPolicy::LegacyRembOnly,
+            ProviderKind::StandardJitsi => JingleFeedbackPolicy::NegotiateOfferedTwcc,
+        }
+    }
 }
 
 /// Унифицированный результат пред-сигнальной инициализации комнаты ВКС.

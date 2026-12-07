@@ -69,6 +69,43 @@ pub struct JingleTransportInfo {
     pub colibri_ws_url: Option<String>,
 }
 
+/// URI RTP-расширения Transport-Wide Congestion Control (TWCC).
+pub const RTP_HDREXT_TWCC_URI: &str =
+    "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01";
+
+/// Политика согласования RTCP-фидбека и RTP header extensions в SDP и Jingle `session-accept`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JingleFeedbackPolicy {
+    /// Консервативный профиль для Контур.Толк (`goog-remb`/`fir`/`nack`/`pli`, без `<rtp-hdrext>`).
+    #[default]
+    LegacyRembOnly,
+    /// Профиль современного Jitsi Videobridge (JVB 2.3+): зеркалирует предложенные Jicofo
+    /// `transport-cc` и RTP-расширение TWCC в SDP и `session-accept`.
+    NegotiateOfferedTwcc,
+}
+
+/// Параметры согласования RTCP-фидбека и TWCC, передаваемые в Jingle `session-accept`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct JingleAcceptNegotiation {
+    pub policy: JingleFeedbackPolicy,
+    pub audio_twcc_ext_id: Option<u8>,
+    pub video_twcc_ext_id: Option<u8>,
+    pub audio_has_transport_cc: bool,
+    pub video_has_transport_cc: bool,
+}
+
+impl JingleAcceptNegotiation {
+    pub fn from_session(session: &JingleSession, policy: JingleFeedbackPolicy) -> Self {
+        Self {
+            policy,
+            audio_twcc_ext_id: session.audio_twcc_ext_id,
+            video_twcc_ext_id: session.video_twcc_ext_id,
+            audio_has_transport_cc: session.audio_has_transport_cc,
+            video_has_transport_cc: session.video_has_transport_cc,
+        }
+    }
+}
+
 fn default_vp8_pt() -> u8 {
     100
 }
@@ -163,6 +200,14 @@ pub struct JingleSession {
     pub has_data_channel: bool,
     #[serde(default)]
     pub has_video: bool,
+    #[serde(default)]
+    pub audio_twcc_ext_id: Option<u8>,
+    #[serde(default)]
+    pub video_twcc_ext_id: Option<u8>,
+    #[serde(default)]
+    pub audio_has_transport_cc: bool,
+    #[serde(default)]
+    pub video_has_transport_cc: bool,
 }
 
 impl JingleSession {
@@ -175,8 +220,25 @@ impl JingleSession {
         &self,
         fallback_ip: &str,
         fallback_port: u16,
+        remote_ssrc: u32,
+        video_ssrc: u32,
+    ) -> String {
+        self.to_sdp_with_policy(
+            fallback_ip,
+            fallback_port,
+            remote_ssrc,
+            video_ssrc,
+            JingleFeedbackPolicy::LegacyRembOnly,
+        )
+    }
+
+    pub fn to_sdp_with_policy(
+        &self,
+        fallback_ip: &str,
+        fallback_port: u16,
         _remote_ssrc: u32,
         _video_ssrc: u32,
+        feedback_policy: JingleFeedbackPolicy,
     ) -> String {
         let (primary_ip, primary_port) = if let Some(first) = self
             .transport
@@ -271,6 +333,14 @@ impl JingleSession {
 
         let mut audio_pts: Vec<u8> = vec![111];
         let mut audio_fmt_lines = String::from("a=rtpmap:111 opus/48000/2\r\n");
+        match feedback_policy {
+            JingleFeedbackPolicy::LegacyRembOnly => {}
+            JingleFeedbackPolicy::NegotiateOfferedTwcc => {
+                if self.audio_has_transport_cc {
+                    audio_fmt_lines.push_str("a=rtcp-fb:111 transport-cc\r\n");
+                }
+            }
+        }
         for apt_item in &self.audio_payload_types {
             if apt_item.id == 0
                 || audio_pts.contains(&apt_item.id)
@@ -325,6 +395,16 @@ impl JingleSession {
                 }
             }
         }
+        match feedback_policy {
+            JingleFeedbackPolicy::LegacyRembOnly => {}
+            JingleFeedbackPolicy::NegotiateOfferedTwcc => {
+                if let Some(twcc_id) = self.audio_twcc_ext_id {
+                    audio_fmt_lines.push_str(&format!(
+                        "a=extmap:{twcc_id} {RTP_HDREXT_TWCC_URI}\r\n"
+                    ));
+                }
+            }
+        }
         let audio_pts_str = audio_pts
             .iter()
             .map(|p| p.to_string())
@@ -360,13 +440,29 @@ impl JingleSession {
                 100
             };
             let mut video_pts: Vec<u8> = vec![pt];
-            let mut video_fmt_lines = format!(
-                "a=rtpmap:{pt} VP8/90000\r\n\
-                 a=rtcp-fb:{pt} goog-remb\r\n\
-                 a=rtcp-fb:{pt} ccm fir\r\n\
-                 a=rtcp-fb:{pt} nack\r\n\
-                 a=rtcp-fb:{pt} nack pli\r\n"
-            );
+            let mut video_fmt_lines = match feedback_policy {
+                JingleFeedbackPolicy::LegacyRembOnly => format!(
+                    "a=rtpmap:{pt} VP8/90000\r\n\
+                     a=rtcp-fb:{pt} goog-remb\r\n\
+                     a=rtcp-fb:{pt} ccm fir\r\n\
+                     a=rtcp-fb:{pt} nack\r\n\
+                     a=rtcp-fb:{pt} nack pli\r\n"
+                ),
+                JingleFeedbackPolicy::NegotiateOfferedTwcc => {
+                    let mut s = format!(
+                        "a=rtpmap:{pt} VP8/90000\r\n\
+                         a=rtcp-fb:{pt} ccm fir\r\n\
+                         a=rtcp-fb:{pt} nack\r\n\
+                         a=rtcp-fb:{pt} nack pli\r\n"
+                    );
+                    if self.video_has_transport_cc {
+                        s.push_str(&format!("a=rtcp-fb:{pt} transport-cc\r\n"));
+                    } else {
+                        s.push_str(&format!("a=rtcp-fb:{pt} goog-remb\r\n"));
+                    }
+                    s
+                }
+            };
             for vpt in &self.video_payload_types {
                 if vpt.id == 0
                     || video_pts.contains(&vpt.id)
@@ -389,13 +485,32 @@ impl JingleSession {
                 if !vfmtp.is_empty() {
                     video_fmt_lines.push_str(&format!("a=fmtp:{} {}\r\n", vpt.id, vfmtp));
                 }
-                video_fmt_lines.push_str(&format!(
-                    "a=rtcp-fb:{} goog-remb\r\n\
-                     a=rtcp-fb:{} ccm fir\r\n\
-                     a=rtcp-fb:{} nack\r\n\
-                     a=rtcp-fb:{} nack pli\r\n",
-                    vpt.id, vpt.id, vpt.id, vpt.id
-                ));
+                match feedback_policy {
+                    JingleFeedbackPolicy::LegacyRembOnly => {
+                        video_fmt_lines.push_str(&format!(
+                            "a=rtcp-fb:{} goog-remb\r\n\
+                             a=rtcp-fb:{} ccm fir\r\n\
+                             a=rtcp-fb:{} nack\r\n\
+                             a=rtcp-fb:{} nack pli\r\n",
+                            vpt.id, vpt.id, vpt.id, vpt.id
+                        ));
+                    }
+                    JingleFeedbackPolicy::NegotiateOfferedTwcc => {
+                        video_fmt_lines.push_str(&format!(
+                            "a=rtcp-fb:{} ccm fir\r\n\
+                             a=rtcp-fb:{} nack\r\n\
+                             a=rtcp-fb:{} nack pli\r\n",
+                            vpt.id, vpt.id, vpt.id
+                        ));
+                        if self.video_has_transport_cc {
+                            video_fmt_lines
+                                .push_str(&format!("a=rtcp-fb:{} transport-cc\r\n", vpt.id));
+                        } else {
+                            video_fmt_lines
+                                .push_str(&format!("a=rtcp-fb:{} goog-remb\r\n", vpt.id));
+                        }
+                    }
+                }
             }
             let mut video_has_rtx = false;
             for vpt in &self.video_payload_types {
@@ -417,6 +532,16 @@ impl JingleSession {
                         video_fmt_lines.push_str(&format!(
                             "a=rtpmap:{} rtx/{}\r\na=fmtp:{} apt={}\r\n",
                             vpt.id, clock, vpt.id, apt
+                        ));
+                    }
+                }
+            }
+            match feedback_policy {
+                JingleFeedbackPolicy::LegacyRembOnly => {}
+                JingleFeedbackPolicy::NegotiateOfferedTwcc => {
+                    if let Some(twcc_id) = self.video_twcc_ext_id {
+                        video_fmt_lines.push_str(&format!(
+                            "a=extmap:{twcc_id} {RTP_HDREXT_TWCC_URI}\r\n"
                         ));
                     }
                 }
@@ -561,7 +686,8 @@ fn extract_first_media_formats(current_sdp: &str, media_prefix: &str) -> (Option
         } else if in_target_media
             && (line.starts_with("a=rtpmap:")
                 || line.starts_with("a=fmtp:")
-                || line.starts_with("a=rtcp-fb:"))
+                || line.starts_with("a=rtcp-fb:")
+                || line.starts_with("a=extmap:"))
         {
             fmt_lines.push_str(line);
             fmt_lines.push_str("\r\n");
