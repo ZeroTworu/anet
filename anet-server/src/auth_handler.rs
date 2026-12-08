@@ -755,6 +755,7 @@ impl ServerAuthHandler {
             session_id: session_id.clone(),
             nonce_prefix,
             remote_addr: ArcSwap::new(Arc::new(remote_addr)),
+            prev_remote_addr: arc_swap::ArcSwapOption::empty(),
             fingerprint: temp_info.client_fingerprint.clone(),
             user_id,
             protocol: protocol.to_string(),

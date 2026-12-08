@@ -20,7 +20,7 @@
 3. **Поддержка UDP-фрагментации хендшейка (`DatagramReassembler`):** Первые пакеты рукопожатия (до появления сессионного ключа) могут дробиться клиентом на $N$ независимых UDP-фрагментов со случайными точками разреза и наносекундным джиттером (`[stealth] frag_enabled = true`) и собираться на сервере даже при перестановке датаграмм в сети (работает как в `Plain`, так и внутри `STUN`-обёртки).
 4. **Zero-Copy дешифрация на месте (`unwrap_masked_datagram_in_place` / `unwrap_packet_in_place`):** Приём пакетов в `AnetUdpSocket` и `MultiKeyAnetUdpSocket` выполняется в стековом буфере без промежуточных аллокаций кучи, после чего чистый QUIC-пакет передаётся напрямую в слайс `IoSliceMut` движка `quinn`.
 5. **Адаптивный расчёт окон BDP, динамический MTU и BBR/Cubic:** Модуль `anet-common/src/quic_settings.rs` вычисляет окна управления потоком по формуле $\text{BDP} \times 2.5$, учитывает оверхед выбранной маски (`+38` / `+53` / `+58` Б) и синхронизирует потолок Downlink с сервером через RFC 9000 `max_udp_payload_size`.
-6. **Бесшовная миграция адреса (NAT Rebinding) и Port Hopping:** При естественной смене IP/порта клиента или принудительной ротации `src_port` (`port_hop_interval`, с опциональным `port_hop_ports` через DNAT) `AnetUdpSocket` держит старый сокет в 2-секундном drain-окне, а сервер бесшовно мигрирует сессию по `nonce_prefix` без разрыва QUIC и TUN.
+6. **Бесшовная миграция адреса (NAT Rebinding) и Port Hopping:** При естественной смене IP/порта клиента или принудительной ротации `src_port` (`port_hop_interval`, с опциональным `port_hop_ports` через DNAT) `AnetUdpSocket` держит старый сокет в 10-секундном drain-окне, а сервер хранит оба адреса (`old_addr` и `new_addr`) в `clients_by_addr` и бесшовно мигрирует сессию по `nonce_prefix` без разрыва QUIC и TUN.
 
 ---
 
@@ -252,7 +252,7 @@
      S -> C(new_port): 0101 0000 2112 a442 <тот же tx_id>           (20 Б UDP payload: STUN Binding Success Resp)
      ```
   3. Сразу после первого `RTP`/`STUN`/`ASTP`-пакета с `new_port` сервер переводит весь Downlink на `new_port` (в логе сервера: `[Registry] Client <IP> roamed from <old> to <new>`).
-  4. **Признак проблемы, если что-то пошло не так:** если после хопа идут `ICMP port unreachable` на старый порт — не сработал 2-секундный drain; если после хопа на сервере сыпятся `no session for <old_addr>` — сервер потерял `old_addr` раньше миграции QUIC; если при `port_hop_ports` нет ответов — на сервере отсутствует правило `iptables`/`nftables` REDIRECT.
+  4. **Признак проблемы, если что-то пошло не так:** если после хопа идут `ICMP port unreachable` на старый порт — не сработал 10-секундный drain; если после хопа пропадает Downlink — проверь в серверном логе, что оба адреса (`old_addr` и `new_addr`) обслуживаются до завершения QUIC Path Validation; если при `port_hop_ports` нет ответов — на сервере отсутствует правило `iptables`/`nftables` REDIRECT.
 
 ---
 
@@ -312,7 +312,7 @@ config.enable_segmentation_offload(false);
    * Каждый клиент самостоятельно выбирает случайный интервал из диапазона `port_hop_interval` (формат `"min..max"` в секундах, нижний защитный предел `5` с; `"0"` или `""` отключают).
    * В момент хопа (`AnetUdpSocket::perform_port_hop`):
      * Открывается новый локальный `UdpSocket` на случайном `src_port` (`0.0.0.0:0` или `[::]:0`) с тюнингом буферов `SO_RCVBUF`/`SO_SNDBUF` (4 МиБ) и атомарно подменяется в `ArcSwap<UdpSocket>` (`AnetUdpPoller` автоматически опрашивает новый сокет).
-     * Старый локальный сокет переводится в `ArcSwapOption<DrainingSocket>` на **2 секунды**, чтобы все пакеты в полёте дошли до `quinn` и BBR не сбросил окно.
+     * Старый локальный сокет переводится в `ArcSwapOption<DrainingSocket>` на **10 секунд** (длиннее `keep_alive_interval = 7s`), чтобы все пакеты в полёте и возможный серверный push в idle дошли до `quinn` и BBR не сбросил окно.
      * Сохраняемый `recv_waker` будит драйвер `quinn`, если соединение находилось в idle-состоянии на старом сокете.
      * В режиме `udp_mask = "rtp_vp8"` первым пакетом по новому 5-tuple улетает короткий `STUN Binding Request` с 4-байтным `nonce_prefix` клиента (сервер отвечает 20-байтным `STUN Binding Success Response`, не сбрасывая преждевременно `old_addr` в `clients_by_addr` до прихода первого реального QUIC-пакета с нового порта).
    * Фоновая задача Port Hopping завершается автоматически по `connection.closed()` и через `ConnectionResult.shutdown_hook`.

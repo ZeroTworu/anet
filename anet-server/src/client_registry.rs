@@ -30,6 +30,9 @@ pub struct ClientTransportInfo {
     pub session_id: String,
     pub nonce_prefix: [u8; 4],
     pub remote_addr: ArcSwap<SocketAddr>,
+    /// Предыдущий адрес клиента (сохраняется в `clients_by_addr` во время миграции/Port Hopping,
+    /// чтобы Quinn мог завершить отправку in-flight пакетов и RFC 9000 Path Validation без обрыва).
+    pub prev_remote_addr: ArcSwapOption<(SocketAddr, Instant)>,
     pub fingerprint: String,
     pub user_id: Option<String>,
     pub protocol: String, // "quic" | "ssh" | "vnc" | "ws"
@@ -109,6 +112,7 @@ mod tests {
             session_id: session_id.to_string(),
             nonce_prefix: [1, 2, 3, 4],
             remote_addr: ArcSwap::new(Arc::new("127.0.0.1:12345".parse().unwrap())),
+            prev_remote_addr: ArcSwapOption::empty(),
             fingerprint: fingerprint.to_string(),
             user_id: None,
             protocol: "quic".to_string(),
@@ -195,6 +199,39 @@ mod tests {
         assert_eq!(registry.active_session_count_for_fingerprint("fp-ws"), 0);
         assert!(registry.active_session_counts().is_empty());
     }
+
+    #[tokio::test]
+    async fn roaming_keeps_previous_addr_accessible_and_cleans_up_on_next_hop() {
+        let registry = registry();
+        let client = client("sess-hop", "fp-hop");
+        let addr1: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        let addr2: SocketAddr = "127.0.0.1:22345".parse().unwrap();
+        let addr3: SocketAddr = "127.0.0.1:32345".parse().unwrap();
+
+        registry.pre_register_client(client.clone());
+        assert!(registry.get_by_addr(&addr1).is_some());
+
+        // Первый прыжок: оба адреса должны быть доступны для try_send
+        registry.update_client_addr(&client, addr2);
+        assert!(registry.get_by_addr(&addr1).is_some());
+        assert!(registry.get_by_addr(&addr2).is_some());
+        assert_eq!(**client.remote_addr.load(), addr2);
+
+        // Запоздалый пакет со старого адреса в grace-окне не должен перекидывать remote_addr обратно
+        registry.update_client_addr(&client, addr1);
+        assert_eq!(**client.remote_addr.load(), addr2);
+
+        // Второй прыжок: addr1 вытесняется, addr2 и addr3 оба доступны
+        registry.update_client_addr(&client, addr3);
+        assert!(registry.get_by_addr(&addr1).is_none());
+        assert!(registry.get_by_addr(&addr2).is_some());
+        assert!(registry.get_by_addr(&addr3).is_some());
+
+        // Удаление клиента должно очистить оба адреса
+        registry.remove_client(&client).await;
+        assert!(registry.get_by_addr(&addr2).is_none());
+        assert!(registry.get_by_addr(&addr3).is_none());
+    }
 }
 
 struct SuspendedSession {
@@ -203,6 +240,8 @@ struct SuspendedSession {
 }
 
 const RESUME_WINDOW: Duration = Duration::from_secs(anet_common::consts::WS_DEFAULT_RESUME_WINDOW_SECS);
+/// Окно подавления ping-pong роуминга для запоздалых пакетов со старого сокета при Port Hopping.
+const ROAM_REORDER_GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub struct ClientRegistry {
@@ -527,6 +566,7 @@ impl ClientRegistry {
                 }
                 self.clients_by_prefix.remove(&displaced.nonce_prefix);
                 self.clients_by_ip.remove(&displaced.assigned_ip);
+                self.remove_client_addrs(&displaced);
                 if displaced.assigned_ip != client_info.assigned_ip {
                     self.clear_shaper_limit(&displaced.assigned_ip);
                     if let Ok(ip_addr) = displaced.assigned_ip.parse::<Ipv4Addr>() {
@@ -550,13 +590,12 @@ impl ClientRegistry {
                 if let Some(conn) = displaced.quic_conn.swap(None) {
                     conn.close(0u32.into(), b"Disconnected by admin");
                 }
-                let displaced_addr = **displaced.remote_addr.load();
                 self.quic_router.remove(&displaced.assigned_ip);
                 if let Ok(ip_addr) = displaced.assigned_ip.parse::<Ipv4Addr>() {
                     self.ipv4_router.remove(&ip_addr);
                 }
                 self.clients_by_prefix.remove(&displaced.nonce_prefix);
-                self.clients_by_addr.remove(&displaced_addr);
+                self.remove_client_addrs(&displaced);
             }
         }
 
@@ -614,7 +653,6 @@ impl ClientRegistry {
 
     pub async fn remove_client(&self, client_info: &ClientTransportInfo) {
         let client_ip = &client_info.assigned_ip;
-        let remote_addr = **client_info.remote_addr.load();
 
         self.suspended_sessions.remove(&client_info.session_id);
 
@@ -647,10 +685,7 @@ impl ClientRegistry {
                     .remove_if(&client_info.nonce_prefix, |_, current| {
                         current.session_id == client_info.session_id
                     });
-                self.clients_by_addr
-                    .remove_if(&remote_addr, |_, current| {
-                        current.session_id == client_info.session_id
-                    });
+                self.remove_client_addrs(client_info);
                 self.clear_shaper_limit(client_ip);
 
                 // Очищаем локальные счетчики трафика только если у этого ключа+протокола больше нет живых сессий
@@ -680,7 +715,6 @@ impl ClientRegistry {
 
     pub fn suspend_client(&self, client_info: Arc<ClientTransportInfo>) {
         let client_ip = client_info.assigned_ip.clone();
-        let remote_addr = **client_info.remote_addr.load();
 
         // АТОМАРНАЯ ЗАЩИТА: очищаем роутер и переводим сессию в suspended ТОЛЬКО если
         // в таблице активных клиентов сейчас действительно числится именно ЭТА сессия,
@@ -708,10 +742,7 @@ impl ClientRegistry {
             .remove_if(&client_info.nonce_prefix, |_, current| {
                 current.session_id == client_info.session_id
             });
-        self.clients_by_addr
-            .remove_if(&remote_addr, |_, current| {
-                current.session_id == client_info.session_id
-            });
+        self.remove_client_addrs(&client_info);
 
         // ПРИМЕЧАНИЕ: лимит скорости намеренно НЕ снимается — плановая
         // ротация WS-сессии ожидаемо резюмируется на том же assigned_ip, и
@@ -813,10 +844,40 @@ impl ClientRegistry {
             .map(|entry| entry.value().clone())
     }
 
+    fn remove_client_addrs(&self, client_info: &ClientTransportInfo) {
+        let remote_addr = **client_info.remote_addr.load();
+        self.clients_by_addr
+            .remove_if(&remote_addr, |_, current| {
+                current.session_id == client_info.session_id
+            });
+        if let Some(prev) = client_info.prev_remote_addr.swap(None) {
+            self.clients_by_addr.remove_if(&prev.0, |_, current| {
+                current.session_id == client_info.session_id
+            });
+        }
+    }
+
     pub fn update_client_addr(&self, client_info: &Arc<ClientTransportInfo>, new_addr: SocketAddr) {
-        // NAT rebinding is rare. Keep the common path read-only and allocation-free instead of
-        // swapping a new Arc for every received QUIC datagram.
+        // NAT rebinding / Port Hopping is rare. Keep the common path read-only and allocation-free
+        // instead of swapping a new Arc for every received QUIC datagram.
         if **client_info.remote_addr.load() == new_addr {
+            return;
+        }
+
+        // Запоздалые/переупорядоченные пакеты со старого draining-сокета сразу после Port Hop
+        // не должны вызывать ping-pong переключение remote_addr обратно.
+        if let Some(prev) = client_info.prev_remote_addr.load_full() {
+            if prev.0 == new_addr && prev.1.elapsed() < ROAM_REORDER_GRACE {
+                return;
+            }
+        }
+
+        // Не воскрешаем уже вытесненную/удалённую сессию в clients_by_addr.
+        let still_registered = self
+            .clients_by_prefix
+            .get(&client_info.nonce_prefix)
+            .is_some_and(|current| current.session_id == client_info.session_id);
+        if !still_registered {
             return;
         }
 
@@ -827,18 +888,25 @@ impl ClientRegistry {
             return;
         }
 
-        if let Some((_, client)) = self
-            .clients_by_addr
-            .remove_if(&old_addr, |_, current| {
-                current.session_id == client_info.session_id
-            })
-        {
-            self.clients_by_addr.insert(new_addr, client);
-            info!(
-                "[Registry] Client {} roamed from {} to {}",
-                client_info.assigned_ip, old_addr, new_addr
-            );
+        // Оставляем old_addr в clients_by_addr до следующего прыжка (или удаления сессии):
+        // во время RFC 9000 Path Validation и drain-окна серверный Quinn продолжает слать
+        // уже поставленные в очередь пакеты на old_addr и одновременно шлёт PATH_CHALLENGE на new_addr.
+        let evicted_prev = client_info
+            .prev_remote_addr
+            .swap(Some(Arc::new((old_addr, Instant::now()))));
+        if let Some(prev) = evicted_prev {
+            if prev.0 != new_addr && prev.0 != old_addr {
+                self.clients_by_addr.remove_if(&prev.0, |_, current| {
+                    current.session_id == client_info.session_id
+                });
+            }
         }
+
+        self.clients_by_addr.insert(new_addr, client_info.clone());
+        info!(
+            "[Registry] Client {} roamed from {} to {}",
+            client_info.assigned_ip, old_addr, new_addr
+        );
     }
 
     pub async fn route_packet_to_ipv4(&self, dst_ip: Ipv4Addr, packet: Bytes) {

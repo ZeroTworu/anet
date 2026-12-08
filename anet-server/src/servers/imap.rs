@@ -1375,6 +1375,7 @@ mod tests {
             session_id: session_id.to_string(),
             nonce_prefix: [1, 2, 3, 4],
             remote_addr: ArcSwap::new(Arc::new("127.0.0.1:50000".parse().unwrap())),
+            prev_remote_addr: ArcSwapOption::empty(),
             fingerprint: "fp".to_string(),
             user_id: None,
             protocol: "imap".to_string(),

@@ -15,13 +15,13 @@ use anet_common::udp_finalmask::{
 use anet_common::udp_poller::TokioUdpPoller;
 use bytes::Bytes;
 use dashmap::DashMap;
-use log::warn;
+use log::{debug, warn};
 use quinn::{
     AsyncUdpSocket, UdpPoller,
     udp::{RecvMeta, Transmit},
 };
 use std::fmt::{Debug, Formatter, Result as FmtResult};
-use std::io::{Error as IoError, ErrorKind, IoSliceMut, Result as IoResult};
+use std::io::{Error as IoError, IoSliceMut, Result as IoResult};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -177,10 +177,14 @@ impl AsyncUdpSocket for MultiKeyAnetUdpSocket {
                 .try_send_to(&wrapped, transmit.destination)
                 .map(|_| ())
         } else {
-            Err(IoError::new(
-                ErrorKind::NotConnected,
-                format!("no session for {}", transmit.destination),
-            ))
+            // Не возвращаем Err(NotConnected) в Quinn: любая ошибка try_send кроме WouldBlock
+            // немедленно роняет серверное QUIC-соединение (`I/O error: no session for ...`).
+            // Для уже удалённого/вытесненного адреса безопасно дропнуть UDP-датаграмму.
+            debug!(
+                "[Socket] Dropping UDP datagram for unknown/expired session {}",
+                transmit.destination
+            );
+            Ok(())
         }
     }
 

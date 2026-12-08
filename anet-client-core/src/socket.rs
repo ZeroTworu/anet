@@ -25,9 +25,9 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 
-/// Переходное окно чтения со старого сокета при Port Hopping, чтобы не терять
-/// in-flight пакеты и не сбрасывать окно BBR.
-const PORT_HOP_DRAIN_DURATION: Duration = Duration::from_secs(2);
+/// Переходное окно чтения со старого сокета при Port Hopping (> keep_alive_interval),
+/// чтобы не терять in-flight пакеты и серверный push в idle до завершения миграции пути.
+const PORT_HOP_DRAIN_DURATION: Duration = Duration::from_secs(10);
 
 struct DrainingSocket {
     io: Arc<UdpSocket>,
@@ -299,6 +299,11 @@ impl AsyncUdpSocket for AnetUdpSocket {
         } else {
             if let Ok(mut guard) = self.recv_waker.lock() {
                 *guard = Some(cx.waker().clone());
+            }
+            // Если perform_port_hop успел подменить сокет между load_full() и сохранением waker,
+            // сразу будим драйвер Quinn, чтобы зарегистрировать новый fd в epoll/kqueue.
+            if !Arc::ptr_eq(&active_sock, &*self.io.load()) {
+                cx.waker().wake_by_ref();
             }
             Poll::Pending
         }
