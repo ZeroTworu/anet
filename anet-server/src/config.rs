@@ -125,6 +125,12 @@ pub struct ServerCoreConfig {
     pub ahttp_path: String,
     pub ssh_host_key: String,
     pub ssh_banner: Option<String>,
+    /// Опциональный дополнительный секрет для вывода Ed25519-ключа SSH `publickey`-шлюза.
+    /// Если не задан — ключ выводится детерминированно из `server_pub_key`.
+    pub ssh_auth_secret: Option<String>,
+    /// Опциональное переопределение команды `exec` для запуска ASTP-туннеля внутри SSH-канала.
+    /// Если не задано — используется дефолтное значение `"anet-vpn"`.
+    pub ssh_exec_command: Option<String>,
     pub wrtc_room_url: Option<String>,
     pub wrtc_media_keepalive_interval_ms: u64,
     pub wrtc_ping_interval_secs: u64,
@@ -146,6 +152,8 @@ impl Default for ServerCoreConfig {
             ahttp_path: "/api/v2/telemetry".to_string(),
             ssh_host_key: "/etc/ssh/ssh_host_rsa_key".to_string(),
             ssh_banner: None,
+            ssh_auth_secret: None,
+            ssh_exec_command: None,
             wrtc_room_url: None,
             wrtc_media_keepalive_interval_ms: 20,
             wrtc_ping_interval_secs: 30,

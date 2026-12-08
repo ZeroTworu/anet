@@ -8,6 +8,7 @@ pub mod handshake_fragmentation;
 pub mod jitter;
 pub mod padding_utils;
 pub mod quic_settings;
+pub mod ssh_stealth;
 pub mod stream_framing;
 pub mod transport;
 pub mod transport_trait;

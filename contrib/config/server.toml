@@ -48,6 +48,9 @@ ahttp_bind_to = "127.0.0.1:8081" # Биндим на локалхост для N
 ahttp_path = "/api/v2/telemetry"
 
 ssh_host_key = "/opt/anet/anet_ssh_host_key"
+# ssh_banner = "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5" # Строка идентификации SSH-сервера (RFC 4253)
+# ssh_auth_secret = ""                  # Опциональный секрет для Ed25519-ключа SSH publickey-шлюза (пусто -> SHA256(server_pub_key))
+# ssh_exec_command = ""                 # Опциональное переопределение команды exec (пусто -> "anet-vpn"; должно совпадать с клиентом)
 
 # Маскированный транспорт WebRTC поверх Контур.Толк (Ktalk / Jitsi SFU)
 # wrtc_room_url = "wrtc://example.ktalk.ru/example-room-id"
@@ -318,9 +321,11 @@ tls_frag_length = "10..20"
 tls_frag_delay_ms = "0"
 
 # -------------------------------------------------------------------------
-# Старая ASTP-фрагментация первого пакета (QUIC / VNC)
+# Фрагментация стартового хендшейка (QUIC / SSH / VNC)
 # -------------------------------------------------------------------------
-# Режет первый ответный пакет сервера уже после установки транспорта (полезно для `quic` и `vnc`).
+# В QUIC/VNC режет первый ответный пакет ASTP; в SSH (`SshHandshakeFragStream`)
+# разбивает на случайные TCP-сегменты открытые `SSH-2.0-...` баннер и `SSH_MSG_KEXINIT`,
+# после чего переходит в zero-overhead pass-through.
 # Новый синтаксис диапазона `frag_chunks = "X..Y"` (как в Xcore) имеет приоритет над min/max.
 frag_enabled = false
 frag_chunks = "2..4"
@@ -333,7 +338,7 @@ frag_max_chunks = 3
 #   tls_frag_length = "8..16"
 #   tls_frag_delay_ms = "1..3"
 #   frag_enabled = false
-# Пресет 2 (Старая ASTP-фрагментация для QUIC/VNC):
+# Пресет 2 (Фрагментация стартового хендшейка QUIC / SSH / VNC):
 #   tls_frag_enabled = false
 #   frag_enabled = true
 #   frag_chunks = "2..4"

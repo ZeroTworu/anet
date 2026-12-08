@@ -1,11 +1,14 @@
 use crate::config::WrtcConfig;
-use crate::consts::NONCE_LEN;
+use crate::consts::{
+    normalize_ssh_auth_secret, normalize_ssh_banner, normalize_ssh_exec_command, NONCE_LEN,
+};
 use crate::crypto_utils::{create_handshake_cipher, sign_data};
 use crate::handshake_fragmentation::{FragmentConfig, send_fragmented_datagrams};
 use crate::http_help::BrowserProfile;
 use crate::protocol::{
     DhClientExchange, Message, TransportProbeRequest, TransportProbeResponse, message::Content,
 };
+use crate::ssh_stealth::{derive_ssh_gate_private_key_from_b64, openssh_preferred_client};
 use crate::stream_framing::{frame_packet, read_next_packet};
 use crate::udp_finalmask::{
     UdpMask, parse_stun_packet, random_stun_tx_id, wrap_stun_packet,
@@ -106,6 +109,9 @@ pub struct ProbeTarget {
     pub websocket_url: Option<String>,
     pub ahttp_handshake_path: String,
     pub ssh_user: String,
+    pub ssh_banner: Option<String>,
+    pub ssh_auth_secret: Option<String>,
+    pub ssh_exec_command: Option<String>,
     pub server_pub_key: String,
     pub quic_udp_mask: UdpMask,
 }
@@ -713,10 +719,17 @@ async fn probe_ssh(target: &ProbeTarget, timeout_dur: Duration) -> Result<(u32, 
     let full_started = Instant::now();
     let addr = resolve_socket_addr(&target.host_port).await?;
     let (probe_pkt, expected_nonce) = build_transport_probe_packet(&target.server_pub_key)?;
+    let gate_key = derive_ssh_gate_private_key_from_b64(
+        &target.server_pub_key,
+        target.ssh_auth_secret.as_deref(),
+    )?;
+    let banner = normalize_ssh_banner(target.ssh_banner.as_deref());
+    let exec_command = normalize_ssh_exec_command(target.ssh_exec_command.as_deref());
 
     let fut = async {
         let ssh_config = Arc::new(russh::client::Config {
-            client_id: russh::SshId::Standard(crate::consts::DEFAULT_SSH_BANNER.into()),
+            client_id: russh::SshId::Standard(banner.into()),
+            preferred: openssh_preferred_client(),
             nodelay: true,
             ..Default::default()
         });
@@ -733,16 +746,21 @@ async fn probe_ssh(target: &ProbeTarget, timeout_dur: Duration) -> Result<(u32, 
         } else {
             target.ssh_user.as_str()
         };
-        let auth_res = session.authenticate_none(user).await?;
+        let auth_res = session
+            .authenticate_publickey(
+                user,
+                russh::keys::PrivateKeyWithHashAlg::new(Arc::new(gate_key), None),
+            )
+            .await?;
         if !auth_res.success() {
             let _ = session
                 .disconnect(russh::Disconnect::ByApplication, "probe", "en")
                 .await;
-            return Err(anyhow!("SSH auth_none rejected"));
+            return Err(anyhow!("SSH publickey gate rejected"));
         }
 
         let channel = session.channel_open_session().await?;
-        channel.exec(true, "anet-vpn").await?;
+        channel.exec(true, exec_command.as_str()).await?;
         let handshake_rtt = full_started.elapsed().as_millis().max(1) as u32;
 
         let mut stream = channel.into_stream();
@@ -1525,14 +1543,28 @@ pub fn extract_probe_targets_from_toml(raw_toml: &str) -> Vec<ProbeTarget> {
         .trim()
         .to_string();
 
-    let default_ssh_user = root_map
-        .get("transport")
-        .and_then(|t| t.as_table())
+    let transport_tbl = root_map.get("transport").and_then(|t| t.as_table());
+    let default_ssh_user = transport_tbl
         .and_then(|t| t.get("ssh_user"))
         .and_then(|v| v.as_str())
         .unwrap_or("hanyuu")
         .trim()
         .to_string();
+    let default_ssh_banner = transport_tbl
+        .and_then(|t| t.get("ssh_banner"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let default_ssh_auth_secret = transport_tbl
+        .and_then(|t| t.get("ssh_auth_secret"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| normalize_ssh_auth_secret(Some(s)))
+        .map(str::to_string);
+    let default_ssh_exec_command = transport_tbl
+        .and_then(|t| t.get("ssh_exec_command"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     let ahttp_handshake_path = root_map
         .get("ahttp")
@@ -1589,12 +1621,33 @@ pub fn extract_probe_targets_from_toml(raw_toml: &str) -> Vec<ProbeTarget> {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| global_pub_key.clone());
 
-        let ssh_user = tbl
+        let mut ssh_user = tbl
             .get("ssh_user")
             .and_then(|v| v.as_str())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| default_ssh_user.clone());
+
+        let mut ssh_banner = tbl
+            .get("ssh_banner")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| default_ssh_banner.clone());
+
+        let mut ssh_auth_secret = tbl
+            .get("ssh_auth_secret")
+            .and_then(|v| v.as_str())
+            .and_then(|s| normalize_ssh_auth_secret(Some(s)))
+            .map(str::to_string)
+            .or_else(|| default_ssh_auth_secret.clone());
+
+        let mut ssh_exec_command = tbl
+            .get("ssh_exec_command")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| default_ssh_exec_command.clone());
 
         let dsn_opt = tbl
             .get("dsn")
@@ -1716,6 +1769,38 @@ pub fn extract_probe_targets_from_toml(raw_toml: &str) -> Vec<ProbeTarget> {
             }
         }
 
+        if protocol == ProbeProtocol::Ssh {
+            if let Ok(parsed_url) = url::Url::parse(&dsn) {
+                for (k, v) in parsed_url.query_pairs() {
+                    match k.as_ref() {
+                        "user" | "ssh_user" => {
+                            let trimmed = v.trim();
+                            if !trimmed.is_empty() {
+                                ssh_user = trimmed.to_string();
+                            }
+                        }
+                        "banner" | "ssh_banner" => {
+                            let trimmed = v.trim();
+                            if !trimmed.is_empty() {
+                                ssh_banner = Some(trimmed.to_string());
+                            }
+                        }
+                        "secret" | "ssh_auth_secret" => {
+                            ssh_auth_secret =
+                                normalize_ssh_auth_secret(Some(&v)).map(str::to_string);
+                        }
+                        "exec" | "ssh_exec_command" => {
+                            let trimmed = v.trim();
+                            if !trimmed.is_empty() {
+                                ssh_exec_command = Some(trimmed.to_string());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
         targets.push(ProbeTarget {
             endpoint_index: idx,
             group_id,
@@ -1727,6 +1812,9 @@ pub fn extract_probe_targets_from_toml(raw_toml: &str) -> Vec<ProbeTarget> {
             websocket_url,
             ahttp_handshake_path: ahttp_handshake_path.clone(),
             ssh_user,
+            ssh_banner,
+            ssh_auth_secret,
+            ssh_exec_command,
             server_pub_key,
             quic_udp_mask,
         });

@@ -219,18 +219,19 @@ abort_on_ip_change = true
 # -------------------------------------------------------------------------
 # L4 TCP-фрагментация TLS ClientHello (`tlshello`)
 # -------------------------------------------------------------------------
-# ЧЕМ ОТЛИЧАЕТСЯ ОТ СТАРОЙ ASTP-ФРАГМЕНТАЦИИ (`frag_enabled`):
+# ЧЕМ ОТЛИЧАЕТСЯ ОТ `frag_enabled`:
 #   - `tls_frag_*` (`tlshello`) работает НА ПРОВОДЕ ДО ШИФРОВАНИЯ (L4 TCP): режет первый TLS ClientHello
 #     (`0x16 0x03`, открытый SNI) на мелкие TCP-чанки длиной `tls_frag_length` (с паузой `tls_frag_delay_ms`)
 #     для обхода DPI по SNI во всех TLS-транспортах (WSS, AHTTP, IMAPS, WRTC, TURNS Proxy).
-#   - Старая ASTP-фрагментация (`frag_enabled`) режет первый фрейм ПОСЛЕ установки транспорта —
-#     подходит только для не-TLS транспортов `quic` и `vnc` (в SSH внутри шифрованного канала отключена).
+#   - `frag_enabled` разбивает стартовый хендшейк не-TLS транспортов на `frag_chunks` кусков:
+#     в `quic` и `vnc` режет первый пакет ASTP, а в `ssh` (`SshHandshakeFragStream`) — открытые
+#     TCP-пакеты баннера `SSH-2.0-...` и `SSH_MSG_KEXINIT` до шифрования.
 # Формат диапазонов (как в Xcore): "X..Y" или одиночное число "N".
 tls_frag_enabled = false
 tls_frag_length = "10..20"
 tls_frag_delay_ms = "0"
 
-# Старая ASTP-фрагментация первого пакета (QUIC / VNC); `frag_chunks` имеет приоритет над min/max
+# Фрагментация стартового хендшейка (QUIC / SSH / VNC); `frag_chunks` имеет приоритет над min/max
 frag_enabled = false
 frag_chunks = "2..4"
 frag_min_chunks = 2
@@ -239,7 +240,7 @@ frag_max_chunks = 3
 # Готовые пресеты маскировки (при необходимости раскомментируйте нужный блок вместо значений выше):
 # Пресет 1 (Жёсткий ТСПУ / режим «БС»): tls_frag_enabled = true, tls_frag_length = "8..16", tls_frag_delay_ms = "1..3", frag_enabled = false (+ [wrtc].turns_proxy_priority = true)
 # Пресет 2 (Мягкий DPI, без задержек):   tls_frag_enabled = true, tls_frag_length = "10..20", tls_frag_delay_ms = "0", frag_enabled = false
-# Пресет 3 (QUIC / VNC ASTP-резка):      tls_frag_enabled = false, frag_enabled = true, frag_chunks = "2..4"
+# Пресет 3 (QUIC / SSH / VNC хендшейк):  tls_frag_enabled = false, frag_enabled = true, frag_chunks = "2..4"
 
 min_jitter_ns = 1000000   # 1 ms
 max_jitter_ns = 5000000   # 5 ms
@@ -313,6 +314,14 @@ udp_mask = "rtp_vp8"
 #   port_hop_ports    — опциональный диапазон dst_port сервера ("20000..30000" при наличии DNAT на сервере)
 port_hop_interval = "120..300"
 port_hop_ports = ""
+
+[transport]
+# Глобальные параметры транспорта SSH (могут переопределяться в [[servers]] или через query в DSN:
+# ssh://host:22?user=...&banner=...&secret=...&exec=...)
+# ssh_user = "hanyuu"
+# ssh_banner = "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5"
+# ssh_auth_secret = ""              # Опциональный секрет для publickey-шлюза (пусто -> SHA256(server_pub_key))
+# ssh_exec_command = ""             # Опциональное переопределение команды exec (пусто -> "anet-vpn")
 
 [routing]
 # Автоматическое обновление скомпилированного кэша правил Smart DNS & AdBlock (rules.abc)

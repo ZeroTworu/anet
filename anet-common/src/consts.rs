@@ -249,6 +249,26 @@ pub fn normalize_ssh_banner(custom: Option<&str>) -> String {
     }
 }
 
+/// Дефолтная команда `exec` внутри SSH-канала для запуска ASTP-туннеля (обратная совместимость).
+/// Может быть переопределена через `ssh_exec_command` в `server.toml` / `client.toml` или `?exec=` в DSN.
+pub const DEFAULT_SSH_EXEC_COMMAND: &str = "anet-vpn";
+
+/// Нормализует пользовательскую команду `exec` для SSH-транспорта.
+/// Пустое или неуказанное значение возвращает `DEFAULT_SSH_EXEC_COMMAND` для обратной совместимости.
+pub fn normalize_ssh_exec_command(custom: Option<&str>) -> String {
+    custom
+        .map(|s| s.trim_matches(|c: char| c == '\r' || c == '\n' || c.is_whitespace()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_SSH_EXEC_COMMAND)
+        .to_string()
+}
+
+/// Нормализует опциональный дополнительный секрет SSH `publickey`-шлюза (`ssh_auth_secret`).
+/// Пустые и пробельные строки приводятся к `None`.
+pub fn normalize_ssh_auth_secret(custom: Option<&str>) -> Option<&str> {
+    custom.map(str::trim).filter(|s| !s.is_empty())
+}
+
 /// Максимальное количество пакетов в очереди джиттера до принудительного сброса.
 pub const MAX_PENDING_JITTER_PACKETS: usize = 256;
 

@@ -306,6 +306,11 @@ impl ServerAuthHandler {
         self
     }
 
+    /// Возвращает 32-байтный Ed25519 публичный ключ сервера (`server_signing_key.verifying_key()`).
+    pub fn server_public_key_bytes(&self) -> [u8; 32] {
+        self.server_signing_key.verifying_key().to_bytes()
+    }
+
     pub fn is_probe_packet(&self, packet: &[u8]) -> bool {
         if packet.len() < NONCE_LEN + 16 {
             return false;

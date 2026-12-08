@@ -2,10 +2,14 @@ use crate::auth_handler::ServerAuthHandler;
 use crate::client_registry::{ClientRegistry, ClientTransportInfo};
 use crate::config::Config;
 use anet_common::consts::{
-    normalize_ssh_banner, ASTP_AUTH_TIMEOUT, CHANNEL_BUFFER_SIZE, SSH_CHANNEL_WINDOW_SIZE,
-    SSH_MAX_PACKET_SIZE,
+    normalize_ssh_auth_secret, normalize_ssh_banner, normalize_ssh_exec_command, ASTP_AUTH_TIMEOUT,
+    CHANNEL_BUFFER_SIZE, SSH_CHANNEL_WINDOW_SIZE, SSH_MAX_PACKET_SIZE,
 };
+use anet_common::handshake_fragmentation::FragmentConfig;
 use anet_common::jitter::bridge_crypto_stream_with_jitter;
+use anet_common::ssh_stealth::{
+    derive_ssh_gate_public_key, openssh_preferred_server, SshHandshakeFragStream,
+};
 use anet_common::stream_framing::{
     frame_packet, read_next_packet, supervise_bidirectional_workers, FrameReader,
 };
@@ -13,20 +17,22 @@ use anet_common::transport::unwrap_packet_bytes_in_place;
 use anyhow::{bail, Context, Error as AnyhowError, Result};
 use bytes::Bytes;
 use log::{info, warn};
-use russh::keys::load_secret_key;
+use russh::keys::{load_secret_key, PublicKey};
 use russh::server::{
-    run_stream, Auth, ChannelOpenHandle, Config as RusshServerConfig, Handler, Msg, Session,
+    run_stream, Auth, ChannelOpenHandle, Config as RusshServerConfig, Handler, Msg,
+    PublicKeyOffer, Session, VerifiedPublicKey,
 };
-use russh::{Channel, ChannelId, SshId};
+use russh::{Channel, ChannelId, MethodKind, MethodSet, SshId};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{split, AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::mpsc::channel;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::Sender;
-use tokio::sync::mpsc::channel;
 use tokio::time::timeout;
 
 struct AnetSshHandler {
@@ -35,6 +41,8 @@ struct AnetSshHandler {
     registry: Arc<ClientRegistry>,
     tun_tx: Sender<Bytes>,
     auth_handler: ServerAuthHandler,
+    expected_client_pubkey: Arc<PublicKey>,
+    expected_exec_command: Arc<String>,
     pending_channels: HashMap<ChannelId, Channel<Msg>>,
     probe_completed: Arc<AtomicBool>,
 }
@@ -46,6 +54,8 @@ impl AnetSshHandler {
         registry: Arc<ClientRegistry>,
         tun_tx: Sender<Bytes>,
         auth_handler: ServerAuthHandler,
+        expected_client_pubkey: Arc<PublicKey>,
+        expected_exec_command: Arc<String>,
         probe_completed: Arc<AtomicBool>,
     ) -> Self {
         Self {
@@ -54,8 +64,17 @@ impl AnetSshHandler {
             registry,
             tun_tx,
             auth_handler,
+            expected_client_pubkey,
+            expected_exec_command,
             pending_channels: HashMap::new(),
             probe_completed,
+        }
+    }
+
+    fn reject_publickey_only() -> Auth {
+        Auth::Reject {
+            proceed_with_methods: Some(MethodSet::from(&[MethodKind::PublicKey][..])),
+            partial_success: false,
         }
     }
 }
@@ -64,7 +83,31 @@ impl Handler for AnetSshHandler {
     type Error = AnyhowError;
 
     async fn auth_none(&mut self, _user: &str) -> Result<Auth, Self::Error> {
-        Ok(Auth::Accept)
+        Ok(Self::reject_publickey_only())
+    }
+
+    async fn auth_publickey_offered(
+        &mut self,
+        _user: &str,
+        offer: PublicKeyOffer<'_>,
+    ) -> Result<Auth, Self::Error> {
+        if offer.public_key.key_data() == self.expected_client_pubkey.key_data() {
+            Ok(Auth::Accept)
+        } else {
+            Ok(Self::reject_publickey_only())
+        }
+    }
+
+    async fn auth_publickey(
+        &mut self,
+        _user: &str,
+        key: VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        if key.public_key.key_data() == self.expected_client_pubkey.key_data() {
+            Ok(Auth::Accept)
+        } else {
+            Ok(Self::reject_publickey_only())
+        }
     }
 
     async fn channel_open_session(
@@ -85,7 +128,7 @@ impl Handler for AnetSshHandler {
         command: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if command != b"anet-vpn" {
+        if command != self.expected_exec_command.as_bytes() {
             // Защита от активного зондирования ТСПУ: закрываем канал со стандартным кодом 127 (command not found)
             // без демаскирующих строк вроде "Simple SSH Server".
             self.pending_channels.remove(&channel_id);
@@ -282,8 +325,22 @@ pub async fn run_ssh_server(
 ) -> Result<()> {
     let host_key = load_secret_key(&config.server.ssh_host_key, None)?;
     let banner = normalize_ssh_banner(config.server.ssh_banner.as_deref());
+    let expected_client_pubkey = Arc::new(derive_ssh_gate_public_key(
+        &auth_handler.server_public_key_bytes(),
+        config.server.ssh_auth_secret.as_deref(),
+    ));
+    let expected_exec_command = Arc::new(normalize_ssh_exec_command(
+        config.server.ssh_exec_command.as_deref(),
+    ));
+    let has_secret = normalize_ssh_auth_secret(config.server.ssh_auth_secret.as_deref()).is_some();
+
     let ssh_config = Arc::new(RusshServerConfig {
         server_id: SshId::Standard(banner.into()),
+        methods: MethodSet::from(&[MethodKind::PublicKey][..]),
+        auth_rejection_time: Duration::from_millis(200),
+        auth_rejection_time_initial: Some(Duration::ZERO),
+        max_auth_attempts: 6,
+        preferred: openssh_preferred_server(),
         keys: vec![host_key],
         window_size: SSH_CHANNEL_WINDOW_SIZE,
         maximum_packet_size: SSH_MAX_PACKET_SIZE,
@@ -292,11 +349,18 @@ pub async fn run_ssh_server(
         ..Default::default()
     });
 
-    info!("[SSH] Listening on {}", config.server.ssh_bind_to);
+    info!(
+        "[SSH] Listening on {} (auth: publickey gate{}, handshake_frag: {})",
+        config.server.ssh_bind_to,
+        if has_secret { "+secret" } else { "" },
+        config.stealth.frag_enabled
+    );
     let listener = TcpListener::bind(&config.server.ssh_bind_to).await?;
     loop {
         let (stream, remote_addr) = listener.accept().await?;
         stream.set_nodelay(true)?;
+        let frag_cfg = FragmentConfig::from_stealth(&config.stealth);
+        let stream = SshHandshakeFragStream::new(stream, frag_cfg);
         let ssh_config = ssh_config.clone();
         let probe_completed = Arc::new(AtomicBool::new(false));
         let handler = AnetSshHandler::new(
@@ -305,6 +369,8 @@ pub async fn run_ssh_server(
             registry.clone(),
             tun_tx.clone(),
             auth_handler.clone(),
+            expected_client_pubkey.clone(),
+            expected_exec_command.clone(),
             probe_completed.clone(),
         );
 

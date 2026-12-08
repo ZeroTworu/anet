@@ -77,6 +77,10 @@ impl NodeProbeMonitor {
             t.host_port.hash(&mut hasher);
             t.protocol.hash(&mut hasher);
             t.quic_udp_mask.hash(&mut hasher);
+            t.ssh_user.hash(&mut hasher);
+            t.ssh_banner.hash(&mut hasher);
+            t.ssh_auth_secret.hash(&mut hasher);
+            t.ssh_exec_command.hash(&mut hasher);
         }
         let new_hash = hasher.finish();
 

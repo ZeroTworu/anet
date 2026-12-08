@@ -164,10 +164,17 @@ impl Default for TransportMode {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct TransportConfig {
     pub ssh_user: Option<String>,
     #[serde(default)]
     pub ssh_banner: Option<String>,
+    /// Опциональный дополнительный секрет для вывода Ed25519-ключа SSH `publickey`-шлюза.
+    #[serde(default)]
+    pub ssh_auth_secret: Option<String>,
+    /// Опциональное переопределение команды `exec` внутри SSH-канала (по умолчанию `"anet-vpn"`).
+    #[serde(default)]
+    pub ssh_exec_command: Option<String>,
 }
 
 impl Default for TransportConfig {
@@ -175,6 +182,8 @@ impl Default for TransportConfig {
         Self {
             ssh_user: Some("hanyuu".to_string()),
             ssh_banner: None,
+            ssh_auth_secret: None,
+            ssh_exec_command: None,
         }
     }
 }
@@ -268,6 +277,14 @@ pub struct ServerConfig {
     // Опциональное переопределение идентификационного баннера SSHv2 (например, "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5")
     #[serde(default)]
     pub ssh_banner: Option<String>,
+
+    // Опциональное переопределение дополнительного секрета для SSH publickey-шлюза
+    #[serde(default)]
+    pub ssh_auth_secret: Option<String>,
+
+    // Опциональное переопределение команды exec для SSH-транспорта (по умолчанию "anet-vpn")
+    #[serde(default)]
+    pub ssh_exec_command: Option<String>,
 
     // Имя пула / группы серверов
     #[serde(default)]
@@ -371,6 +388,8 @@ impl Default for ServerConfig {
             server_pub_key: None,
             ssh_user: None,
             ssh_banner: None,
+            ssh_auth_secret: None,
+            ssh_exec_command: None,
             group_name: None,
             group_id: None,
             weight: None,
@@ -567,6 +586,104 @@ impl ServerConfig {
         }
 
         cfg
+    }
+
+    /// Возвращает результирующее имя пользователя SSH для данного сервера
+    /// (приоритет: query `?user=` / `?ssh_user=` -> `[[servers]].ssh_user` -> `[transport].ssh_user` -> `"root"`).
+    pub fn effective_ssh_user(&self, transport: &TransportConfig) -> String {
+        let mut user = self
+            .ssh_user
+            .as_deref()
+            .or(transport.ssh_user.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("root")
+            .to_string();
+
+        if let Ok(parsed_url) = reqwest::Url::parse(&self.dsn) {
+            for (k, v) in parsed_url.query_pairs() {
+                if matches!(k.as_ref(), "user" | "ssh_user") {
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() {
+                        user = trimmed.to_string();
+                    }
+                }
+            }
+        }
+        user
+    }
+
+    /// Возвращает нормализованный SSH-баннер для данного сервера
+    /// (приоритет: query `?banner=` / `?ssh_banner=` -> `[[servers]].ssh_banner` -> `[transport].ssh_banner` -> `DEFAULT_SSH_BANNER`).
+    pub fn effective_ssh_banner(&self, transport: &TransportConfig) -> String {
+        let mut raw = self
+            .ssh_banner
+            .as_deref()
+            .or(transport.ssh_banner.as_deref())
+            .map(str::to_string);
+
+        if let Ok(parsed_url) = reqwest::Url::parse(&self.dsn) {
+            for (k, v) in parsed_url.query_pairs() {
+                if matches!(k.as_ref(), "banner" | "ssh_banner") {
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() {
+                        raw = Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+        anet_common::consts::normalize_ssh_banner(raw.as_deref())
+    }
+
+    /// Возвращает опциональный дополнительный секрет для SSH `publickey`-шлюза
+    /// (приоритет: query `?secret=` / `?ssh_auth_secret=` -> `[[servers]].ssh_auth_secret` -> `[transport].ssh_auth_secret`).
+    pub fn effective_ssh_auth_secret(&self, transport: &TransportConfig) -> Option<String> {
+        let mut raw = self
+            .ssh_auth_secret
+            .as_deref()
+            .and_then(|s| anet_common::consts::normalize_ssh_auth_secret(Some(s)))
+            .or_else(|| {
+                anet_common::consts::normalize_ssh_auth_secret(transport.ssh_auth_secret.as_deref())
+            })
+            .map(str::to_string);
+
+        if let Ok(parsed_url) = reqwest::Url::parse(&self.dsn) {
+            for (k, v) in parsed_url.query_pairs() {
+                if matches!(k.as_ref(), "secret" | "ssh_auth_secret") {
+                    raw = anet_common::consts::normalize_ssh_auth_secret(Some(&v))
+                        .map(str::to_string);
+                }
+            }
+        }
+        raw
+    }
+
+    /// Возвращает нормализованную команду `exec` для SSH-транспорта
+    /// (приоритет: query `?exec=` / `?ssh_exec_command=` -> `[[servers]].ssh_exec_command` -> `[transport].ssh_exec_command` -> `"anet-vpn"`).
+    pub fn effective_ssh_exec_command(&self, transport: &TransportConfig) -> String {
+        let mut raw = self
+            .ssh_exec_command
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                transport
+                    .ssh_exec_command
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .map(str::to_string);
+
+        if let Ok(parsed_url) = reqwest::Url::parse(&self.dsn) {
+            for (k, v) in parsed_url.query_pairs() {
+                if matches!(k.as_ref(), "exec" | "ssh_exec_command") {
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() {
+                        raw = Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+        anet_common::consts::normalize_ssh_exec_command(raw.as_deref())
     }
 
     /// Гарантированно возвращает "host:port" даже если порт не был указан в DSN
@@ -1615,6 +1732,74 @@ mod tests {
         assert!(custom_cfg.ahttp.send_session_in_header);
         assert_eq!(custom_cfg.ahttp.session_id_header, "X-Client-Token");
         assert_eq!(custom_cfg.ahttp.effective_session_id_query_param(), "sid");
+    }
+
+    #[test]
+    fn ssh_effective_config_resolves_transport_server_and_dsn_query() {
+        let toml_str = r#"
+[transport]
+ssh_user = "deploy"
+ssh_banner = "OpenSSH_9.2p1 Debian-2+deb12u3"
+ssh_auth_secret = "global-secret"
+ssh_exec_command = "git-upload-pack"
+
+[[servers]]
+dsn = "ssh://10.0.0.1:2222"
+
+[[servers]]
+dsn = "ssh://10.0.0.2:2222"
+ssh_user = "backup"
+ssh_auth_secret = "node-secret"
+ssh_exec_command = "rsync --server"
+
+[[servers]]
+dsn = "ssh://10.0.0.3:2222?user=ci&secret=query-secret&exec=borg+serve&banner=OpenSSH_9.8p1"
+"#;
+        let cfg: super::CoreConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(cfg.servers[0].effective_ssh_user(&cfg.transport), "deploy");
+        assert_eq!(
+            cfg.servers[0].effective_ssh_banner(&cfg.transport),
+            "SSH-2.0-OpenSSH_9.2p1 Debian-2+deb12u3"
+        );
+        assert_eq!(
+            cfg.servers[0]
+                .effective_ssh_auth_secret(&cfg.transport)
+                .as_deref(),
+            Some("global-secret")
+        );
+        assert_eq!(
+            cfg.servers[0].effective_ssh_exec_command(&cfg.transport),
+            "git-upload-pack"
+        );
+
+        assert_eq!(cfg.servers[1].effective_ssh_user(&cfg.transport), "backup");
+        assert_eq!(
+            cfg.servers[1]
+                .effective_ssh_auth_secret(&cfg.transport)
+                .as_deref(),
+            Some("node-secret")
+        );
+        assert_eq!(
+            cfg.servers[1].effective_ssh_exec_command(&cfg.transport),
+            "rsync --server"
+        );
+
+        assert_eq!(cfg.servers[2].endpoint().unwrap(), "10.0.0.3:2222");
+        assert_eq!(cfg.servers[2].effective_ssh_user(&cfg.transport), "ci");
+        assert_eq!(
+            cfg.servers[2]
+                .effective_ssh_auth_secret(&cfg.transport)
+                .as_deref(),
+            Some("query-secret")
+        );
+        assert_eq!(
+            cfg.servers[2].effective_ssh_exec_command(&cfg.transport),
+            "borg serve"
+        );
+        assert_eq!(
+            cfg.servers[2].effective_ssh_banner(&cfg.transport),
+            "SSH-2.0-OpenSSH_9.8p1"
+        );
     }
 }
 

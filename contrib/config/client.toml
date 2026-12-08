@@ -418,11 +418,15 @@ dsn = "quic://127.0.0.1:4519"
 # port_hop_ports = ""             # Опциональный диапазон dst_port (напр. "20000..30000" при DNAT на сервере)
 timeout_secs = 5 # Ждем максимум 5 секунд, если ТСПУ глушит UDP на старте — идем дальше
 
-# 2. Вторая попытка: Резервный TCP-транспорт (SSH) с плановой ротацией сессии (0 — отключить)
+# 2. Вторая попытка: Резервный TCP-транспорт (SSH) с publickey-шлюзом, профилем OpenSSH HASSH и ротацией сессии
+# Поддерживаются query-параметры в DSN: ?user=...&banner=...&secret=...&exec=...
 [[servers]]
 name = "GM Primary [SSH]"
 dsn = "ssh://127.0.0.1:822"
 ssh_user = "hanyuu"
+# ssh_banner = "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5"
+# ssh_auth_secret = ""            # Опциональный секрет для publickey-шлюза (должен совпадать с сервером; пусто -> SHA256(server_pub_key))
+# ssh_exec_command = ""           # Опциональное переопределение команды exec (должно совпадать с сервером; пусто -> "anet-vpn")
 ssh_min_session_secs = 480
 ssh_max_session_secs = 1500
 timeout_secs = 6
@@ -596,10 +600,11 @@ tls_frag_length = "10..20"   # Размер каждого TCP-фрагмент�
 tls_frag_delay_ms = "0"      # Задержка между фрагментами ClientHello (мс), например "0" или "1..3"
 
 # -------------------------------------------------------------------------
-# Старая ASTP-фрагментация первого пакета (QUIC / VNC)
+# Фрагментация стартового хендшейка (QUIC / SSH / VNC)
 # -------------------------------------------------------------------------
-# Режет первый отправляемый фрейм уже после установки транспорта (полезно против примитивного DPI
-# для не-TLS транспортов `quic` и `vnc`; на TLS-транспортах `wss`/`ahttp`/`imap`/`wrtc` используйте `tls_frag_enabled`).
+# В QUIC/VNC режет первый отправляемый пакет ASTP; в SSH (`SshHandshakeFragStream`)
+# разбивает на случайные TCP-сегменты открытые `SSH-2.0-...` баннер и `SSH_MSG_KEXINIT`
+# на уровне L4 до шифрования (на TLS-транспортах `wss`/`ahttp`/`imap`/`wrtc` используйте `tls_frag_enabled`).
 # Новый синтаксис диапазона `frag_chunks = "X..Y"` (как в Xcore) имеет приоритет над `frag_min_chunks` / `frag_max_chunks`.
 frag_enabled = false
 frag_chunks = "2..4"
@@ -625,7 +630,7 @@ frag_max_chunks = 3
 #   tls_frag_delay_ms = "0"
 #   frag_enabled = false
 #
-# Пресет 3: Старая ASTP-фрагментация для не-TLS транспортов (QUIC / VNC)
+# Пресет 3: Фрагментация стартового хендшейка для не-TLS транспортов (QUIC / SSH / VNC)
 #   tls_frag_enabled = false
 #   frag_enabled = true
 #   frag_chunks = "2..4"

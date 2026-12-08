@@ -1,7 +1,5 @@
 # Архитектура и спецификация транспорта `ssh` (ASTP over SSHv2 Exec Channel)
 
-> Актуально на @743a336
-
 ---
 
 ## 1. Введение и архитектурная концепция
@@ -9,71 +7,93 @@
 ### 1.1. Назначение
 Транспорт `ssh` (`dsn = "ssh://host:port"`) предназначен для туннелирования IP-трафика ANet внутри стандартного протокола **SSHv2 (RFC 4251–4254)** на базе асинхронной библиотеки **`russh`**.
 
-Для внешних систем анализа трафика (DPI / ТСПУ / корпоративных межсетевых экранов) соединение выглядит как стандартная интерактивная или автоматизированная SSH-сессия администрирования сервера:
-1. Открывается обычное TCP-соединение (по умолчанию порт `22` на клиенте при отсутствии порта в DSN, либо любой настроенный порт `server.ssh_bind_to`, например `822` или `22`).
-2. Выполняется полноценный обмен версиями SSH-2.0, согласование алгоритмов (KEX) и проверка ключа хоста.
-3. Клиент проходит SSH-аутентификацию (`none`) под заданным именем пользователя (`ssh_user`) и открывает сессионный канал (`channel_open_session`) с вызовом команды **`exec "anet-vpn"`**.
-4. Внутри открытого SSH-канала поверх уже защищённого SSH-соединения выполняется стандартное криптографическое рукопожатие **ASTP** (Phase I–IV) и далее передаётся поток дополнительно зашифрованных пакетов (`ChaCha20-Poly1305` + `padding_step` + микробатчинг до `16 КБ`).
+Для внешних систем анализа трафика (DPI / ТСПУ / корпоративных межсетевых экранов) и активных сканеров соединение неотличимо от штатной автоматизированной сессии OpenSSH 9.6p1 (аналог `git-upload-pack`, `rsync`, `borg serve`):
+1. Открывается обычное TCP-соединение (по умолчанию порт `22` на клиенте при отсутствии порта в DSN, либо любой настроенный порт `server.ssh_bind_to`, например `822` или `22`). При `stealth.frag_enabled = true` стартовые открытые сообщения (`SSH-2.0-...` баннер и `SSH_MSG_KEXINIT`) фрагментируются на случайные TCP-сегменты на уровне L4 до шифрования.
+2. Выполняется обмен версиями **OpenSSH 9.6p1** и согласование алгоритмов `SSH_MSG_KEXINIT` по профилю **OpenSSH HASSH / HASSH Server** (без демаскирующего отпечатка `russh`).
+3. Клиент проходит двухслойную аутентификацию:
+   * **Слой 1 (внешний SSH `publickey`-привратник):** сервер **отклоняет `auth_none`** (`Permission denied (publickey)`) и принимает только детерминированный Ed25519-ключ клиента, выведенный из `server_pub_key` (и опционального `ssh_auth_secret`) без жёстко вшитых солей. Любой сканер активного зондирования отсекается до открытия каналов.
+   * **Слой 2 (внутренний ASTP):** после прохождения `publickey`-привратника клиент открывает сессионный канал (`channel_open_session`), вызывает настраиваемую команду `exec` (`ssh_exec_command`, по умолчанию `"anet-vpn"`), и внутри зашифрованного SSH-канала выполняется полное 4-фазное криптографическое рукопожатие **ASTP** (Phase I–IV) с проверкой Ed25519-ключей пользователя/сервера, X25519 DH-обменом и передачей зашифрованных IP-пакетов (`ChaCha20-Poly1305` + `padding_step` + микробатчинг до `16 КБ`).
 
 ### 1.2. Ключевые файлы реализации
-* **Клиент:** `anet-client-core/src/transport/ssh.rs` (`SshTransport`, `ClientHandler`, плановая ротация сессии).
-* **Сервер:** `anet-server/src/servers/ssh.rs` (`run_ssh_server`, `AnetSshHandler`, `handle_ssh_vpn_session`).
-* **Потоковый конвейер шифрования и батчинга:** `anet-common/src/jitter.rs` (`bridge_crypto_stream_with_jitter`, `receive_crypto_stream`), `anet-common/src/stream_framing.rs` (`frame_packet`, `frame_packet_into`, `read_next_packet`).
+* **Общий стелс-модуль SSH:** `anet-common/src/ssh_stealth.rs` (`derive_ssh_gate_private_key_from_b64`, `derive_ssh_gate_public_key`, `openssh_preferred_client`, `openssh_preferred_server`, `SshHandshakeFragStream`).
+* **Константы и нормализация:** `anet-common/src/consts.rs` (`DEFAULT_SSH_BANNER`, `normalize_ssh_banner`, `DEFAULT_SSH_EXEC_COMMAND`, `normalize_ssh_exec_command`, `normalize_ssh_auth_secret`).
+* **Клиент:** `anet-client-core/src/transport/ssh.rs` (`SshTransport`, `ClientHandler`, плановая ротация сессии), `anet-client-core/src/config.rs` (`TransportConfig`, `ServerConfig::effective_ssh_*`).
+* **Сервер:** `anet-server/src/servers/ssh.rs` (`run_ssh_server`, `AnetSshHandler`, `handle_ssh_vpn_session`), `anet-server/src/config.rs` (`ServerCoreConfig`).
+* **Пробинг доступности нод:** `anet-common/src/probe_nodes.rs` (`probe_ssh`, `extract_probe_targets_from_toml`).
+* **Потоковый конвейер шифрования и батчинга:** `anet-common/src/jitter.rs` (`bridge_crypto_stream_with_jitter`), `anet-common/src/stream_framing.rs` (`frame_packet`, `frame_packet_into`, `read_next_packet`).
 
 ---
 
 ## 2. Жизненный цикл соединения и схема протокола
 
 ```text
-+-----------------------------------+                         +---------------------------------------+
-|            anet-client            |                         |              anet-server              |
-|     (SshTransport / russh)        |                         |     (run_ssh_server / AnetSshHandler) |
-+-----------------------------------+                         +---------------------------------------+
-                  |                                                               |
-                  | 1. TCP Connect (timeout = 15s, TCP_NODELAY = true)            |
-                  |-------------------------------------------------------------->|
-                  |                                                               |
-                  | 2. SSH-2.0 Protocol Banner & KEX (russh)                      |
-                  |<=============================================================>|
-                  |                                                               |
-                  | 3. SSH USERAUTH_REQUEST (method = "none", user = ssh_user)    |
-                  |-------------------------------------------------------------->| 4. AnetSshHandler::auth_none()
-                  |<--------------------------------------------------------------|    -> Auth::Accept
-                  |                                                               |
-                  | 5. SSH CHANNEL_OPEN ("session")                               |
-                  |-------------------------------------------------------------->| 6. Store in pending_channels
-                  |<--------------------------------------------------------------|    -> reply.accept()
-                  |                                                               |
-                  | 7. SSH CHANNEL_REQUEST (exec, command = "anet-vpn")           |
-                  |-------------------------------------------------------------->| 8. Verify command == b"anet-vpn"
-                  |<--------------------------------------------------------------|    (reject shell/other commands)
-                  |                                                               |    -> channel_success + into_stream()
-                  |                                                               |
-                  | 9. ASTP Handshake (authenticate_once via StreamAuthChannel)   |
-                  |    [u16 BE len][ASTP Phase I..IV]                             | 10. Server authenticate()
-                  |<=============================================================>|     (timeout = 30s)
-                  |                                                               |
-                  | 11. Encrypted Data Plane (bridge_crypto_stream_with_jitter)   |
-                  |     [u16 BE len][Nonce(12B) + ChaCha20(Seq+Len+IP+Pad) + Tag] |
-                  |<=============================================================>|
++--------------------------------------+                         +-----------------------------------------+
+|             anet-client              |                         |               anet-server               |
+| (SshTransport / SshHandshakeFrag...) |                         | (run_ssh_server / AnetSshHandler)       |
++--------------------------------------+                         +-----------------------------------------+
+                   |                                                                   |
+                   | 1. TCP Connect (timeout = 15s, TCP_NODELAY = true)                |
+                   |    Wrap in SshHandshakeFragStream(stealth.frag_enabled)           |
+                   |------------------------------------------------------------------>| Wrap in SshHandshakeFragStream
+                   |                                                                   |
+                   | 2. SSH-2.0 OpenSSH Banner & KEXINIT (OpenSSH 9.6p1 HASSH profile) |
+                   |    [При frag_enabled=true: Banner и KEXINIT режутся на 2..4 TCP   |
+                   |     сегмента со случайными границами -> далее zero-overhead]      |
+                   |<=================================================================>|
+                   |                                                                   |
+                   | 3. SSH USERAUTH_REQUEST (method = "publickey", user = ssh_user,   |
+                   |    key = Ed25519::from_seed(SHA256(server_pub_key [|| secret])))  |
+                   |------------------------------------------------------------------>| 4. auth_none -> Reject(publickey)
+                   |                                                                   |    auth_publickey_offered -> verify
+                   |<------------------------------------------------------------------|    auth_publickey -> verify signature
+                   |    (Любой чужой клиент/сканер получает USERAUTH_FAILURE:publickey)|    -> Auth::Accept (только свой ключ)
+                   |                                                                   |
+                   | 5. SSH CHANNEL_OPEN ("session")                                   |
+                   |------------------------------------------------------------------>| 6. Store in pending_channels
+                   |<------------------------------------------------------------------|    -> reply.accept()
+                   |                                                                   |
+                   | 7. SSH CHANNEL_REQUEST (exec, command = ssh_exec_command)         |
+                   |------------------------------------------------------------------>| 8. Verify command == expected_exec
+                   |<------------------------------------------------------------------|    (shell / чужой exec -> exit 127)
+                   |                                                                   |    -> channel_success + into_stream()
+                   |                                                                   |
+                   | 9. ASTP Handshake (authenticate_once via StreamAuthChannel)       |
+                   |    [u16 BE len][ASTP Phase I..IV]                                 | 10. Server authenticate()
+                   |<=================================================================>|     (timeout = 30s)
+                   |                                                                   |
+                   | 11. Encrypted Data Plane (bridge_crypto_stream_with_jitter)       |
+                   |     [u16 BE len][Nonce(12B) + ChaCha20(Seq+Len+IP+Pad) + Tag]     |
+                   |<=================================================================>|
 ```
 
-### 2.1. Изоляция и защита от активного пробинга (`AnetSshHandler`)
-Сервер `anet-server` реализует минималистичный и защищённый от активного пробинга (Active Probing) обработчик `russh::server::Handler`:
-* **Запрет интерактивного шелла без баннера-заглушки:** Метод `shell_request` всегда отвечает `session.channel_failure(channel)` и немедленно закрывает канал `session.close(channel)` **без вывода** каких-либо нестандартных баннеров вроде `"Welcome to Simple SSH Server."`.
-* **Строгий фильтр команд в `exec_request`:** Если запрошенная команда отлична от байтовой строки `b"anet-vpn"`, сервер удаляет канал из `pending_channels`, отправляет стандартный статус выхода `session.exit_status_request(channel, 127)`, `session.eof(channel)` и закрывает канал `session.close(channel)`, имитируя поведение обычного OpenSSH без интерактивного шелла.
-* **Корректная обработка `channel_eof`:** При получении `SSH_MSG_CHANNEL_EOF` от клиента метод `AnetSshHandler::channel_eof` немедленно удаляет канал из `pending_channels` и вызывает `session.close(channel)`, гарантируя освобождение дескрипторов и завершение `handle_ssh_vpn_session` без зависших полуоткрытых потоков.
-* **Двойная криптографическая верификация:** Хотя `auth_none` на уровне SSH возвращает `Auth::Accept`, а клиентский `ClientHandler::check_server_key` принимает любой SSH-ключ хоста (с таймаутом установки TCP-соединения `SSH_CONNECT_TIMEOUT = 15s`), доступ к VPN-сети невозможен без прохождения 4-фазного рукопожатия **ASTP** (с проверкой подписей Ed25519 обеих сторон и тайм-аутом `ASTP_AUTH_TIMEOUT = 30s`). Если клиент не завершает ASTP за 30 секунд, сессия принудительно разрывается.
+### 2.1. Двухслойная аутентификация (`publickey`-привратник → ASTP) и защита от активного зондирования
+Внешняя SSH-аутентификация (`publickey`) **не заменяет ASTP**, а служит непроходимым для сканеров и ТСПУ порогом (anti-probing gate) до открытия любого SSH-канала:
+* **Отказ от `auth_none` (100% поведение OpenSSH с `PasswordAuthentication no`):**
+  * `RusshServerConfig` настроен с `methods = MethodSet::from(&[MethodKind::PublicKey][..])`, `auth_rejection_time_initial = Some(Duration::ZERO)` (мгновенный `USERAUTH_FAILURE` на стартовый `none`-зонд OpenSSH), `auth_rejection_time = 200ms` и `max_auth_attempts = 6` (аналог `MaxAuthTries 6`).
+  * `AnetSshHandler::auth_none` всегда возвращает `Auth::Reject { proceed_with_methods: Some(MethodSet::PUBLICKEY), partial_success: false }`.
+* **Детерминированный Ed25519-ключ привратника без жёстко вшитых солей:**
+  * Если `ssh_auth_secret` задан и непуст (после `.trim()`): `seed = SHA256(server_pub_key_32B || ssh_auth_secret.as_bytes())`.
+  * Если `ssh_auth_secret` не задан или пуст: `seed = SHA256(server_pub_key_32B)`.
+  * Из `seed` детерминированно формируется Ed25519-пара `Ed25519Keypair::from_seed(&seed)`.
+  * Клиент подписывает стандартный RFC 4252 `publickey`-запрос (`session_id` защищает от replay-атак).
+  * Сервер при запуске вычисляет и хранит в памяти **только публичный ключ** `expected_client_pubkey` (приватный ключ привратника на сервере не хранится).
+* **Защита от перебора/зонда ключей (`auth_publickey_offered` + `auth_publickey`):**
+  * В `russh 0.65` метод `auth_publickey_offered` по умолчанию возвращает `Auth::Accept` (отправляя `SSH_MSG_USERAUTH_PK_OK` на любой ключ). В `AnetSshHandler` реализованы **оба** колбэка (`auth_publickey_offered` и `auth_publickey`), сверяющие `key_data() == expected_client_pubkey.key_data()`. Чужие ключи отклоняются немедленно без `PK_OK`, в точности как в реальном `sshd`.
+* **Запрет интерактивного шелла и строгий фильтр `exec`:**
+  * `shell_request` всегда отвечает `channel_failure` + `close` без демаскирующих баннеров.
+  * `exec_request` сравнивает команду с `expected_exec_command` (`ssh_exec_command`, по умолчанию `"anet-vpn"`). При несовпадении возвращает стандартный код выхода `127`, `eof` и `close`.
+* **Внутренний слой ASTP (`ASTP_AUTH_TIMEOUT = 30s`):**
+  * Даже при компрометации `server_pub_key` доступ к VPN невозможен без персонального клиентского Ed25519-ключа и авторизации в `AuthProvider` на этапе ASTP Phase I–IV.
 
-### 2.2. Однократная попытка рукопожатия на потоке (`authenticate_once`) и отказ от внутренней фрагментации
-В отличие от UDP/QUIC, где потеря датаграммы компенсируется повторными попытками (`authenticate`), для SSH используется `auth_handler.authenticate_once(&auth_channel)`:
-* При отказе сервера или разрыве TCP/SSH-потока повторная отправка в тот же закрытый поток бессмысленна и лишь задерживает переключение на следующую ноду (failover).
-* Поскольку канал внутри SSHv2 уже полностью зашифрован на уровне транспорта (`SSH_MSG_CHANNEL_DATA`), дробление `ASTP Phase I..IV` функцией `write_fragmented` внутри `StreamAuthChannel::send` невидимо на проводе и **удалено** — фрейм `[u16 BE len][ASTP payload]` отправляется напрямую одним `write_all + flush`. Для обхода DPI на проводе в SSH-транспорте используются маскировка баннера OpenSSH и плановая ротация TCP/SSH-сессий.
+### 2.2. Однократная попытка рукопожатия на потоке (`authenticate_once`)
+В отличие от UDP/QUIC, где потеря датаграммы компенсируется повторными попытками, для SSH используется `auth_handler.authenticate_once(&auth_channel)`:
+* При отказе сервера или разрыве TCP/SSH-потока повторная отправка в закрытый поток не выполняется — клиент сразу переходит к failover на следующую ноду.
+* Фрагментация `write_fragmented` **внутри** уже зашифрованного SSH-канала не применяется; вместо неё на уровне L4 TCP до шифрования работает `SshHandshakeFragStream` (см. раздел 5.3).
 
 ### 2.3. Плановая ротация сессии (`ssh_min_session_secs` .. `ssh_max_session_secs`)
 Чтобы не держать одно долгоживущее TCP/SSH-соединение часами (что триггерит поведенческие детекторы ТСПУ), в `SshTransport` работает супервизор плановой ротации:
-* По истечении случайного интервала `[ssh_min_session_secs..=ssh_max_session_secs]` (по умолчанию `480..1500` сек; `0` отключает ротацию) супервизор ставит `health_pause = true`, аккуратно останавливает текущую пару `outbound`/`inbound` воркеров с сохранением `tunnel_reader`, `tunnel_writer` и `FrameReader`.
-* После короткой рандомизированной паузы (`350..1200` мс) клиент переподключается к тому же SSH-узлу с `AuthHandler::new_with_resume(..., Some(logical_session_id))`, сохраняя прежний туннельный IP/шлюз без сброса `TUN` и маршрутов.
+* По истечении случайного интервала `[ssh_min_session_secs..=ssh_max_session_secs]` (по умолчанию `480..1500` сек; `0` отключает ротацию) супервизор ставит `health_pause = true`, аккуратно останавливает пару `outbound`/`inbound` воркеров с сохранением `tunnel_reader`, `tunnel_writer` и `FrameReader`.
+* После рандомизированной паузы (`350..1200` мс) клиент переподключается к тому же SSH-узлу с `AuthHandler::new_with_resume(..., Some(logical_session_id))`, сохраняя прежний туннельный IP/шлюз без сброса `TUN` и маршрутов.
 
 ---
 
@@ -94,7 +114,7 @@
 ```
 
 ### 3.2. Фаза передачи данных (Data Plane)
-В фазе передачи трафика оба конца (`SshTransport` на клиенте и `handle_ssh_vpn_session` на сервере) используют `bridge_crypto_stream_with_jitter` (отправка) и `receive_crypto_stream` (приём). Каждый IP-пакет индивидуально шифруется сессионным ключом ASTP (`ChaCha20-Poly1305`) с выравниванием и оборачивается в 2-байтный фрейм длины:
+В фазе передачи трафика оба конца (`send_to_server` / `receive_from_server` на клиенте и `bridge_crypto_stream_with_jitter` / `receive_from_client` на сервере) шифруют каждый IP-пакет сессионным ключом ASTP (`ChaCha20-Poly1305`) с выравниванием и оборачивают в 2-байтный фрейм длины:
 
 ```text
 +------------------------------------------------------------------------------------------------------------+
@@ -107,7 +127,7 @@
 +----------------+---------------+---------------+---------------+---------------+-----------+---------------+
 ```
 
-* На приёмной стороне `receive_crypto_stream` вычитывает фрейм через `read_next_packet(&mut reader)` и расшифровывает его **на месте без копирования** через `unwrap_packet_bytes_in_place(&cipher, encrypted)`.
+* На приёмной стороне `FrameReader::read_next_packet` вычитывает фрейм и расшифровывает его **на месте без копирования** через `unwrap_packet_bytes_in_place(&cipher, encrypted)`.
 
 ---
 
@@ -120,73 +140,89 @@
 * `nodelay = true` — отключение алгоритма Нейгла на уровне TCP и `russh`.
 
 **Критическая деталь (`CRYPTO_COALESCE_BUDGET_BYTES = 16 КБ`):**
-В функции `bridge_crypto_stream_with_jitter` (`anet-common/src/jitter.rs`) несколько исходящих IP-пакетов из очереди склеиваются в один буфер `BytesMut` перед вызовом `stream.write_all(&buf).await`. Бюджет коалесценции специально ограничен константой **`CRYPTO_COALESCE_BUDGET_BYTES = 16 * 1024` (16 КиБ)** (вместо 64 КиБ у чистого QUIC), чтобы:
-1. Склеенный батч с учётом заголовков гарантированно помещался в `SSH_MAX_PACKET_SIZE (32 КиБ)` и не вызывал лишней фрагментации или паники перераспределения буфера `CryptoVec::resize` внутри `russh`.
-2. Принудительный `stream.flush().await` после каждого `write_all` **удалён** — отправка происходит естественным образом по мере формирования пакетов `russh`, что снижает количество системных вызовов `sendto`/`write`.
+Несколько исходящих IP-пакетов склеиваются в один буфер `BytesMut` перед вызовом `writer.write_all(&buf).await`. Бюджет коалесценции специально ограничен константой **`CRYPTO_COALESCE_BUDGET_BYTES = 16 * 1024` (16 КиБ)** (вместо 64 КиБ у чистого QUIC), чтобы:
+1. Склеенный батч с учётом заголовков гарантированно помещался в `SSH_MAX_PACKET_SIZE (32 КиБ)` и не вызывал лишней фрагментации или перераспределений буфера `CryptoVec` внутри `russh`.
+2. Принудительный `flush()` после каждого `write_all` не вызывается — отправка идёт естественно по мере наполнения фреймов, снижая количество системных вызовов.
 
-### 4.2. Архитектура воркеров на клиенте, жадный `FrameReader` и устранение `MutexVpnStream`
-В `anet-client-core/src/transport/ssh.rs`:
-1. Создаётся внутренний полнодуплексный мост `tokio::io::duplex(MAX_PACKET_SIZE * 10)` между ядром клиента (`client.rs`) и фоновой задачей SSH-транспорта.
-2. Половина `client_stream` передаётся в `ConnectionResult::vpn_stream` **напрямую (`Box::new(client_stream)`) без обёртки `Arc<Mutex<...>>`**, что полностью исключает аллокации `Box::pin(lock())` на каждом `poll_read` / `poll_write`.
-3. Внутри фоновой задачи работают 4 асинхронных воркера под управлением `tokio::select!`:
-   * `tunnel_input`: читает фреймированные IP-пакеты из `tunnel_reader` через жадный `FrameReader` (`64 КиБ` буфер + неблокирующий цикл `Poll::Ready` в `stream_framing.rs`) и передаёт в `packet_tx`, обеспечивая непрерывное наполнение батча до `CRYPTO_COALESCE_BUDGET_BYTES = 16 КБ`.
-   * `outbound`: шифрует, выравнивает, коалесцирует (до 16 КБ) и пишет в `writer` SSH-канала (`bridge_crypto_stream_with_jitter`).
-   * `inbound`: читает из `reader` SSH-канала, расшифровывает in-place и отправляет в `network_tx` (`receive_crypto_stream`).
-   * `tunnel_output`: читает расшифрованные пакеты из `network_rx` и пишет во внутренний `tunnel_writer`.
-4. **Безопасное завершение `tokio::select!` (`join_remaining_workers`):** Как только любой из 4 воркеров завершается (например, `Inbound` при закрытии канала сервером), его `JoinHandle` помечается как `finished_worker`, а `abort()` и `.await` вызываются **только для трёх остальных воркеров** (предотвращая панику Tokio `"JoinHandle polled after completion"`).
-5. Сама структура `ssh_session` (`russh::client::Handle`) удерживается внутри задачи (`let _session_guard = ssh_session;`) на всё время жизни туннеля и автоматически закрывает SSH-соединение при завершении задачи.
-
-### 4.3. Защита от переполнения очереди TUN на сервере и изолированный MTU
-* В `anet-server/src/servers/ssh.rs` (`receive_from_client`) отправка расшифрованного пакета в TUN выполняется через неблокирующий `tun_tx.try_send(packet)`. При переполнении очереди (`TrySendError::Full`) пакет отбрасывается с логом `[SSH] TUN queue full, dropping uplink packet`, что не блокирует чтение TCP/SSH-сокета.
-* Сессии `SSH` всегда получают полный серверный `[network] mtu` (например, `1400`), не зависящий от настроек `video_mtu_overhead` секции `[wrtc]`. При завершении или переподключении сессии `ClientRegistry::remove_client` удаляет маршруты атомарно по совпадению `session_id`.
+### 4.2. Защита от переполнения очереди TUN на сервере и изолированный MTU
+* В `anet-server/src/servers/ssh.rs` (`receive_from_client`) отправка расшифрованного пакета в TUN выполняется через неблокирующий `tun_tx.try_send(packet)`. При переполнении очереди (`TrySendError::Full`) пакет отбрасывается без блокировки чтения TCP/SSH-сокета.
+* Сессии `SSH` всегда получают полный серверный `[network] mtu` (например, `1400`), не зависящий от `video_mtu_overhead` секции `[wrtc]`.
 
 ---
 
-## 5. Маскировка идентификационного баннера SSHv2 и защита от DPI/ТСПУ
+## 5. Маскировка отпечатков SSHv2 (Banner, HASSH, L4 Handshake Fragmentation)
 
 ### 5.1. Замена дефолтного баннера `SSH-2.0-russh_*` на `OpenSSH`
-По умолчанию библиотека `russh` отправляет в первых открытых байтах TCP-потока нестандартную идентификационную строку `SSH-2.0-russh_0.54.0\r\n`. На нестандартных портах (например, `822`) эта строка легко выделяется сигнатурными правилами ТСПУ.
+По умолчанию `russh` отправляет в первых открытых байтах TCP-потока `SSH-2.0-russh_0.65.0\r\n`, что мгновенно ловится сигнатурными правилами DPI/ТСПУ.
 
-В `anet-client-core/src/transport/ssh.rs` и `anet-server/src/servers/ssh.rs` поля `russh::client::Config::client_id` и `russh::server::Config::server_id` принудительно переопределены на стандартный баннер Ubuntu OpenSSH:
+В клиенте, сервере и модуле `probe_nodes` идентификационная строка принудительно заменена на штатный баннер Ubuntu OpenSSH:
 * **Баннер по умолчанию:** `SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5` (`SshId::Standard`).
-* **Кастомный баннер:** может быть переопределён пользователем в `client.toml` (`[transport] ssh_banner = "..."` или в `[[servers]] ssh_banner = "..."`) и `server.toml` (`[server] ssh_banner = "..."`). При указании строки без префикса `SSH-2.0-` он добавляется автоматически.
-* **Рекомендация по выбору порта:** при жёсткой фильтрации со стороны ТСПУ по матрице `Порт != Протокол` рекомендуется размещать SSH-транспорт на стандартном порту `22` (или пробрасывать порт `22` внешнего IP на `ssh_bind_to`).
+* **Кастомный баннер:** задаётся через `[server] ssh_banner` на сервере и `[transport] ssh_banner` / `[[servers]] ssh_banner` / `?banner=...` в DSN на клиенте. Префикс `SSH-2.0-` добавляется автоматически при его отсутствии.
+* **Выбор порта:** при жёсткой фильтрации по матрице `Порт != Протокол` рекомендуется размещать SSH-транспорт на стандартном порту `22` (или настроить DNAT `:22 -> ssh_bind_to`).
+
+### 5.2. Профиль `SSH_MSG_KEXINIT` под OpenSSH 9.6p1 (HASSH / HASSH Server)
+По умолчанию `russh 0.65.0` отправляет специфичный порядок алгоритмов (`mlkem768x25519-sha256` первым, `diffie-hellman-group15/17-sha512`, `aes256-gcm` до `aes128-ctr`, `hmac-sha2-512` до `hmac-sha2-256`, ранний `zlib`), по которому пассивный DPI вычисляет уникальный хэш **HASSH** и отличает `russh` от `OpenSSH` даже с подменённым баннером.
+
+В `anet-common/src/ssh_stealth.rs` определены профили `openssh_preferred_client()` и `openssh_preferred_server()`, выровненные под штатный OpenSSH 9.6p1:
+* **KEX:** `curve25519-sha256`, `curve25519-sha256@libssh.org`, `ecdh-sha2-nistp256`, `ecdh-sha2-nistp384`, `ecdh-sha2-nistp521`, `diffie-hellman-group-exchange-sha256`, `diffie-hellman-group16-sha512`, `diffie-hellman-group18-sha512`, `diffie-hellman-group14-sha256` + соответствующие клиентские/серверные расширения `ext-info-*` и `kex-strict-*-v00@openssh.com` (без `mlkem768` и `dh-g15/17`).
+* **Host Key:** `ssh-ed25519`, `ecdsa-sha2-nistp256/384/521`, `rsa-sha2-512`, `rsa-sha2-256` (без устаревшего SHA-1 `ssh-rsa`).
+* **Cipher:** `chacha20-poly1305@openssh.com`, `aes128-ctr`, `aes192-ctr`, `aes256-ctr`, `aes128-gcm@openssh.com`, `aes256-gcm@openssh.com`.
+* **MAC:** `hmac-sha2-256-etm@openssh.com`, `hmac-sha2-512-etm@openssh.com`, `hmac-sha2-256`, `hmac-sha2-512`.
+* **Compression:** `none`, `zlib@openssh.com` (без раннего `zlib`).
+
+### 5.3. L4 TCP-фрагментация стартового хендшейка (`SshHandshakeFragStream`)
+Перед передачей `TcpStream` в `russh::client::connect_stream` и `russh::server::run_stream` сокет оборачивается в `SshHandshakeFragStream<TcpStream>` (`anet-common/src/ssh_stealth.rs`) с `TCP_NODELAY = true`:
+* При `stealth.frag_enabled = false`: обёртка сразу создаётся в состоянии `Done` (прямой pass-through, 0 накладных расходов).
+* При `stealth.frag_enabled = true`:
+  1. Первая исходящая запись — идентификационный баннер `SSH-2.0-...\r\n` — разрезается на случайное число TCP-сегментов из диапазона `stealth.frag_chunks` (по умолчанию `"2..4"`) в случайных позициях с опциональной паузой `min_jitter_ns..=max_jitter_ns` (или yield между записями при `0`).
+  2. Вторая исходящая открытая запись — бинарный пакет `SSH_MSG_KEXINIT` (тип `20` на байте `buf[5]`, общая длина `4 + u32::from_be_bytes(buf[0..4])`) — аналогично разрезается на `frag_chunks` случайных TCP-сегментов.
+  3. Сразу после отправки последнего байта `SSH_MSG_KEXINIT` автомат необратимо переходит в состояние `Done` — дальнейший обмен ключами и весь VPN-трафик идут напрямую без какого-либо вмешательства.
+* TCP-стек удалённой стороны (включая обычный OpenSSH и `russh`) прозрачно склеивает сегменты в единый байтовый поток; включать `frag_enabled = true` можно независимо на клиенте, на сервере или на обеих сторонах сразу.
 
 ---
 
 ## 6. Конфигурация
 
 ### 6.1. Настройка клиента (`client.toml`)
+Приоритет разрешения SSH-параметров на клиенте: **query в DSN** (`?user=...&banner=...&secret=...&exec=...`) → поля конкретной ноды **`[[servers]]`** → глобальная секция **`[transport]`** → значения по умолчанию.
+
 ```toml
 [transport]
-ssh_user = "hanyuu"                 # Глобальное имя пользователя SSH по умолчанию (если не задано — "root")
-ssh_banner = "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5" # Опциональное переопределение SSH-2.0 баннера клиента
+ssh_user = "deploy"                                      # Глобальное имя пользователя SSH (по умолчанию "root")
+ssh_banner = "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5"  # Опциональный SSH-2.0 баннер клиента
+ssh_auth_secret = ""                                     # Опциональный секрет publickey-привратника (пусто -> SHA256(server_pub_key))
+ssh_exec_command = ""                                    # Опциональная команда exec (пусто -> "anet-vpn"; должна совпадать с сервером)
 
 [[servers]]
 name = "SSH Node"
-dsn = "ssh://vpn.example.com:22"    # Если порт не указан (ssh://host), по умолчанию используется порт 22
-ssh_user = "deploy"                 # Опциональное переопределение пользователя SSH для конкретной ноды
+# Можно переопределять параметры прямо в query DSN:
+# dsn = "ssh://vpn.example.com:22?user=git&secret=mySecret&exec=git-upload-pack"
+dsn = "ssh://vpn.example.com:22"                         # Если порт не указан (ssh://host), используется порт 22
+ssh_user = "deploy"                                      # Переопределение пользователя SSH для этой ноды
 # ssh_banner = "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5"
-ssh_min_session_secs = 480          # Мин. время жизни SSH-сессии до плановой ротации (сек, 0 — отключить)
-ssh_max_session_secs = 1500         # Макс. время жизни SSH-сессии до плановой ротации (сек, 0 — отключить)
+# ssh_auth_secret = ""                                   # Переопределение секрета publickey-привратника для этой ноды
+# ssh_exec_command = ""                                  # Переопределение команды exec для этой ноды
+ssh_min_session_secs = 480                               # Мин. время жизни SSH-сессии до плановой ротации (сек, 0 — отключить)
+ssh_max_session_secs = 1500                              # Макс. время жизни SSH-сессии до плановой ротации (сек, 0 — отключить)
 timeout_secs = 15
 server_pub_key = "<BASE64_ED25519_PUBLIC_KEY>"
 
 [stealth]
-padding_step = 64                   # Выравнивание каждого зашифрованного пакета внутри потока
+padding_step = 64                                        # Выравнивание каждого зашифрованного пакета внутри потока
 min_jitter_ns = 0
 max_jitter_ns = 0
-# Внимание: frag_enabled (старая ASTP-фрагментация) в SSH не используется, т.к. канал уже зашифрован SSHv2.
-# Опции frag_enabled / frag_chunks актуальны для QUIC/VNC, а tls_frag_enabled (tlshello) — для TLS-транспортов.
-frag_enabled = false
+frag_enabled = true                                      # Включает L4 TCP-фрагментацию SSH-2.0 баннера и SSH_MSG_KEXINIT
+frag_chunks = "2..4"                                     # Количество TCP-сегментов на каждое открытое стартовое сообщение
 ```
 
 ### 6.2. Настройка сервера (`server.toml`)
 ```toml
 [server]
-ssh_bind_to = "0.0.0.0:822"         # Пустая строка "" отключает SSH-сервер (рекомендуется порт 22 или DNAT :22 -> :822)
-ssh_host_key = "/etc/ssh/ssh_host_rsa_key" # Путь к приватному ключу хоста OpenSSH (RSA / Ed25519 / ECDSA)
-ssh_banner = "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5" # Строка идентификации SSH-сервера
+ssh_bind_to = "0.0.0.0:22"                               # Пустая строка "" отключает SSH-сервер (рекомендуется порт 22 или DNAT :22 -> :822)
+ssh_host_key = "/etc/anet/ssh_host_ed25519_key"          # Путь к приватному ключу хоста OpenSSH (Ed25519 / ECDSA / RSA)
+ssh_banner = "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5"  # Строка идентификации SSH-сервера
+ssh_auth_secret = ""                                     # Опциональный секрет publickey-привратника (должен совпадать с клиентом)
+ssh_exec_command = ""                                    # Опциональная команда exec (пусто -> "anet-vpn"; должна совпадать с клиентом)
 
 [crypto]
 server_signing_key = "<BASE64_ED25519_PRIVATE_KEY>"
@@ -195,76 +231,85 @@ server_signing_key = "<BASE64_ED25519_PRIVATE_KEY>"
 padding_step = 64
 min_jitter_ns = 0
 max_jitter_ns = 0
+frag_enabled = false                                     # Опционально: true для TCP-фрагментации серверных Banner + KEXINIT
+frag_chunks = "2..4"
 ```
 
-### Генерация ключа хоста для сервера (если `/etc/ssh/ssh_host_rsa_key` отсутствует):
+### Генерация ключа хоста для сервера (если ключ отсутствует):
 ```bash
 ssh-keygen -t ed25519 -f /etc/anet/ssh_host_ed25519_key -N ""
-```
-И укажите в `server.toml`:
-```toml
-[server]
-ssh_host_key = "/etc/anet/ssh_host_ed25519_key"
 ```
 
 ---
 
-## 7. Архитектурное ТЗ: анти-пробинг (`publickey`-привратник), профиль HASSH и фрагментация стартового хендшейка
+## 7. Проверка на проводе (`tcpdump`) и верификация анти-пробинга
 
-> **Статус:** Согласованное архитектурное ТЗ для следующей итерации реализации.
+Ниже приведены конкретные команды диагностики для проверки каждого режима SSH-транспорта на клиенте или сервере (замените `<SERVER_IP>` и `<SSH_PORT>`, например `822` или `22`, на ваши значения).
 
-### 7.1. Выявленные демаскирующие факторы текущего состояния
-1. **Приём `auth_none` на сервере (`anet-server/src/servers/ssh.rs`):** по RFC 4252 любой стандартный SSH-клиент и сканер активного зондирования первым запросом отправляет `SSH_MSG_USERAUTH_REQUEST` с методом `"none"`, чтобы получить список доступных методов аутентификации. Сейчас сервер отвечает `Auth::Accept`, пуская без пароля и ключа любого сканера, после чего обрывает `shell_request` — это мгновенно выделяет сервер как нестандартный туннель/ханипот.
-2. **Фингерпринт `KEXINIT` (HASSH) библиотеки `russh`:** порядок и состав алгоритмов `russh` по умолчанию отличается от реального `OpenSSH 9.x`, что позволяет пассивному DPI отличать `russh` даже при подменённом баннере `SSH-2.0-OpenSSH_...`.
-3. **Нефрагментированный стартовый TCP-хендшейк:** `SSH-2.0-...` и `SSH_MSG_KEXINIT` отправляются в голый `TcpStream` цельными сегментами без применения `write_fragmented`.
-4. **Захардкоженная команда `exec "anet-vpn"`:** имя команды запуска канала прошито в коде без возможности переопределения в конфиге.
-
-### 7.2. Двухслойная аутентификация (`publickey`-привратник → ASTP) без хардкодных солей
-Внешняя SSH-аутентификация (`publickey`) **не заменяет ASTP**, а служит непроходимым для сканеров порогом (anti-probing gate) перед открытием канала:
-1. **Отказ от `auth_none`:** метод `AnetSshHandler::auth_none` всегда возвращает `Auth::Reject { proceed_with_methods: Some(MethodSet::PUBLICKEY) }` — поведение на 100% идентично реальному OpenSSH с `PasswordAuthentication no`.
-2. **Опциональный секрет `ssh_auth_secret` (без захардкоженных строковых солей):**
-   * В `server.toml` (`[server] ssh_auth_secret = "..."`) и `client.toml` (`[transport]` / `[[servers]] ssh_auth_secret = "..."`, либо query `?secret=...` в DSN) добавляется опциональное поле секрета.
-   * Детерминированный вывод 32-байтного seed Ed25519-ключа привратника:
-     * если `ssh_auth_secret` задан и непуст: `seed = SHA256(server_pub_key || ssh_auth_secret.as_bytes())`;
-     * если `ssh_auth_secret` не задан (фолбэк): `seed = SHA256(server_pub_key)`.
-   * Клиент использует приватную часть пары Ed25519 в `session.authenticate_publickey(user, key)` (стандартная RFC 4252 подпись `session_id` с защитой от replay).
-   * Сервер при старте вычисляет и держит в памяти **только публичный ключ** (`expected_client_pubkey`) и проверяет его в `AnetSshHandler::auth_publickey`.
-3. **Поведение при активном зондировании:** любой сканер, не знающий `server_pub_key` (и `ssh_auth_secret`), получает стандартный ответ `Permission denied (publickey)` и закрытие сокета по таймауту/лимиту попыток. До `channel_open_session`, `exec_request` и ASTP чужак вообще не доходит.
-4. **Настраиваемая команда `ssh_exec_command`:** опциональное поле `ssh_exec_command` в `server.toml` и `client.toml` (если не задано — обратная совместимость с дефолтным значением; рекомендуется задавать нейтральную команду или `sftp`-подсистему).
-5. **Внутренний слой ASTP без изменений:** после прохождения `auth_publickey` внутри шифрованного канала выполняется штатный ASTP Phase I–IV (персональная авторизация клиента, X25519 сессионный ключ, выделение VPN IP).
-
-### 7.3. Профиль `KEXINIT` (OpenSSH HASSH) и фрагментация стартового хендшейка
-* **Выравнивание HASSH:** на клиенте и сервере поле `preferred: russh::Preferred` настраивается под актуальный порядок алгоритмов `OpenSSH 9.x` (`curve25519-sha256`, `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com`, `hmac-sha2-256-etm@openssh.com` и т.д., в рамках поддерживаемых `russh`).
-* **Фрагментация `SSH-2.0` и `KEXINIT` на уровне TCP:** `TcpStream` перед передачей в `russh::client::connect_stream` и `russh::server::run_stream` оборачивается в легковесный `SshHandshakeFragStream` (`AsyncRead + AsyncWrite`). При `stealth.frag_enabled = true` первые стартовые записи (идентификационный баннер `SSH-2.0-...` и первый открытый пакет `SSH_MSG_KEXINIT`) разрезаются через `write_fragmented` (`TCP_NODELAY = true`, `frag_chunks = "2..4"` + джиттер), после чего обёртка переходит в zero-overhead pass-through.
-
-### 7.4. Синхронное обновление `probe_nodes` и планируемые параметры конфигурации
-* Модуль измерения доступности нод (`anet-common/src/probe_nodes.rs`) переводится с `authenticate_none` на `authenticate_publickey` с тем же выводом ключа из `server_pub_key` + `ssh_auth_secret`.
-
-**Новые опциональные поля в `client.toml`:**
-```toml
-[transport]
-ssh_user = "deploy"
-ssh_banner = "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5"
-ssh_auth_secret = ""                # Опциональный секрет для publickey-привратника (должен совпадать с сервером; пусто -> SHA256(server_pub_key))
-ssh_exec_command = ""               # Опциональное переопределение команды exec (должно совпадать с сервером)
-
-[[servers]]
-name = "SSH Node"
-dsn = "ssh://vpn.example.com:22"
-ssh_auth_secret = ""                # Опциональное переопределение секрета для конкретной ноды
-ssh_exec_command = ""               # Опциональное переопределение команды exec для конкретной ноды
-
-[stealth]
-frag_enabled = true                 # Включает TCP-фрагментацию стартовых SSH-2.0 баннера и KEXINIT
-frag_chunks = "2..4"
+### 7.1. Базовый режим (`frag_enabled = false`): проверка баннера OpenSSH и HASSH `KEXINIT`
+Снимаем первые 12 пакетов TCP-сессии с ASCII/Hex-дампом:
+```bash
+sudo tcpdump -nn -i any -X -c 12 "tcp port <SSH_PORT> and host <SERVER_IP>"
 ```
+**Что должно быть в дампе:**
+1. **3-way TCP handshake** (`[S]`, `[S.]`, `[.]`).
+2. **Пакеты баннеров** (1 сегмент от клиента и 1 от сервера, длиной `42` байта для дефолтного баннера):
+   ```text
+   0x0030:  ... 5353 482d 322e 302d 4f70 656e 5353 485f  SSH-2.0-OpenSSH_
+   0x0040:  392e 3670 3120 5562 756e 7475 2d33 7562 756e  9.6p1.Ubuntu-3ubun
+   0x0050:  7475 3133 2e35 0d0a                           tu13.5..
+   ```
+   Строка **`russh` полностью отсутствует**.
+3. **Пакеты `SSH_MSG_KEXINIT`** (открытые списки алгоритмов с типом `0x14` = `20` на 6-м байте TCP payload):
+   * Первый KEX-алгоритм: `curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256,...` (**нет** `mlkem768x25519-sha256`, `group15`, `group17`).
+   * Порядок шифров: `chacha20-poly1305@openssh.com,aes128-ctr,aes192-ctr,aes256-ctr,aes128-gcm@openssh.com,aes256-gcm@openssh.com`.
+   * Порядок MAC: `hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,hmac-sha2-256,hmac-sha2-512`.
+   * Сжатие: `none,zlib@openssh.com` (**нет** `zlib`).
+4. **Дальше (`NEWKEYS` и далее):** весь трафик (`publickey`, `exec`, ASTP, IP-пакеты) полностью зашифрован на уровне SSH — в дампе не должно быть ни `ssh_exec_command`, ни `anet-vpn`, ни читаемого ASCII.
 
-**Новые опциональные поля в `server.toml`:**
-```toml
-[server]
-ssh_bind_to = "0.0.0.0:22"
-ssh_host_key = "/etc/anet/ssh_host_ed25519_key"
-ssh_banner = "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5"
-ssh_auth_secret = ""                # Опциональный секрет для publickey-привратника (пусто -> SHA256(server_pub_key))
-ssh_exec_command = ""               # Опциональное переопределение ожидаемой команды exec
+### 7.2. Режим `stealth.frag_enabled = true` (`frag_chunks = "2..4"`): проверка TCP-фрагментации хендшейка
+Снимаем только пакеты с ненулевой полезной нагрузкой (`PSH`/data), чтобы увидеть реальные размеры TCP-сегментов:
+```bash
+sudo tcpdump -nn -i any -X -c 16 "tcp port <SSH_PORT> and host <SERVER_IP> and (tcp[13] & 0x18) != 0 and ((ip[2:2] - ((ip[0]&0xf)<<2) - ((tcp[12]&0xf0)>>2)) > 0)"
 ```
+**Что должно быть в дампе (на стороне с `frag_enabled = true`):**
+1. **Баннер `SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5\r\n` (42 байта)** приходит **2–4 отдельными TCP-сегментами** случайной длины (например, `11`, `19`, `12` байт):
+   ```text
+   Out IP <CLIENT>.xxxxx > <SERVER>.<PORT>: Flags [P.], seq 1:12,  length 11  -> "SSH-2.0-Ope"
+   Out IP <CLIENT>.xxxxx > <SERVER>.<PORT>: Flags [P.], seq 12:31, length 19  -> "nSSH_9.6p1 Ubuntu-3"
+   Out IP <CLIENT>.xxxxx > <SERVER>.<PORT>: Flags [P.], seq 31:43, length 12  -> "ubuntu13.5\r\n"
+   ```
+2. **Пакет `SSH_MSG_KEXINIT` (~700–900 байт)** также разрезан на **2–4 отдельных TCP-сегмента** случайной длины (например, `184`, `341`, `267` байт), причём первый сегмент начинается с 4-байтной длины + `padding_len` + `0x14`.
+3. **Все последующие пакеты** (`KEX_ECDH_INIT`, `NEWKEYS`, шифрованный трафик) идут **цельными сегментами без фрагментации** — `SshHandshakeFragStream` перешёл в `Done` (zero-overhead).
+
+> Совет: при `min_jitter_ns = 0` ядро Linux на очень быстром loopback может иногда склеить два смежных сегмента в драйвере; на реальном сетевом интерфейсе с `TCP_NODELAY = true` или при `min_jitter_ns = 1000000` (1 мс) сегментация гарантированно видна в каждом пакете `tcpdump`.
+
+### 7.3. Проверка `publickey`-привратника и имитации реального OpenSSH (анти-пробинг)
+Проверяем реакцию сервера на попытки активного зондирования стандартным клиентом `ssh`:
+
+1. **Зонд `auth_none` (как делают сканеры и первый запрос OpenSSH):**
+   ```bash
+   ssh -vvv -p <SSH_PORT> -o PreferredAuthentications=none -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@<SERVER_IP>
+   ```
+   **Ожидаемый результат:**
+   * В логе `-vvv`: `Authentications that can continue: publickey`
+   * Итог: `root@<SERVER_IP>: Permission denied (publickey).` (код возврата `255`).
+   * В логах `anet-server`: **никакого** открытия канала, `exec` или ASTP.
+
+2. **Зонд с чужим Ed25519-ключом (проверка `auth_publickey_offered` — отсутствие ложного `PK_OK`):**
+   ```bash
+   ssh-keygen -t ed25519 -f /tmp/fake_probe_key -N "" -q
+   ssh -vvv -p <SSH_PORT> -i /tmp/fake_probe_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@<SERVER_IP>
+   rm -f /tmp/fake_probe_key /tmp/fake_probe_key.pub
+   ```
+   **Ожидаемый результат:**
+   * В логе `-vvv` **НЕ ДОЛЖНО быть** строки `Server accepts key: /tmp/fake_probe_key` (это подтверждает, что `auth_publickey_offered` отклонил ключ до проверки подписи, как настоящий `sshd`).
+   * Итог: `Permission denied (publickey).`
+
+3. **Проверка `ssh_auth_secret` и `ssh_exec_command`:**
+   * Установите на сервере и клиенте одинаковые `ssh_auth_secret = "custom-gate-secret"` и `ssh_exec_command = "git-upload-pack"` (или передайте на клиенте через DSN: `ssh://<SERVER_IP>:<SSH_PORT>?secret=custom-gate-secret&exec=git-upload-pack`).
+   * В логе клиента должно появиться:
+     `[SSH] Publickey gate accepted; opening VPN exec channel` -> `[SSH] Exec channel accepted by server; channel stream opened` -> `[SSH] ASTP authenticated; assigned IP ...`.
+   * Если намеренно изменить `ssh_auth_secret` на клиенте — клиент сразу получит ошибку:
+     `SSH publickey gate authentication was rejected (check server_pub_key / ssh_auth_secret)`.
+   * Если намеренно изменить `ssh_exec_command` только на клиенте — сервер закроет канал со статусом `127` до начала ASTP.

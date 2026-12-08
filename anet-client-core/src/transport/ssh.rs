@@ -3,13 +3,17 @@ use crate::auth::{AuthDenyError, AuthHandler, StreamAuthChannel};
 use crate::config::{CoreConfig, ServerConfig};
 use anet_common::config::StealthConfig;
 use anet_common::consts::{
-    normalize_ssh_banner, CHANNEL_BUFFER_SIZE, COALESCE_BUDGET_BYTES, CRYPTO_COALESCE_BUDGET_BYTES,
+    CHANNEL_BUFFER_SIZE, COALESCE_BUDGET_BYTES, CRYPTO_COALESCE_BUDGET_BYTES,
     MAX_PENDING_JITTER_PACKETS, PADDING_MTU, SSH_CHANNEL_WINDOW_SIZE, SSH_CONNECT_TIMEOUT,
     SSH_MAX_PACKET_SIZE, TRANSPORT_ENVELOPE_OVERHEAD, WRTC_MIN_IP_PACKET_LEN,
 };
 use anet_common::encryption::Cipher;
+use anet_common::handshake_fragmentation::FragmentConfig;
 use anet_common::padding_utils::calculate_padding_needed;
 use anet_common::protocol::AuthResponse;
+use anet_common::ssh_stealth::{
+    derive_ssh_gate_private_key_from_b64, openssh_preferred_client, SshHandshakeFragStream,
+};
 use anet_common::stream_framing::{frame_packet_into, FrameReader};
 use anet_common::transport::{unwrap_packet_bytes_in_place, wrap_packet};
 use anyhow::{anyhow, ensure, Context, Result};
@@ -21,7 +25,7 @@ use futures::{FutureExt, StreamExt};
 use log::{info, warn};
 use rand::{rngs::OsRng, rngs::StdRng, Rng, SeedableRng};
 use russh::client::{connect_stream, Config as RusshClientConfig, Handle as RusshHandle, Handler};
-use russh::keys::PublicKeyOrCertificate;
+use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{Error as RusshError, SshId};
 use std::future::Future;
 use std::future::ready;
@@ -77,21 +81,21 @@ async fn connect_authenticated(
     resume_session_id: Option<String>,
 ) -> Result<AuthenticatedSshSession> {
     let address = resolve_address(&server.endpoint()?)?;
-    let user = server
-        .ssh_user
-        .as_deref()
-        .or(config.transport.ssh_user.as_deref())
-        .unwrap_or("root");
+    let user = server.effective_ssh_user(&config.transport);
+    let banner = server.effective_ssh_banner(&config.transport);
+    let ssh_auth_secret = server.effective_ssh_auth_secret(&config.transport);
+    let exec_command = server.effective_ssh_exec_command(&config.transport);
 
-    let banner = normalize_ssh_banner(
-        server
-            .ssh_banner
-            .as_deref()
-            .or(config.transport.ssh_banner.as_deref()),
-    );
+    let server_pub_key_b64 = server
+        .server_pub_key
+        .as_deref()
+        .unwrap_or(&config.keys.server_pub_key);
+    let gate_key =
+        derive_ssh_gate_private_key_from_b64(server_pub_key_b64, ssh_auth_secret.as_deref())?;
 
     let ssh_config = Arc::new(RusshClientConfig {
         client_id: SshId::Standard(banner.into()),
+        preferred: openssh_preferred_client(),
         window_size: SSH_CHANNEL_WINDOW_SIZE,
         maximum_packet_size: SSH_MAX_PACKET_SIZE,
         channel_buffer_size: CHANNEL_BUFFER_SIZE,
@@ -99,26 +103,35 @@ async fn connect_authenticated(
         ..Default::default()
     });
 
-    let stream = timeout(SSH_CONNECT_TIMEOUT, TcpStream::connect(address))
+    let tcp_stream = timeout(SSH_CONNECT_TIMEOUT, TcpStream::connect(address))
         .await
         .context("timed out connecting to the SSH endpoint")??;
-    stream.set_nodelay(true)?;
+    tcp_stream.set_nodelay(true)?;
+    let frag_cfg = FragmentConfig::from_stealth(&config.stealth);
     info!(
-        "[SSH] TCP socket connected to {address} (local: {:?}, nodelay: true)",
-        stream.local_addr().ok()
+        "[SSH] TCP socket connected to {address} (local: {:?}, nodelay: true, handshake_frag: {})",
+        tcp_stream.local_addr().ok(),
+        frag_cfg.enabled
     );
+    let stream = SshHandshakeFragStream::new(tcp_stream, frag_cfg);
     info!("[SSH] Initiating SSH handshake with user '{user}'");
     let mut session = connect_stream(ssh_config, stream, ClientHandler).await?;
 
     ensure!(
-        session.authenticate_none(user).await?.success(),
-        "SSH none authentication was rejected"
+        session
+            .authenticate_publickey(
+                user.as_str(),
+                PrivateKeyWithHashAlg::new(Arc::new(gate_key), None),
+            )
+            .await?
+            .success(),
+        "SSH publickey gate authentication was rejected (check server_pub_key / ssh_auth_secret)"
     );
-    info!("[SSH] Authenticated; opening the VPN channel with exec 'anet-vpn'");
+    info!("[SSH] Publickey gate accepted; opening VPN exec channel");
 
     let channel = session.channel_open_session().await?;
-    channel.exec(true, "anet-vpn").await?;
-    info!("[SSH] Exec 'anet-vpn' accepted by server; channel stream opened");
+    channel.exec(true, exec_command.as_str()).await?;
+    info!("[SSH] Exec channel accepted by server; channel stream opened");
     let channel_stream = channel.into_stream();
     let stream = Arc::new(Mutex::new(channel_stream));
 
