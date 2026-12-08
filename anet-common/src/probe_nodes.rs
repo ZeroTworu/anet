@@ -1,6 +1,7 @@
 use crate::config::WrtcConfig;
 use crate::consts::{
-    normalize_ssh_auth_secret, normalize_ssh_banner, normalize_ssh_exec_command, NONCE_LEN,
+    normalize_ssh_auth_secret, normalize_ssh_banner, normalize_ssh_exec_command,
+    normalize_vnc_password, NONCE_LEN,
 };
 use crate::crypto_utils::{create_handshake_cipher, sign_data};
 use crate::handshake_fragmentation::{FragmentConfig, send_fragmented_datagrams};
@@ -14,8 +15,9 @@ use crate::udp_finalmask::{
     UdpMask, parse_stun_packet, random_stun_tx_id, wrap_stun_packet,
 };
 use crate::vnc::{
-    CLIENT_CUT_TEXT, RFB_VERSION, SECURITY_TYPE_NONE, SERVER_CUT_TEXT, read_cut_text,
-    write_cut_text,
+    CLIENT_CUT_TEXT, RFB_CHALLENGE_LEN, RFB_VERSION, SECURITY_TYPE_VNC_AUTH, SERVER_CUT_TEXT,
+    derive_vnc_des_key_from_b64, encode_client_startup_init, read_cut_text,
+    read_security_failure_reason, vnc_des_encrypt_challenge, write_cut_text,
 };
 use crate::wrtc::ktalk::KtalkClient;
 use anyhow::{Context, Result, anyhow};
@@ -112,6 +114,7 @@ pub struct ProbeTarget {
     pub ssh_banner: Option<String>,
     pub ssh_auth_secret: Option<String>,
     pub ssh_exec_command: Option<String>,
+    pub vnc_password: Option<String>,
     pub server_pub_key: String,
     pub quic_udp_mask: UdpMask,
 }
@@ -814,6 +817,10 @@ async fn probe_ssh(target: &ProbeTarget, timeout_dur: Duration) -> Result<(u32, 
 async fn probe_vnc(target: &ProbeTarget, timeout_dur: Duration) -> Result<(u32, u32, String)> {
     let full_started = Instant::now();
     let addr = resolve_socket_addr(&target.host_port).await?;
+    let vnc_des_key = derive_vnc_des_key_from_b64(
+        &target.server_pub_key,
+        target.vnc_password.as_deref(),
+    )?;
     let (probe_pkt, expected_nonce) = build_transport_probe_packet(&target.server_pub_key)?;
 
     let fut = async {
@@ -829,17 +836,27 @@ async fn probe_vnc(target: &ProbeTarget, timeout_dur: Duration) -> Result<(u32, 
         }
         stream.write_all(RFB_VERSION).await?;
 
-        let mut sec_types = [0u8; 2];
-        stream.read_exact(&mut sec_types).await?;
-        if sec_types[0] == 0 {
-            return Err(anyhow!("VNC server offered 0 security types"));
+        let sec_count = stream.read_u8().await?;
+        if sec_count == 0 {
+            let reason = read_security_failure_reason(&mut stream).await;
+            return Err(anyhow!("VNC server offered 0 security types: {reason}"));
         }
-        stream.write_all(&[SECURITY_TYPE_NONE]).await?;
+        let mut sec_types = vec![0u8; usize::from(sec_count)];
+        stream.read_exact(&mut sec_types).await?;
+        if !sec_types.contains(&SECURITY_TYPE_VNC_AUTH) {
+            return Err(anyhow!("VNC server did not offer VNC Authentication (SecurityType=2)"));
+        }
+        stream.write_all(&[SECURITY_TYPE_VNC_AUTH]).await?;
 
-        let mut auth_res = [0u8; 4];
-        stream.read_exact(&mut auth_res).await?;
-        if auth_res != [0, 0, 0, 0] {
-            return Err(anyhow!("VNC security result failed"));
+        let mut challenge = [0u8; RFB_CHALLENGE_LEN];
+        stream.read_exact(&mut challenge).await?;
+        let response = vnc_des_encrypt_challenge(&vnc_des_key, &challenge);
+        stream.write_all(&response).await?;
+
+        let auth_res = stream.read_u32().await?;
+        if auth_res != 0 {
+            let reason = read_security_failure_reason(&mut stream).await;
+            return Err(anyhow!("VNC authentication rejected ({auth_res}): {reason}"));
         }
 
         // ClientInit (shared = 1)
@@ -850,7 +867,7 @@ async fn probe_vnc(target: &ProbeTarget, timeout_dur: Duration) -> Result<(u32, 
         stream.read_exact(&mut srv_init).await?;
         let name_len =
             u32::from_be_bytes([srv_init[20], srv_init[21], srv_init[22], srv_init[23]]) as usize;
-        if name_len > 256 {
+        if name_len > 1024 {
             return Err(anyhow!("Invalid VNC desktop name length"));
         }
         let mut name_buf = vec![0u8; name_len];
@@ -859,6 +876,7 @@ async fn probe_vnc(target: &ProbeTarget, timeout_dur: Duration) -> Result<(u32, 
         let rfb_rtt = full_started.elapsed().as_millis().max(1) as u32;
 
         let pure_started = Instant::now();
+        stream.write_all(&encode_client_startup_init()).await?;
         write_cut_text(&mut stream, CLIENT_CUT_TEXT, &probe_pkt).await?;
         stream.flush().await?;
 
@@ -1565,6 +1583,11 @@ pub fn extract_probe_targets_from_toml(raw_toml: &str) -> Vec<ProbeTarget> {
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let default_vnc_password = transport_tbl
+        .and_then(|t| t.get("vnc_password"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| normalize_vnc_password(Some(s)))
+        .map(str::to_string);
 
     let ahttp_handshake_path = root_map
         .get("ahttp")
@@ -1648,6 +1671,13 @@ pub fn extract_probe_targets_from_toml(raw_toml: &str) -> Vec<ProbeTarget> {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .or_else(|| default_ssh_exec_command.clone());
+
+        let mut vnc_password = tbl
+            .get("vnc_password")
+            .and_then(|v| v.as_str())
+            .and_then(|s| normalize_vnc_password(Some(s)))
+            .map(str::to_string)
+            .or_else(|| default_vnc_password.clone());
 
         let dsn_opt = tbl
             .get("dsn")
@@ -1801,6 +1831,16 @@ pub fn extract_probe_targets_from_toml(raw_toml: &str) -> Vec<ProbeTarget> {
             }
         }
 
+        if protocol == ProbeProtocol::Vnc {
+            if let Ok(parsed_url) = url::Url::parse(&dsn) {
+                for (k, v) in parsed_url.query_pairs() {
+                    if matches!(k.as_ref(), "pass" | "vnc_password") {
+                        vnc_password = normalize_vnc_password(Some(&v)).map(str::to_string);
+                    }
+                }
+            }
+        }
+
         targets.push(ProbeTarget {
             endpoint_index: idx,
             group_id,
@@ -1815,6 +1855,7 @@ pub fn extract_probe_targets_from_toml(raw_toml: &str) -> Vec<ProbeTarget> {
             ssh_banner,
             ssh_auth_secret,
             ssh_exec_command,
+            vnc_password,
             server_pub_key,
             quic_udp_mask,
         });

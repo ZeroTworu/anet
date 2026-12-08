@@ -3,17 +3,20 @@ use crate::client_registry::{ClientRegistry, ClientTransportInfo};
 use crate::config::Config;
 use anet_common::config::StealthConfig;
 use anet_common::consts::{
-    ASTP_AUTH_TIMEOUT, CHANNEL_BUFFER_SIZE, CRYPTO_COALESCE_BUDGET_BYTES,
+    normalize_vnc_password, ASTP_AUTH_TIMEOUT, CHANNEL_BUFFER_SIZE, CRYPTO_COALESCE_BUDGET_BYTES,
     MAX_PENDING_JITTER_PACKETS, PADDING_MTU, RFB_HANDSHAKE_TIMEOUT, TRANSPORT_ENVELOPE_OVERHEAD,
-    VNC_RFB_BLACK_SCREEN_CHUNK_SIZE, VNC_RFB_BLACK_SCREEN_TOTAL_BYTES, WRTC_MIN_IP_PACKET_LEN,
+    WRTC_MIN_IP_PACKET_LEN,
 };
+use anet_common::handshake_fragmentation::{write_fragmented, FragmentConfig};
 use anet_common::padding_utils::calculate_padding_needed;
 use anet_common::stream_framing::supervise_bidirectional_workers;
 use anet_common::transport::{unwrap_packet_bytes_in_place, wrap_packet};
 use anet_common::vnc::{
-    encode_framebuffer_update, read_cut_text, write_cut_text, CLIENT_CUT_TEXT,
-    RFB_FRAMEBUFFER_UPDATE_HDR, RFB_SECURITY_OK, RFB_SECURITY_TYPES, RFB_SERVER_INIT, RFB_VERSION,
-    SECURITY_TYPE_NONE, SERVER_CUT_TEXT,
+    derive_vnc_des_key, encode_framebuffer_update, encode_security_failed,
+    read_next_client_cut_text, verify_vnc_challenge_response, write_cut_text,
+    RFB_AUTH_FAILED_REASON, RFB_CHALLENGE_LEN, RFB_SECURITY_OK, RFB_SECURITY_TYPES,
+    RFB_SECURITY_UNSUPPORTED_REASON, RFB_SERVER_INIT, RFB_VERSION, SECURITY_TYPE_VNC_AUTH,
+    SERVER_CUT_TEXT,
 };
 use anyhow::{bail, ensure, Context, Result};
 use bytes::{Bytes, BytesMut};
@@ -21,8 +24,7 @@ use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
 use log::{info, warn};
-use rand::{rngs::StdRng, Rng, SeedableRng};
-use std::cmp::min;
+use rand::{rngs::OsRng, rngs::StdRng, Rng, RngCore, SeedableRng};
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -33,24 +35,50 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{channel, Receiver, Sender};
 use tokio::time::{sleep, timeout};
 
-async fn emulate_rfb_server_handshake(stream: &mut TcpStream) -> Result<()> {
-    stream.write_all(RFB_VERSION).await?;
+async fn emulate_rfb_server_handshake(
+    stream: &mut TcpStream,
+    vnc_des_key: &[u8; 8],
+    frag_cfg: &FragmentConfig,
+) -> Result<()> {
+    write_fragmented(stream, RFB_VERSION, frag_cfg).await?;
 
-    let mut version = [0; 12];
+    let mut version = [0u8; 12];
     stream.read_exact(&mut version).await?;
     ensure!(&version == RFB_VERSION, "client does not speak RFB 3.8");
 
     stream.write_all(RFB_SECURITY_TYPES).await?;
     let selected_security = stream.read_u8().await?;
-    ensure!(
-        selected_security == SECURITY_TYPE_NONE,
-        "client selected unsupported VNC security type {selected_security}"
-    );
+    if selected_security != SECURITY_TYPE_VNC_AUTH {
+        let _ = stream
+            .write_all(&encode_security_failed(RFB_SECURITY_UNSUPPORTED_REASON))
+            .await;
+        let _ = stream.flush().await;
+        let _ = stream.shutdown().await;
+        bail!("client selected unsupported VNC security type {selected_security}");
+    }
+
+    let mut challenge = [0u8; RFB_CHALLENGE_LEN];
+    OsRng.fill_bytes(&mut challenge);
+    stream.write_all(&challenge).await?;
+    stream.flush().await?;
+
+    let mut response = [0u8; RFB_CHALLENGE_LEN];
+    stream.read_exact(&mut response).await?;
+
+    if !verify_vnc_challenge_response(vnc_des_key, &challenge, &response) {
+        let _ = stream
+            .write_all(&encode_security_failed(RFB_AUTH_FAILED_REASON))
+            .await;
+        let _ = stream.flush().await;
+        let _ = stream.shutdown().await;
+        bail!("VNC authentication failed (active probe or invalid password)");
+    }
 
     stream.write_all(RFB_SECURITY_OK).await?;
     let shared_desktop = stream.read_u8().await?;
     ensure!(shared_desktop <= 1, "invalid VNC ClientInit shared flag");
     stream.write_all(RFB_SERVER_INIT).await?;
+    stream.flush().await?;
     Ok(())
 }
 
@@ -61,22 +89,27 @@ async fn handle_vnc_session(
     tun_tx: Sender<Bytes>,
     remote_addr: SocketAddr,
     auth_handler: ServerAuthHandler,
+    vnc_des_key: [u8; 8],
 ) -> Result<()> {
     stream.set_nodelay(true)?;
+    let frag_cfg = FragmentConfig::from_stealth(&config.stealth);
     timeout(
         RFB_HANDSHAKE_TIMEOUT,
-        emulate_rfb_server_handshake(&mut stream),
+        emulate_rfb_server_handshake(&mut stream, &vnc_des_key, &frag_cfg),
     )
     .await
     .context("RFB handshake timed out")??;
-    info!("[VNC] RFB handshake complete for {remote_addr}");
+    info!("[VNC] RFB VNC Auth handshake complete for {remote_addr}");
 
-    let client_info = timeout(
+    let Some(client_info) = timeout(
         ASTP_AUTH_TIMEOUT,
         authenticate(&mut stream, remote_addr, &auth_handler),
     )
     .await
-    .context("ASTP authentication timed out")??;
+    .context("ASTP authentication timed out")??
+    else {
+        return Ok(());
+    };
     info!(
         "[VNC] ASTP authenticated for {}; assigned IP {}",
         remote_addr, client_info.assigned_ip
@@ -106,60 +139,36 @@ async fn handle_vnc_session(
 }
 
 /// Выполняет аутентификацию ASTP поверх VNC (RFB ClientCutText / ServerCutText).
-/// В случае подключения стороннего VNC-клиента или сканера ТСПУ (отправляющего SetPixelFormat,
-/// SetEncodings или FramebufferUpdateRequest вместо ClientCutText) отправляет чёрный кадр экрана
-/// и штатно завершает сеанс, маскируя сервер под реальный, но не отвечающий VNC десктоп.
+/// Демультиплексор `read_next_client_cut_text` прозрачно потребляет стартовые RFB-сообщения
+/// клиента (`SetPixelFormat`, `SetEncodings`, `FramebufferUpdateRequest`) и любые фоновые
+/// `PointerEvent`/`KeyEvent`, а сторонние сканеры отсекаются ещё на этапе `SecurityType = 2`.
 async fn authenticate(
     stream: &mut TcpStream,
     remote_addr: SocketAddr,
     auth_handler: &ServerAuthHandler,
-) -> Result<Arc<ClientTransportInfo>> {
+) -> Result<Option<Arc<ClientTransportInfo>>> {
     loop {
-        let read_res = read_cut_text(stream, CLIENT_CUT_TEXT).await;
-        let packet = match read_res {
-            Ok(Some(p)) => p,
-            Ok(None) => bail!("client disconnected during ASTP authentication"),
-            Err(_) => {
-                // Если клиент прислал не ClientCutText (0x06), а другой RFB-запрос
-                // (например FramebufferUpdateRequest=3, SetEncodings=2, SetPixelFormat=0):
-                // шлем FramebufferUpdate с черным экраном и закрываем соединение.
-                let _ = send_rfb_probe_black_screen(stream).await;
-                bail!("non-ASTP RFB probe from {remote_addr} handled and closed");
-            }
+        let Some(packet) = read_next_client_cut_text(stream).await? else {
+            bail!("client disconnected during ASTP authentication");
         };
 
+        let is_probe = auth_handler.is_probe_packet(&packet);
         let (response, result) = auth_handler
             .process_handshake_packet(packet, remote_addr, "vnc")
             .await?;
 
         if let Some(response) = response {
             write_cut_text(stream, SERVER_CUT_TEXT, &response).await?;
+            stream.flush().await?;
+        }
+        if is_probe {
+            let _ = stream.shutdown().await;
+            return Ok(None);
         }
         if let Some((client_info, _)) = result {
-            return Ok(client_info);
+            return Ok(Some(client_info));
         }
     }
-}
-
-/// Отправляет черное изображение рабочего стола (1024x768) в формате RFB Raw 32bpp,
-/// чтобы любой VNC-сканер (ТСПУ, nmap, RealVNC/TightVNC клиент) зафиксировал легитимный сеанс
-/// и не определил туннель ANet.
-async fn send_rfb_probe_black_screen(stream: &mut TcpStream) -> Result<()> {
-    stream.write_all(RFB_FRAMEBUFFER_UPDATE_HDR).await?;
-    // 1024x768 пикселей по 4 байта = 3,145,728 байт нулей (черный экран)
-    let black_chunk = [0u8; VNC_RFB_BLACK_SCREEN_CHUNK_SIZE];
-    let mut written = 0;
-    while written < VNC_RFB_BLACK_SCREEN_TOTAL_BYTES {
-        let to_write = min(
-            VNC_RFB_BLACK_SCREEN_CHUNK_SIZE,
-            VNC_RFB_BLACK_SCREEN_TOTAL_BYTES - written,
-        );
-        stream.write_all(&black_chunk[..to_write]).await?;
-        written += to_write;
-    }
-    stream.flush().await?;
-    let _ = stream.shutdown().await;
-    Ok(())
 }
 
 async fn receive_from_client(
@@ -169,7 +178,7 @@ async fn receive_from_client(
     registry: Arc<ClientRegistry>,
 ) -> Result<()> {
     let mut reader = BufReader::with_capacity(64 * 1024, reader);
-    while let Some(encrypted) = read_cut_text(&mut reader, CLIENT_CUT_TEXT).await? {
+    while let Some(encrypted) = read_next_client_cut_text(&mut reader).await? {
         let packet = unwrap_packet_bytes_in_place(&client_info.cipher, encrypted)?;
         let packet_len = packet.len();
 
@@ -316,7 +325,15 @@ pub async fn run_vnc_server(
     tun_tx: Sender<Bytes>,
     auth_handler: ServerAuthHandler,
 ) -> Result<()> {
-    info!("[VNC] Listening on {}", config.server.vnc_bind_to);
+    let vnc_des_key = derive_vnc_des_key(
+        &auth_handler.server_public_key_bytes(),
+        config.server.vnc_password.as_deref(),
+    );
+    info!(
+        "[VNC] Listening on {} (SecurityType=2 VNC Auth, custom_password={})",
+        config.server.vnc_bind_to,
+        normalize_vnc_password(config.server.vnc_password.as_deref()).is_some()
+    );
     let listener = TcpListener::bind(&config.server.vnc_bind_to).await?;
 
     loop {
@@ -327,9 +344,16 @@ pub async fn run_vnc_server(
         let auth_handler = auth_handler.clone();
 
         tokio::spawn(async move {
-            if let Err(error) =
-                handle_vnc_session(stream, registry, config, tun_tx, remote_addr, auth_handler)
-                    .await
+            if let Err(error) = handle_vnc_session(
+                stream,
+                registry,
+                config,
+                tun_tx,
+                remote_addr,
+                auth_handler,
+                vnc_des_key,
+            )
+            .await
             {
                 warn!("[VNC] Session {remote_addr} stopped: {error:#}");
             }

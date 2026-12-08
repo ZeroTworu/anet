@@ -218,9 +218,9 @@ pub const SSH_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Таймаут RFB-рукопожатия для VNC-транспорта.
 pub const RFB_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Параметры генерации защитного чёрного кадра RFB Raw 32bpp (1024x768) при зондировании VNC.
-pub const VNC_RFB_BLACK_SCREEN_CHUNK_SIZE: usize = 64 * 1024;
-pub const VNC_RFB_BLACK_SCREEN_TOTAL_BYTES: usize = 1024 * 768 * 4;
+/// Дефолтный рандомизированный интервал фоновой RFB-активности клиента VNC (в секундах).
+/// Пустое значение или `"0"` отключает периодическую отправку decoy-сообщений.
+pub const DEFAULT_VNC_DECOY_INTERVAL: &str = "2..6";
 
 /// Таймаут сборки фрагментированного UDP-хендшейка QUIC и лимит параллельных задач авторизации.
 pub const QUIC_REASSEMBLY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -266,6 +266,12 @@ pub fn normalize_ssh_exec_command(custom: Option<&str>) -> String {
 /// Нормализует опциональный дополнительный секрет SSH `publickey`-шлюза (`ssh_auth_secret`).
 /// Пустые и пробельные строки приводятся к `None`.
 pub fn normalize_ssh_auth_secret(custom: Option<&str>) -> Option<&str> {
+    custom.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Нормализует опциональный дополнительный пароль VNC-шлюза (`vnc_password`).
+/// Пустые и пробельные строки приводятся к `None`.
+pub fn normalize_vnc_password(custom: Option<&str>) -> Option<&str> {
     custom.map(str::trim).filter(|s| !s.is_empty())
 }
 

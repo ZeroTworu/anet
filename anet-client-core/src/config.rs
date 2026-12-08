@@ -175,6 +175,13 @@ pub struct TransportConfig {
     /// Опциональное переопределение команды `exec` внутри SSH-канала (по умолчанию `"anet-vpn"`).
     #[serde(default)]
     pub ssh_exec_command: Option<String>,
+    /// Опциональный дополнительный пароль для VNC Authentication (`SecurityType = 2`).
+    /// Если не задан — 8-байтный DES-ключ выводится детерминированно из `server_pub_key`.
+    #[serde(default)]
+    pub vnc_password: Option<String>,
+    /// Интервал фоновых RFB decoy-сообщений клиента VNC (в секундах, например `"2..6"`, `"0"` — откл.).
+    #[serde(default)]
+    pub vnc_decoy_interval: Option<String>,
 }
 
 impl Default for TransportConfig {
@@ -184,6 +191,8 @@ impl Default for TransportConfig {
             ssh_banner: None,
             ssh_auth_secret: None,
             ssh_exec_command: None,
+            vnc_password: None,
+            vnc_decoy_interval: None,
         }
     }
 }
@@ -314,6 +323,14 @@ pub struct ServerConfig {
     #[serde(default = "default_vnc_max_session_secs")]
     pub vnc_max_session_secs: u64,
 
+    /// Опциональный дополнительный пароль VNC Authentication (`SecurityType = 2`) для данного сервера.
+    #[serde(default)]
+    pub vnc_password: Option<String>,
+
+    /// Опциональный интервал фоновых RFB decoy-сообщений клиента VNC (`"2..6"`, `"0"` — отключить).
+    #[serde(default)]
+    pub vnc_decoy_interval: Option<String>,
+
     /// Bounds for a browser-like WebSocket session rotation.
     #[serde(default = "default_websocket_min_session_secs")]
     pub websocket_min_session_secs: u64,
@@ -398,6 +415,8 @@ impl Default for ServerConfig {
             ssh_max_session_secs: default_ssh_max_session_secs(),
             vnc_min_session_secs: default_vnc_min_session_secs(),
             vnc_max_session_secs: default_vnc_max_session_secs(),
+            vnc_password: None,
+            vnc_decoy_interval: None,
             websocket_min_session_secs: default_websocket_min_session_secs(),
             websocket_max_session_secs: default_websocket_max_session_secs(),
             wrtc_media_keepalive_interval_ms: None,
@@ -684,6 +703,70 @@ impl ServerConfig {
             }
         }
         anet_common::consts::normalize_ssh_exec_command(raw.as_deref())
+    }
+
+    /// Возвращает опциональный дополнительный пароль для VNC Authentication (`SecurityType = 2`)
+    /// (приоритет: query `?pass=` / `?vnc_password=` -> `[[servers]].vnc_password` -> `[transport].vnc_password`).
+    pub fn effective_vnc_password(&self, transport: &TransportConfig) -> Option<String> {
+        let mut raw = self
+            .vnc_password
+            .as_deref()
+            .and_then(|s| anet_common::consts::normalize_vnc_password(Some(s)))
+            .or_else(|| {
+                anet_common::consts::normalize_vnc_password(transport.vnc_password.as_deref())
+            })
+            .map(str::to_string);
+
+        if let Ok(parsed_url) = reqwest::Url::parse(&self.dsn) {
+            for (k, v) in parsed_url.query_pairs() {
+                if matches!(k.as_ref(), "pass" | "vnc_password") {
+                    raw = anet_common::consts::normalize_vnc_password(Some(&v))
+                        .map(str::to_string);
+                }
+            }
+        }
+        raw
+    }
+
+    /// Возвращает диапазон интервала клиентских фоновых RFB decoy-сообщений в секундах `(min, max)`
+    /// или `None`, если отправка decoy отключена (`"0"`, `""`, `"off"`).
+    /// Приоритет: query `?decoy=` / `?vnc_decoy_interval=` -> `[[servers]].vnc_decoy_interval`
+    /// -> `[transport].vnc_decoy_interval` -> `DEFAULT_VNC_DECOY_INTERVAL` (`"2..6"`).
+    pub fn effective_vnc_decoy_interval_secs(
+        &self,
+        transport: &TransportConfig,
+    ) -> Option<(u64, u64)> {
+        let mut raw = self
+            .vnc_decoy_interval
+            .as_deref()
+            .or(transport.vnc_decoy_interval.as_deref())
+            .unwrap_or(anet_common::consts::DEFAULT_VNC_DECOY_INTERVAL)
+            .to_string();
+
+        if let Ok(parsed_url) = reqwest::Url::parse(&self.dsn) {
+            for (k, v) in parsed_url.query_pairs() {
+                if matches!(k.as_ref(), "decoy" | "vnc_decoy_interval") {
+                    raw = v.into_owned();
+                }
+            }
+        }
+
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || matches!(
+                trimmed.to_ascii_lowercase().as_str(),
+                "0" | "0..0" | "off" | "false" | "no" | "none"
+            )
+        {
+            return None;
+        }
+
+        let (min_s, max_s) = anet_common::config::parse_range_pair(trimmed, 2, 6, 0);
+        if max_s == 0 {
+            return None;
+        }
+        let min_clamped = min_s.max(1);
+        Some((min_clamped, max_s.max(min_clamped)))
     }
 
     /// Гарантированно возвращает "host:port" даже если порт не был указан в DSN
@@ -1799,6 +1882,76 @@ dsn = "ssh://10.0.0.3:2222?user=ci&secret=query-secret&exec=borg+serve&banner=Op
         assert_eq!(
             cfg.servers[2].effective_ssh_banner(&cfg.transport),
             "SSH-2.0-OpenSSH_9.8p1"
+        );
+    }
+
+    #[test]
+    fn vnc_effective_config_resolves_transport_server_and_dsn_query() {
+        let toml_str = r#"
+[transport]
+vnc_password = "global-vnc-pass"
+vnc_decoy_interval = "3..7"
+
+[[servers]]
+dsn = "vnc://10.0.0.1:5900"
+
+[[servers]]
+dsn = "vnc://10.0.0.2:5900"
+vnc_password = "node-vnc-pass"
+vnc_decoy_interval = "0"
+
+[[servers]]
+dsn = "vnc://10.0.0.3:5900?pass=query-pass&decoy=1..4"
+"#;
+        let cfg: super::CoreConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(
+            cfg.servers[0]
+                .effective_vnc_password(&cfg.transport)
+                .as_deref(),
+            Some("global-vnc-pass")
+        );
+        assert_eq!(
+            cfg.servers[0].effective_vnc_decoy_interval_secs(&cfg.transport),
+            Some((3, 7))
+        );
+
+        assert_eq!(
+            cfg.servers[1]
+                .effective_vnc_password(&cfg.transport)
+                .as_deref(),
+            Some("node-vnc-pass")
+        );
+        assert_eq!(
+            cfg.servers[1].effective_vnc_decoy_interval_secs(&cfg.transport),
+            None
+        );
+
+        assert_eq!(cfg.servers[2].endpoint().unwrap(), "10.0.0.3:5900");
+        assert_eq!(
+            cfg.servers[2]
+                .effective_vnc_password(&cfg.transport)
+                .as_deref(),
+            Some("query-pass")
+        );
+        assert_eq!(
+            cfg.servers[2].effective_vnc_decoy_interval_secs(&cfg.transport),
+            Some((1, 4))
+        );
+
+        let default_cfg: super::CoreConfig = toml::from_str(
+            r#"
+[[servers]]
+dsn = "vnc://10.0.0.4:5900"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            default_cfg.servers[0].effective_vnc_password(&default_cfg.transport),
+            None
+        );
+        assert_eq!(
+            default_cfg.servers[0].effective_vnc_decoy_interval_secs(&default_cfg.transport),
+            Some((2, 6))
         );
     }
 }

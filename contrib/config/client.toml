@@ -208,6 +208,16 @@ block = []
 #    ?mask=none|xor|rtp_vp8|stun        (алиас: udp_mask) — режим маскировки UDP-заголовка
 #    ?hop_interval=120..300             (алиас: port_hop_interval; "0" — откл.) — смена клиентского src_port (сек)
 #    ?hop_ports=20000..30000            (алиас: port_hop_ports) — опциональный диапазон dst_port при DNAT на сервере
+#
+# 6) SSH (`ssh://`):
+#    ?user=NAME                         (алиас: ssh_user) — имя пользователя SSH
+#    ?banner=SSH-2.0-...                (алиас: ssh_banner) — строка идентификации клиента SSHv2
+#    ?secret=SECRET                     (алиас: ssh_auth_secret) — дополнительный секрет Ed25519 publickey-шлюза
+#    ?exec=CMD                          (алиас: ssh_exec_command) — команда exec внутри SSH-канала
+#
+# 7) VNC (`vnc://`):
+#    ?pass=SECRET                       (алиас: vnc_password) — дополнительный пароль VNC Authentication (SecurityType=2)
+#    ?decoy=2..6                        (алиас: vnc_decoy_interval; "0" — откл.) — интервал фоновых RFB decoy-сообщений (сек)
 # =========================================================================
 
 [ahttp]
@@ -431,10 +441,14 @@ ssh_min_session_secs = 480
 ssh_max_session_secs = 1500
 timeout_secs = 6
 
-# 3. Третья попытка: Маскировка под удаленный рабочий стол (VNC) с плановой ротацией сессии (0 — отключить)
+# 3. Третья попытка: Маскировка под удаленный рабочий стол (VNC) с VNC Auth (SecurityType=2),
+# фоновыми RFB decoy-сообщениями и плановой ротацией сессии (0 — отключить).
+# Поддерживаются query-параметры в DSN: ?pass=...&decoy=2..6
 [[servers]]
 name = "GM Primary [VNC]"
 dsn = "vnc://127.0.0.1:56678"
+# vnc_password = ""               # Опциональный пароль VNC Auth (должен совпадать с сервером; пусто -> SHA256(server_pub_key)[0..8])
+# vnc_decoy_interval = "2..6"     # Интервал фоновых RFB-сообщений (PointerEvent/KeyEvent/FramebufferUpdateRequest, сек; "0" — откл.)
 vnc_min_session_secs = 480
 vnc_max_session_secs = 1500
 timeout_secs = 8
@@ -589,9 +603,9 @@ max_jitter_ns = 5000000
 #     паузой `tls_frag_delay_ms`), чтобы ТСПУ/DPI не смог прочитать SNI или сложить полный ClientHello
 #     в одном первом пакете. После завершения `ClientHello` поток переключается на прямой режим без оверхеда.
 #     Применяется ко ВСЕМ исходящим TLS-соединениям: WSS, AHTTP, IMAPS, WRTC (HTTP/XMPP/Colibri-WS) и TURNS Proxy.
-#   - Старая ASTP-фрагментация (`frag_enabled` ниже) НЕ трогает TLS ClientHello — она режет первый
-#     пакет полезной нагрузки УЖЕ ПОСЛЕ установки транспорта (в QUIC-дейтаграмме или в TCP-потоке VNC
-#     после RFB-хендшейка; в SSH внутри зашифрованного канала она отключена как бесполезная).
+#   - Старая ASTP-фрагментация (`frag_enabled` ниже) НЕ трогает TLS ClientHello — она режет
+#     стартовый хендшейк не-TLS транспортов: первый пакет ASTP в QUIC/VNC, открытые `SSH-2.0-...` /
+#     `SSH_MSG_KEXINIT` в SSH и открытый баннер `RFB 003.008\n` в VNC.
 #
 # Формат диапазонов (как в Xcore): "X..Y" (случайное значение в [X..=Y]) или одиночное число "N".
 # Можно переопределять точечно для конкретной ноды в [[servers]] или через DSN (?tls_frag=1&tfrag=10..20&tdelay=0).
@@ -602,9 +616,10 @@ tls_frag_delay_ms = "0"      # Задержка между фрагментам�
 # -------------------------------------------------------------------------
 # Фрагментация стартового хендшейка (QUIC / SSH / VNC)
 # -------------------------------------------------------------------------
-# В QUIC/VNC режет первый отправляемый пакет ASTP; в SSH (`SshHandshakeFragStream`)
-# разбивает на случайные TCP-сегменты открытые `SSH-2.0-...` баннер и `SSH_MSG_KEXINIT`
-# на уровне L4 до шифрования (на TLS-транспортах `wss`/`ahttp`/`imap`/`wrtc` используйте `tls_frag_enabled`).
+# В QUIC режет первый отправляемый пакет ASTP; в SSH (`SshHandshakeFragStream`)
+# разбивает на случайные TCP-сегменты открытые `SSH-2.0-...` баннер и `SSH_MSG_KEXINIT`;
+# в VNC фрагментирует открытый баннер `RFB 003.008\n` и первый пакет ASTP (`ClientCutText`)
+# на уровне L4 (на TLS-транспортах `wss`/`ahttp`/`imap`/`wrtc` используйте `tls_frag_enabled`).
 # Новый синтаксис диапазона `frag_chunks = "X..Y"` (как в Xcore) имеет приоритет над `frag_min_chunks` / `frag_max_chunks`.
 frag_enabled = false
 frag_chunks = "2..4"

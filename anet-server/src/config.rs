@@ -131,6 +131,9 @@ pub struct ServerCoreConfig {
     /// Опциональное переопределение команды `exec` для запуска ASTP-туннеля внутри SSH-канала.
     /// Если не задано — используется дефолтное значение `"anet-vpn"`.
     pub ssh_exec_command: Option<String>,
+    /// Опциональный дополнительный пароль для VNC Authentication (`SecurityType = 2`).
+    /// Если не задан — 8-байтный DES-ключ выводится детерминированно из `server_pub_key`.
+    pub vnc_password: Option<String>,
     pub wrtc_room_url: Option<String>,
     pub wrtc_media_keepalive_interval_ms: u64,
     pub wrtc_ping_interval_secs: u64,
@@ -154,6 +157,7 @@ impl Default for ServerCoreConfig {
             ssh_banner: None,
             ssh_auth_secret: None,
             ssh_exec_command: None,
+            vnc_password: None,
             wrtc_room_url: None,
             wrtc_media_keepalive_interval_ms: 20,
             wrtc_ping_interval_secs: 30,

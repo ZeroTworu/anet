@@ -81,6 +81,7 @@ impl NodeProbeMonitor {
             t.ssh_banner.hash(&mut hasher);
             t.ssh_auth_secret.hash(&mut hasher);
             t.ssh_exec_command.hash(&mut hasher);
+            t.vnc_password.hash(&mut hasher);
         }
         let new_hash = hasher.finish();
 

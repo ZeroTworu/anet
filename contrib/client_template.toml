@@ -224,8 +224,8 @@ abort_on_ip_change = true
 #     (`0x16 0x03`, открытый SNI) на мелкие TCP-чанки длиной `tls_frag_length` (с паузой `tls_frag_delay_ms`)
 #     для обхода DPI по SNI во всех TLS-транспортах (WSS, AHTTP, IMAPS, WRTC, TURNS Proxy).
 #   - `frag_enabled` разбивает стартовый хендшейк не-TLS транспортов на `frag_chunks` кусков:
-#     в `quic` и `vnc` режет первый пакет ASTP, а в `ssh` (`SshHandshakeFragStream`) — открытые
-#     TCP-пакеты баннера `SSH-2.0-...` и `SSH_MSG_KEXINIT` до шифрования.
+#     в `quic` режет первый пакет ASTP, в `ssh` (`SshHandshakeFragStream`) — открытые TCP-пакеты
+#     баннера `SSH-2.0-...` и `SSH_MSG_KEXINIT`, в `vnc` — открытый баннер `RFB 003.008\n` и первый `ClientCutText`.
 # Формат диапазонов (как в Xcore): "X..Y" или одиночное число "N".
 tls_frag_enabled = false
 tls_frag_length = "10..20"
@@ -322,6 +322,11 @@ port_hop_ports = ""
 # ssh_banner = "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5"
 # ssh_auth_secret = ""              # Опциональный секрет для publickey-шлюза (пусто -> SHA256(server_pub_key))
 # ssh_exec_command = ""             # Опциональное переопределение команды exec (пусто -> "anet-vpn")
+#
+# Глобальные параметры транспорта VNC (могут переопределяться в [[servers]] или через query в DSN:
+# vnc://host:5900?pass=...&decoy=2..6)
+# vnc_password = ""                 # Опциональный пароль VNC Auth SecurityType=2 (пусто -> SHA256(server_pub_key)[0..8])
+# vnc_decoy_interval = "2..6"       # Интервал фоновых RFB decoy-сообщений (сек; "0" или "" — отключить)
 
 [routing]
 # Автоматическое обновление скомпилированного кэша правил Smart DNS & AdBlock (rules.abc)

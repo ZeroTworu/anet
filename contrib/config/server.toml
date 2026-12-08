@@ -51,6 +51,7 @@ ssh_host_key = "/opt/anet/anet_ssh_host_key"
 # ssh_banner = "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5" # Строка идентификации SSH-сервера (RFC 4253)
 # ssh_auth_secret = ""                  # Опциональный секрет для Ed25519-ключа SSH publickey-шлюза (пусто -> SHA256(server_pub_key))
 # ssh_exec_command = ""                 # Опциональное переопределение команды exec (пусто -> "anet-vpn"; должно совпадать с клиентом)
+# vnc_password = ""                     # Опциональный пароль для VNC Authentication SecurityType=2 (пусто -> SHA256(server_pub_key)[0..8])
 
 # Маскированный транспорт WebRTC поверх Контур.Толк (Ktalk / Jitsi SFU)
 # wrtc_room_url = "wrtc://example.ktalk.ru/example-room-id"
@@ -323,9 +324,9 @@ tls_frag_delay_ms = "0"
 # -------------------------------------------------------------------------
 # Фрагментация стартового хендшейка (QUIC / SSH / VNC)
 # -------------------------------------------------------------------------
-# В QUIC/VNC режет первый ответный пакет ASTP; в SSH (`SshHandshakeFragStream`)
-# разбивает на случайные TCP-сегменты открытые `SSH-2.0-...` баннер и `SSH_MSG_KEXINIT`,
-# после чего переходит в zero-overhead pass-through.
+# В QUIC режет первый ответный пакет ASTP; в SSH (`SshHandshakeFragStream`)
+# разбивает на случайные TCP-сегменты открытые `SSH-2.0-...` баннер и `SSH_MSG_KEXINIT`;
+# в VNC фрагментирует открытый баннер `RFB 003.008\n` до этапа VNC Authentication.
 # Новый синтаксис диапазона `frag_chunks = "X..Y"` (как в Xcore) имеет приоритет над min/max.
 frag_enabled = false
 frag_chunks = "2..4"

@@ -13,10 +13,11 @@ use anet_common::protocol::AuthResponse;
 use anet_common::stream_framing::{frame_packet_into, FrameReader};
 use anet_common::transport::{unwrap_packet_bytes_in_place, wrap_packet};
 use anet_common::vnc::{
-    encode_cut_text, read_cut_text, CLIENT_CUT_TEXT, RFB_VERSION, SECURITY_TYPE_NONE,
-    SERVER_CUT_TEXT,
+    build_random_decoy_frame, derive_vnc_des_key_from_b64, encode_client_startup_init,
+    encode_cut_text, read_cut_text, read_security_failure_reason, vnc_des_encrypt_challenge,
+    CLIENT_CUT_TEXT, RFB_CHALLENGE_LEN, RFB_VERSION, SECURITY_TYPE_VNC_AUTH, SERVER_CUT_TEXT,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use futures::future::BoxFuture;
@@ -25,6 +26,7 @@ use futures::{FutureExt, StreamExt};
 use log::{info, warn};
 use rand::{rngs::OsRng, rngs::StdRng, Rng, SeedableRng};
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -92,14 +94,23 @@ async fn connect_authenticated(
         "[VNC] TCP socket connected to {addr} (local: {:?}, nodelay: true)",
         stream.local_addr().ok()
     );
+    let server_pub_key = server
+        .server_pub_key
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(config.keys.server_pub_key.as_str());
+    let vnc_password = server.effective_vnc_password(&config.transport);
+    let vnc_des_key = derive_vnc_des_key_from_b64(server_pub_key, vnc_password.as_deref())?;
+    let frag_cfg = FragmentConfig::from_stealth(&config.stealth);
+
     timeout(
         RFB_HANDSHAKE_TIMEOUT,
-        emulate_rfb_client_handshake(&mut stream),
+        emulate_rfb_client_handshake(&mut stream, &vnc_des_key, &frag_cfg),
     )
     .await
     .context("timed out during the VNC handshake")??;
 
-    info!("[VNC] RFB handshake complete; starting ASTP authentication");
+    info!("[VNC] RFB VNC Auth handshake complete; starting ASTP authentication");
     let auth_channel = VncAuthChannel {
         stream: Mutex::new(stream),
     };
@@ -175,6 +186,8 @@ impl ClientTransport for VncTransport {
                 };
                 let sequence = Arc::new(AtomicU64::new(0));
                 let stealth = config.stealth.clone();
+                let decoy_interval_secs =
+                    server.effective_vnc_decoy_interval_secs(&config.transport);
                 let (reader, writer) = split(active.stream);
 
                 let (stop_out_tx, stop_out_rx) = oneshot::channel::<()>();
@@ -194,6 +207,7 @@ impl ClientTransport for VncTransport {
                     sequence,
                     nonce_prefix,
                     stealth,
+                    decoy_interval_secs,
                     stop_out_rx,
                 ));
                 {
@@ -380,30 +394,58 @@ fn resolve_address(address: &str) -> Result<SocketAddr> {
         .with_context(|| format!("VNC endpoint {address} resolved to no addresses"))
 }
 
-async fn emulate_rfb_client_handshake(stream: &mut TcpStream) -> Result<()> {
-    let mut version = [0; 12];
+async fn emulate_rfb_client_handshake(
+    stream: &mut TcpStream,
+    vnc_des_key: &[u8; 8],
+    frag_cfg: &FragmentConfig,
+) -> Result<()> {
+    let mut version = [0u8; 12];
     stream.read_exact(&mut version).await?;
     ensure!(&version == RFB_VERSION, "server does not speak RFB 3.8");
-    stream.write_all(RFB_VERSION).await?;
+    write_fragmented(stream, RFB_VERSION, frag_cfg).await?;
 
     let security_count = stream.read_u8().await?;
-    ensure!(security_count > 0, "VNC server offered no security types");
-    let mut security_types = vec![0; usize::from(security_count)];
+    if security_count == 0 {
+        let reason = read_security_failure_reason(stream).await;
+        if reason.is_empty() {
+            bail!("VNC server offered no security types");
+        }
+        bail!("VNC server offered no security types: {reason}");
+    }
+    let mut security_types = vec![0u8; usize::from(security_count)];
     stream.read_exact(&mut security_types).await?;
     ensure!(
-        security_types.contains(&SECURITY_TYPE_NONE),
-        "VNC server did not offer the negotiated security type"
+        security_types.contains(&SECURITY_TYPE_VNC_AUTH),
+        "VNC server did not offer VNC Authentication (SecurityType=2)"
     );
-    stream.write_u8(SECURITY_TYPE_NONE).await?;
+    stream.write_u8(SECURITY_TYPE_VNC_AUTH).await?;
+    stream.flush().await?;
+
+    let mut challenge = [0u8; RFB_CHALLENGE_LEN];
+    stream.read_exact(&mut challenge).await?;
+    let response = vnc_des_encrypt_challenge(vnc_des_key, &challenge);
+    stream.write_all(&response).await?;
+    stream.flush().await?;
 
     let security_result = stream.read_u32().await?;
-    ensure!(
-        security_result == 0,
-        "VNC server rejected security negotiation"
-    );
-    stream.write_u8(1).await?;
+    if security_result != 0 {
+        let reason = read_security_failure_reason(stream).await;
+        if reason.is_empty() {
+            bail!("VNC server rejected VNC Authentication (code {security_result})");
+        }
+        bail!("VNC server rejected VNC Authentication: {reason}");
+    }
 
-    read_server_init(stream).await
+    stream.write_u8(1).await?;
+    stream.flush().await?;
+
+    read_server_init(stream).await?;
+
+    // Стартовая последовательность реального VNC-клиента: SetPixelFormat + SetEncodings + FramebufferUpdateRequest
+    let startup_init = encode_client_startup_init();
+    stream.write_all(&startup_init).await?;
+    stream.flush().await?;
+    Ok(())
 }
 
 async fn read_server_init(stream: &mut TcpStream) -> Result<()> {
@@ -423,6 +465,24 @@ async fn read_server_init(stream: &mut TcpStream) -> Result<()> {
     Ok(())
 }
 
+fn next_decoy_sleep(
+    interval_secs: Option<(u64, u64)>,
+    rng: &mut StdRng,
+) -> Option<Pin<Box<tokio::time::Sleep>>> {
+    let (min_s, max_s) = interval_secs?;
+    let min_ms = min_s.saturating_mul(1000).max(500);
+    let max_ms = max_s.saturating_mul(1000).max(min_ms);
+    let delay_ms = rng.gen_range(min_ms..=max_ms);
+    Some(Box::pin(sleep(Duration::from_millis(delay_ms))))
+}
+
+async fn wait_decoy(timer: &mut Option<Pin<Box<tokio::time::Sleep>>>) {
+    match timer.as_mut() {
+        Some(sleep_fut) => sleep_fut.as_mut().await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
 async fn send_to_server(
     mut tunnel_reader: ReadHalf<DuplexStream>,
     mut frame_reader: FrameReader,
@@ -431,12 +491,14 @@ async fn send_to_server(
     sequence: Arc<AtomicU64>,
     nonce_prefix: [u8; 4],
     stealth: StealthConfig,
+    decoy_interval_secs: Option<(u64, u64)>,
     mut stop_rx: oneshot::Receiver<()>,
 ) -> Result<Option<(ReadHalf<DuplexStream>, FrameReader)>> {
     let mut rng = StdRng::from_entropy();
     let jitter_enabled = stealth.max_jitter_ns > stealth.min_jitter_ns;
     let mut pending = FuturesUnordered::<BoxFuture<'static, Bytes>>::new();
     let mut input_open = true;
+    let mut decoy_sleep = next_decoy_sleep(decoy_interval_secs, &mut rng);
 
     let mut batch_buf = BytesMut::with_capacity(CRYPTO_COALESCE_BUDGET_BYTES);
     let mut pkt_count = 0u64;
@@ -451,6 +513,13 @@ async fn send_to_server(
                     let _ = writer.shutdown().await;
                     return Ok(Some((tunnel_reader, frame_reader)));
                 }
+                _ = wait_decoy(&mut decoy_sleep) => {
+                    let decoy = build_random_decoy_frame(&mut rng);
+                    byte_count += decoy.len() as u64;
+                    writer.write_all(&decoy).await?;
+                    decoy_sleep = next_decoy_sleep(decoy_interval_secs, &mut rng);
+                    continue;
+                }
                 pkt_res = frame_reader.read_next_packet(&mut tunnel_reader) => {
                     match pkt_res? {
                         Some(packet) => packet,
@@ -464,6 +533,13 @@ async fn send_to_server(
                 _ = &mut stop_rx => {
                     let _ = writer.shutdown().await;
                     return Ok(Some((tunnel_reader, frame_reader)));
+                }
+                _ = wait_decoy(&mut decoy_sleep) => {
+                    let decoy = build_random_decoy_frame(&mut rng);
+                    byte_count += decoy.len() as u64;
+                    writer.write_all(&decoy).await?;
+                    decoy_sleep = next_decoy_sleep(decoy_interval_secs, &mut rng);
+                    continue;
                 }
                 pkt_res = frame_reader.read_next_packet(&mut tunnel_reader) => {
                     match pkt_res? {
@@ -488,6 +564,13 @@ async fn send_to_server(
                     let _ = writer.shutdown().await;
                     return Ok(Some((tunnel_reader, frame_reader)));
                 }
+                _ = wait_decoy(&mut decoy_sleep) => {
+                    let decoy = build_random_decoy_frame(&mut rng);
+                    byte_count += decoy.len() as u64;
+                    writer.write_all(&decoy).await?;
+                    decoy_sleep = next_decoy_sleep(decoy_interval_secs, &mut rng);
+                    continue;
+                }
                 packet = pending.next() => packet.expect("pending jitter queue is not empty"),
             }
         } else {
@@ -496,6 +579,13 @@ async fn send_to_server(
                 _ = &mut stop_rx => {
                     let _ = writer.shutdown().await;
                     return Ok(Some((tunnel_reader, frame_reader)));
+                }
+                _ = wait_decoy(&mut decoy_sleep) => {
+                    let decoy = build_random_decoy_frame(&mut rng);
+                    byte_count += decoy.len() as u64;
+                    writer.write_all(&decoy).await?;
+                    decoy_sleep = next_decoy_sleep(decoy_interval_secs, &mut rng);
+                    continue;
                 }
                 res = frame_reader.read_next_packet(&mut tunnel_reader) => {
                     match res? {
