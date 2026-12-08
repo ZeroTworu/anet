@@ -117,7 +117,12 @@ pub const WRTC_PACING_HORIZON_NS: u64 = 3_000_000;
 /// Размеры внутренних очередей и буферов подсистемы WebRTC.
 pub const WRTC_COLIBRI_CHANNEL_CAPACITY: usize = 16384;
 pub const WRTC_VIDEO_CHANNEL_CAPACITY: usize = 32768;
-pub const WRTC_WS_FALLBACK_CHANNEL_CAPACITY: usize = 8192;
+/// Ограниченная глубина очереди bulk-батчей перед сериализацией (128 * 4 КБ ≈ 512 КБ), чтобы TCP получал своевременный tail-drop.
+pub const WRTC_OUTGOING_BULK_CHANNEL_CAPACITY: usize = 128;
+/// Выделенная очередь управляющих и приоритетных кадров Colibri-WS (никогда не блокируется bulk-трафиком).
+pub const WRTC_WS_CTRL_CHANNEL_CAPACITY: usize = 512;
+/// Ограниченная очередь bulk-батчей Colibri-WS (96 * 4 КБ ≈ 384 КБ полезной нагрузки) против bufferbloat.
+pub const WRTC_WS_BULK_CHANNEL_CAPACITY: usize = 96;
 pub const WRTC_P2P_CHANNEL_CAPACITY: usize = 4096;
 pub const WRTC_XMPP_CHANNEL_CAPACITY: usize = 128;
 pub const WRTC_XMPP_RAW_WS_CHANNEL_CAPACITY: usize = 32;

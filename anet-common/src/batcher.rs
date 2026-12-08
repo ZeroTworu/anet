@@ -126,6 +126,37 @@ impl PacketBatcher {
         self.current_bytes
     }
 
+    /// Собрать только накопившиеся высокоприоритетные пакеты (`prio_queue`: TCP ACK/SYN/FIN/RST, ICMP, DNS)
+    /// в отдельный компактный батч, не смешивая их с bulk-очередью, чтобы они уходили в приоритетный канал
+    /// и не подвергались tail-drop при насыщении bulk-трафика.
+    pub fn flush_priority(&mut self) -> Option<Vec<u8>> {
+        if self.prio_queue.is_empty() {
+            return None;
+        }
+
+        let mut out = Vec::with_capacity(self.current_bytes.min(self.max_batch_bytes + 2048));
+
+        while let Some(pkt) = self.prio_queue.front() {
+            let entry_len = 2 + pkt.len();
+            if !out.is_empty() && out.len() + entry_len > self.max_batch_bytes {
+                break;
+            }
+            let pkt = self.prio_queue.pop_front().unwrap();
+            self.current_bytes = self.current_bytes.saturating_sub(entry_len);
+            let len = pkt.len() as u16;
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(&pkt);
+        }
+
+        if self.is_empty() {
+            self.current_bytes = 0;
+            self.first_packet_time = None;
+        } else {
+            self.first_packet_time = Some(Instant::now());
+        }
+        Some(out)
+    }
+
     /// Собрать накопившиеся пакеты в единый агрегированный буфер,
     /// строго не превышающий `max_batch_bytes` (за исключением случая одного пакета > max_batch_bytes).
     /// Приоритетные пакеты из `prio_queue` всегда упаковываются первыми.

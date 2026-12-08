@@ -16,7 +16,7 @@ use anet_common::transport::{
     unwrap_packet_bytes, wrap_packet_padded, wrap_packet_slice, wrap_packet_slice_with_headroom,
 };
 use anet_common::wrtc::{
-    batcher::{unpack_batch, PacketBatcher},
+    batcher::{is_priority_ip_packet, unpack_batch, PacketBatcher},
     colibri::{
         client_tag_from_ip, compute_server_endpoint_suffix, generate_server_endpoint_id,
         sign_beacon, ColibriMessage, ReceiverVideoConstraints, WrtcMessage, WrtcMode,
@@ -48,6 +48,36 @@ use tokio::time::{interval, sleep, sleep_until, timeout, Instant, MissedTickBeha
 fn endpoint_to_socket_addr(ep: &str) -> SocketAddr {
     let num = u32::from_str_radix(ep, 16).unwrap_or(0);
     SocketAddr::new(IpAddr::V4(Ipv4Addr::from(num)), 0)
+}
+
+async fn flush_wrtc_batcher(
+    batcher: &mut PacketBatcher,
+    peer: &WrtcPeer,
+    target_id: &str,
+    force_all: bool,
+) -> bool {
+    while let Some(prio_data) = batcher.flush_priority() {
+        let b64 = BASE64_STANDARD.encode(&prio_data);
+        let msg = ColibriMessage::astp_batch(target_id.to_string(), b64);
+        if peer.send_priority_batch(msg).await.is_err() {
+            return false;
+        }
+    }
+    while if force_all {
+        !batcher.is_empty()
+    } else {
+        batcher.should_flush()
+    } {
+        let Some(batch_data) = batcher.flush() else {
+            break;
+        };
+        let b64 = BASE64_STANDARD.encode(&batch_data);
+        let msg = ColibriMessage::astp_batch(target_id.to_string(), b64);
+        if peer.send(msg).await.is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 fn extract_sdp_ice_ufrag(sdp: &str) -> Option<String> {
@@ -1242,6 +1272,7 @@ pub async fn run_wrtc_server(
                                                                             }
                                                                         } else {
                                                                             // Одиночный пакет без stealth-паддинга в едином преаллоцированном буфере VP8+ASTP
+                                                                            let is_prio_pkt = is_priority_ip_packet(&packet);
                                                                             let seq = c_info.sequence.fetch_add(1, Ordering::Relaxed);
                                                                             if let Ok(enc_buf) = wrap_packet_slice_with_headroom(
                                                                                 &c_info.cipher,
@@ -1276,20 +1307,20 @@ pub async fn run_wrtc_server(
                                                                                             || peer_downlink.dc_is_open.load(Ordering::Relaxed))
                                                                                     {
                                                                                         // До прогрева видео дублируем ASTP-срез в WS/DC батчер без копирования
-                                                                                        batcher.push(frozen.slice(VP8_ASTP_PREFIX_LEN..));
-                                                                                        while batcher.should_flush() {
-                                                                                            if let Some(batch_data) = batcher.flush() {
-                                                                                                let b64 = BASE64_STANDARD.encode(&batch_data);
-                                                                                                let msg = ColibriMessage::astp_batch(
-                                                                                                    target_client_id.clone(),
-                                                                                                    b64,
-                                                                                                );
-                                                                                                if peer_downlink.send(msg).await.is_err() {
-                                                                                                    break;
-                                                                                                }
-                                                                                            } else {
-                                                                                                break;
-                                                                                            }
+                                                                                        let astp_slice = frozen.slice(VP8_ASTP_PREFIX_LEN..);
+                                                                                        if is_prio_pkt {
+                                                                                            batcher.push_priority(astp_slice);
+                                                                                        } else {
+                                                                                            batcher.push_bulk(astp_slice);
+                                                                                        }
+                                                                                        if batcher.should_flush() {
+                                                                                            let _ = flush_wrtc_batcher(
+                                                                                                &mut batcher,
+                                                                                                &peer_downlink,
+                                                                                                &target_client_id,
+                                                                                                false,
+                                                                                            )
+                                                                                            .await;
                                                                                         }
                                                                                     }
                                                                                 }
@@ -1330,6 +1361,8 @@ pub async fn run_wrtc_server(
                                                                             } else {
                                                                                 &batch_buf[..]
                                                                             };
+                                                                            let is_prio_pkt = count == 1
+                                                                                && is_priority_ip_packet(payload_slice);
                                                                             if let Ok(enc_bytes) = wrap_packet_slice(
                                                                                 &c_info.cipher,
                                                                                 &c_info.nonce_prefix,
@@ -1344,25 +1377,25 @@ pub async fn run_wrtc_server(
                                                                                     }
                                                                                 }
                                                                                 if !sent_p2p {
-                                                                                    batcher.push(enc_bytes);
-                                                                                    while batcher.should_flush() {
-                                                                                        if let Some(batch_data) = batcher.flush() {
-                                                                                            let b64 = BASE64_STANDARD.encode(&batch_data);
-                                                                                            let msg = ColibriMessage::astp_batch(
-                                                                                                target_client_id.clone(),
-                                                                                                b64,
-                                                                                            );
-                                                                                            if peer_downlink.send(msg).await.is_err() {
-                                                                                                break;
-                                                                                            }
-                                                                                        } else {
-                                                                                            break;
-                                                                                        }
+                                                                                    if is_prio_pkt {
+                                                                                        batcher.push_priority(enc_bytes);
+                                                                                    } else {
+                                                                                        batcher.push_bulk(enc_bytes);
+                                                                                    }
+                                                                                    if batcher.should_flush() {
+                                                                                        let _ = flush_wrtc_batcher(
+                                                                                            &mut batcher,
+                                                                                            &peer_downlink,
+                                                                                            &target_client_id,
+                                                                                            false,
+                                                                                        )
+                                                                                        .await;
                                                                                     }
                                                                                 }
                                                                             }
                                                                         } else {
                                                                             let pkt_len = packet.len();
+                                                                            let is_prio_pkt = is_priority_ip_packet(&packet);
                                                                             let seq = c_info
                                                                                 .sequence
                                                                                 .fetch_add(1, Ordering::Relaxed);
@@ -1386,20 +1419,19 @@ pub async fn run_wrtc_server(
 
                                                                                 // 2. Если P2P и Video не сработали (или пакет > server_tun_mtu / клиент в WS режиме), шлем через батчер (Colibri-WS/DC)
                                                                                 if !sent {
-                                                                                    batcher.push(enc_bytes);
-                                                                                    while batcher.should_flush() {
-                                                                                        if let Some(batch_data) = batcher.flush() {
-                                                                                            let b64 = BASE64_STANDARD.encode(&batch_data);
-                                                                                            let msg = ColibriMessage::astp_batch(
-                                                                                                target_client_id.clone(),
-                                                                                                b64,
-                                                                                            );
-                                                                                            if peer_downlink.send(msg).await.is_err() {
-                                                                                                break;
-                                                                                            }
-                                                                                        } else {
-                                                                                            break;
-                                                                                        }
+                                                                                    if is_prio_pkt {
+                                                                                        batcher.push_priority(enc_bytes);
+                                                                                    } else {
+                                                                                        batcher.push_bulk(enc_bytes);
+                                                                                    }
+                                                                                    if batcher.should_flush() {
+                                                                                        let _ = flush_wrtc_batcher(
+                                                                                            &mut batcher,
+                                                                                            &peer_downlink,
+                                                                                            &target_client_id,
+                                                                                            false,
+                                                                                        )
+                                                                                        .await;
                                                                                     }
                                                                                 }
                                                                             }
@@ -1412,25 +1444,27 @@ pub async fn run_wrtc_server(
                                                                 } else if let Ok(next_p) = rx_router.try_recv() {
                                                                     packet = next_p;
                                                                 } else {
+                                                                    if batcher.has_priority() {
+                                                                        let _ = flush_wrtc_batcher(
+                                                                            &mut batcher,
+                                                                            &peer_downlink,
+                                                                            &target_client_id,
+                                                                            false,
+                                                                        )
+                                                                        .await;
+                                                                    }
                                                                     break;
                                                                 }
                                                             }
                                                         }
                                                         _ = batch_interval.tick(), if !batcher.is_empty() => {
-                                                            while !batcher.is_empty() {
-                                                                if let Some(batch_data) = batcher.flush() {
-                                                                    let b64 = BASE64_STANDARD.encode(&batch_data);
-                                                                    let msg = ColibriMessage::astp_batch(
-                                                                        target_client_id.clone(),
-                                                                        b64,
-                                                                    );
-                                                                    if peer_downlink.send(msg).await.is_err() {
-                                                                        break;
-                                                                    }
-                                                                } else {
-                                                                    break;
-                                                                }
-                                                            }
+                                                            let _ = flush_wrtc_batcher(
+                                                                &mut batcher,
+                                                                &peer_downlink,
+                                                                &target_client_id,
+                                                                true,
+                                                            )
+                                                            .await;
                                                         }
                                                         _ = warmup_probe_interval.tick() => {
                                                             let client_pref_mode = client_modes_dl
