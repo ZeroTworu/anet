@@ -26,10 +26,13 @@ impl ProviderKind {
     }
 
     /// Возвращает политику согласования RTCP-фидбека и RTP header extensions для данного провайдера.
+    /// Оба провайдера (современный JVB Контур.Толка и стандартный Jitsi) зеркалируют предложенный
+    /// Jicofo `transport-cc` + `<rtp-hdrext>` TWCC с автоматическим откатом на `goog-remb`, если TWCC не предложен.
     pub const fn jingle_feedback_policy(self) -> JingleFeedbackPolicy {
         match self {
-            ProviderKind::KonturTalk => JingleFeedbackPolicy::LegacyRembOnly,
-            ProviderKind::StandardJitsi => JingleFeedbackPolicy::NegotiateOfferedTwcc,
+            ProviderKind::KonturTalk | ProviderKind::StandardJitsi => {
+                JingleFeedbackPolicy::NegotiateOfferedTwcc
+            }
         }
     }
 }

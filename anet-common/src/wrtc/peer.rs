@@ -1,18 +1,17 @@
 use crate::config::WrtcConfig;
 use crate::consts::{
-    TAG_UNTAGGED, VP8_ASTP_PREFIX_LEN, VP8_INTERFRAME_HEADER, VP8_KEYFRAME_1080P_HEADER,
-    WRTC_COLIBRI_CHANNEL_CAPACITY, WRTC_COLIBRI_WS_DRAIN_MAX_FRAMES,
-    WRTC_COLIBRI_WS_PING_INTERVAL_SECS, WRTC_COLIBRI_WS_PROBE_CHECK_INTERVAL_SECS,
-    WRTC_COLIBRI_WS_PROBE_TIMEOUT_SECS, WRTC_COLIBRI_WS_TCP_KEEPALIVE_INTERVAL_SECS,
-    WRTC_COLIBRI_WS_TCP_KEEPALIVE_TIME_SECS, WRTC_CONSTRAINTS_RETRY_ATTEMPTS,
-    WRTC_CONSTRAINTS_RETRY_INTERVAL_MS, WRTC_DC_SEND_MAX_RETRIES, WRTC_DC_SEND_RETRY_DELAY_MS,
-    WRTC_DEFAULT_MAX_VIDEO_HEIGHT, WRTC_ICE_GATHER_POLL_ATTEMPTS, WRTC_ICE_GATHER_POLL_INTERVAL_MS,
-    WRTC_INITIAL_FORCE_KEYFRAMES, WRTC_KEYFRAME_INTERVAL_MASK, WRTC_OPUS_CHANNELS,
+    TAG_UNTAGGED, VP8_ASTP_PREFIX_LEN, VP8_KEYFRAME_1080P_HEADER, WRTC_COLIBRI_CHANNEL_CAPACITY,
+    WRTC_COLIBRI_WS_DRAIN_MAX_FRAMES, WRTC_COLIBRI_WS_PING_INTERVAL_SECS,
+    WRTC_COLIBRI_WS_PROBE_CHECK_INTERVAL_SECS, WRTC_COLIBRI_WS_PROBE_TIMEOUT_SECS,
+    WRTC_COLIBRI_WS_TCP_KEEPALIVE_INTERVAL_SECS, WRTC_COLIBRI_WS_TCP_KEEPALIVE_TIME_SECS,
+    WRTC_CONSTRAINTS_RETRY_ATTEMPTS, WRTC_CONSTRAINTS_RETRY_INTERVAL_MS, WRTC_DC_SEND_MAX_RETRIES,
+    WRTC_DC_SEND_RETRY_DELAY_MS, WRTC_DEFAULT_MAX_VIDEO_HEIGHT, WRTC_ICE_GATHER_POLL_ATTEMPTS,
+    WRTC_ICE_GATHER_POLL_INTERVAL_MS, WRTC_INITIAL_FORCE_KEYFRAMES, WRTC_OPUS_CHANNELS,
     WRTC_OPUS_CLOCK_RATE, WRTC_OPUS_PAYLOAD_TYPE, WRTC_OPUS_SILENCE_FRAME,
     WRTC_OUTGOING_BULK_CHANNEL_CAPACITY, WRTC_P2P_CHANNEL_CAPACITY,
-    WRTC_REASSERT_FORCE_KEYFRAMES, WRTC_VIDEO_CHANNEL_CAPACITY, WRTC_VP8_CLOCK_RATE,
-    WRTC_VP8_FALLBACK_PAYLOAD_TYPE, WRTC_VP8_PRIMARY_PAYLOAD_TYPE, WRTC_WS_BULK_CHANNEL_CAPACITY,
-    WRTC_WS_CTRL_CHANNEL_CAPACITY,
+    WRTC_REASSERT_FORCE_KEYFRAMES, WRTC_VIDEO_CHANNEL_CAPACITY, WRTC_VIDEO_SSRC_SWITCH_GRACE_MS,
+    WRTC_VP8_CLOCK_RATE, WRTC_VP8_FALLBACK_PAYLOAD_TYPE, WRTC_VP8_PRIMARY_PAYLOAD_TYPE,
+    WRTC_WS_BULK_CHANNEL_CAPACITY, WRTC_WS_CTRL_CHANNEL_CAPACITY,
 };
 use crate::http_help::BrowserProfile;
 use crate::transport_trait::VpnStream;
@@ -39,7 +38,7 @@ use rand::random;
 use rtc::interceptor::Registry;
 use rtc::media_stream::MediaStreamTrack;
 use rtc::peer_connection::configuration::interceptor_registry::{
-    configure_rtcp_reports, configure_twcc_receiver_only, register_default_interceptors,
+    configure_rtcp_reports, configure_twcc, register_default_interceptors,
 };
 use rtc::peer_connection::configuration::media_engine::{MediaEngine, MIME_TYPE_OPUS, MIME_TYPE_VP8};
 use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
@@ -571,29 +570,34 @@ impl PeerConnectionEventHandler for PeerEvents {
                                     continue;
                                 }
 
-                                let now_ms = (start_inst.elapsed().as_millis() as u64).max(1);
-                                let exp = expected_ssrc.load(Ordering::Relaxed);
-                                let mismatched_ssrc = exp != 0 && pkt.header.ssrc != exp;
-                                if mismatched_ssrc {
-                                    let last = last_rx_ms.load(Ordering::Relaxed);
-                                    if last != 0 && now_ms.saturating_sub(last) < 3_000 {
-                                        continue;
-                                    }
-                                }
-
                                 data = data.slice(VP8_KEYFRAME_1080P_HEADER.len()..);
                                 if data.is_empty() {
                                     continue;
                                 }
 
-                                if !mismatched_ssrc {
-                                    last_rx_ms.store(now_ms, Ordering::Relaxed);
-                                    if first_rx.swap(false, Ordering::Relaxed) {
-                                        info!(
-                                            "[WRTC Media Video IN] First video frame received (SSRC: {}, len: {} bytes)",
-                                            pkt.header.ssrc, data.len()
-                                        );
+                                let now_ms = (start_inst.elapsed().as_millis() as u64).max(1);
+                                let exp = expected_ssrc.load(Ordering::Relaxed);
+                                if exp != 0 && pkt.header.ssrc != exp {
+                                    let last = last_rx_ms.load(Ordering::Relaxed);
+                                    if last != 0
+                                        && now_ms.saturating_sub(last)
+                                            < WRTC_VIDEO_SSRC_SWITCH_GRACE_MS
+                                    {
+                                        continue;
                                     }
+                                    expected_ssrc.store(pkt.header.ssrc, Ordering::Relaxed);
+                                    info!(
+                                        "[WRTC Media Video IN] Re-binding expected peer video SSRC: {} -> {}",
+                                        exp, pkt.header.ssrc
+                                    );
+                                }
+
+                                last_rx_ms.store(now_ms, Ordering::Relaxed);
+                                if first_rx.swap(false, Ordering::Relaxed) {
+                                    info!(
+                                        "[WRTC Media Video IN] First video frame received (SSRC: {}, len: {} bytes)",
+                                        pkt.header.ssrc, data.len()
+                                    );
                                 }
                                 let _ = in_tx.try_send(data);
                             }
@@ -2088,10 +2092,16 @@ impl WrtcPeer {
                     let _ = media_engine.register_codec(fallback_vcodec2, RtpCodecKind::Video);
                 }
 
-                // Включаем RTCP SR/RR и TWCC receiver feedback без NACK-буферов ретрансляции,
-                // чтобы JVB корректно оценивал канал и не зажимал поток без телеметрии.
-                let registry = configure_rtcp_reports(Registry::new());
-                let registry = configure_twcc_receiver_only(registry, &mut media_engine)?;
+                // В медиа-режимах включаем RTCP SR/RR и двусторонний TWCC (TwccSender + TwccReceiver)
+                // без NACK-буферов ретрансляции: исходящие VP8 RTP-пакеты получают transport-wide seqnum
+                // для JVB BWE, а входящий поток формирует TransportLayerCC feedback обратно на JVB.
+                // В чистом WS-режиме RTP-медиа не используется, поэтому реестр интерсепторов пустой.
+                let registry = if mode == WrtcMode::Ws {
+                    Registry::new()
+                } else {
+                    let registry = configure_rtcp_reports(Registry::new());
+                    configure_twcc(registry, &mut media_engine)?
+                };
 
                 let tier_servers_clone = tier.servers.clone();
                 let config = RTCConfigurationBuilder::new()
@@ -2864,7 +2874,7 @@ impl WrtcPeer {
                                 let pic_id = (frame_num & 0x7FFF) as u16;
                                 let wall_ts =
                                     ((start_instant_c.elapsed().as_micros() * 90) / 1000) as u32;
-                                let ts = if wall_ts <= *last_ts_guard {
+                                let ts = if (wall_ts.wrapping_sub(*last_ts_guard) as i32) <= 0 {
                                     last_ts_guard.wrapping_add(1)
                                 } else {
                                     wall_ts
@@ -3321,32 +3331,17 @@ impl WrtcPeer {
         *last_ts_guard = ts;
 
         let elapsed_ms = self.start_instant.elapsed().as_millis() as u64;
-        let prev_tx_ms = self.last_video_tx_ms.swap(elapsed_ms, Ordering::Relaxed);
-        let idle_ms = elapsed_ms.saturating_sub(prev_tx_ms);
-        let force_kf = self
-            .force_keyframe_remaining
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                if n > 0 {
-                    Some(n - 1)
-                } else {
-                    None
-                }
-            })
-            .is_ok();
-        let vp8_header = if force_kf
-            || (frame_num & WRTC_KEYFRAME_INTERVAL_MASK) == 0
-            || idle_ms >= 15
-        {
-            &VP8_KEYFRAME_1080P_HEADER
-        } else {
-            &VP8_INTERFRAME_HEADER
-        };
+        self.last_video_tx_ms.store(elapsed_ms, Ordering::Relaxed);
+        self.force_keyframe_remaining.store(0, Ordering::Relaxed);
 
+        // Каждый RTP-кадр маркируем как автономный VP8 keyframe (P=0): при потерях или переупорядочивании
+        // пакетов JVB `Vp8AdaptiveTrackProjectionContext` не переходит в режим `needsKeyframe=true`
+        // и не сбрасывает последующие пакеты.
         payload[0] = 0x90;
         payload[1] = 0x80;
         payload[2] = 0x80 | ((pic_id >> 8) as u8);
         payload[3] = (pic_id & 0xFF) as u8;
-        payload[4..24].copy_from_slice(vp8_header);
+        payload[4..24].copy_from_slice(&VP8_KEYFRAME_1080P_HEADER);
         payload[24..26].copy_from_slice(&client_tag.to_be_bytes());
 
         let frozen = payload.freeze();

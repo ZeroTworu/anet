@@ -106,6 +106,8 @@ pub const WRTC_DEFAULT_MAX_VIDEO_HEIGHT: u32 = 2160;
 pub const WRTC_INITIAL_FORCE_KEYFRAMES: u32 = 8;
 pub const WRTC_REASSERT_FORCE_KEYFRAMES: u32 = 16;
 pub const WRTC_KEYFRAME_INTERVAL_MASK: u32 = 31;
+/// Период тишины старого SSRC (мс), после которого приёмник видео мгновенно перепривязывается к новому SSRC пира.
+pub const WRTC_VIDEO_SSRC_SWITCH_GRACE_MS: u64 = 500;
 
 /// Мягкий EDT micro-pacer для сглаживания мгновенных микровсплесков TUN -> UDP:
 /// предотвращает переполнение буфера приёма клиента (`SO_RCVBUF`) и очереди `wgcf-profile`,
