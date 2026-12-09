@@ -79,11 +79,7 @@ impl ReceiverVideoConstraints {
         Self {
             colibri_class: "ReceiverVideoConstraints".to_string(),
             last_n: if max_height > 0 { -1 } else { 0 },
-            assumed_bandwidth_bps: if max_height > 0 {
-                Some(10_000_000)
-            } else {
-                None
-            },
+            assumed_bandwidth_bps: None,
             default_constraints: VideoConstraint { max_height },
             selected_endpoints: None,
             on_stage_endpoints: None,
@@ -117,11 +113,7 @@ impl ReceiverVideoConstraints {
         Self {
             colibri_class: "ReceiverVideoConstraints".to_string(),
             last_n: if active { clean_eps.len() as i32 } else { 0 },
-            assumed_bandwidth_bps: if active {
-                Some(10_000_000)
-            } else {
-                None
-            },
+            assumed_bandwidth_bps: None,
             default_constraints: VideoConstraint { max_height: 0 },
             selected_endpoints: Some(clean_eps.clone()),
             on_stage_endpoints: Some(clean_eps),
@@ -129,6 +121,22 @@ impl ReceiverVideoConstraints {
             on_stage_sources: Some(sources),
             constraints: Some(map),
         }
+    }
+
+    /// Возвращает `true`, если ограничения запрашивают активный видеопоток (`lastN != 0`).
+    pub fn is_active(&self) -> bool {
+        self.last_n != 0
+    }
+
+    /// Применяет настроенное `assumedBandwidthBps` к активным ограничениям видео,
+    /// сохраняя уже заданное явное значение и обнуляя поле при `lastN == 0`.
+    pub fn with_assumed_bandwidth_bps(mut self, bps: Option<i64>) -> Self {
+        self.assumed_bandwidth_bps = if self.is_active() {
+            self.assumed_bandwidth_bps.or(bps)
+        } else {
+            None
+        };
+        self
     }
 
     /// Приводит ограничения видео к JSON-формату, ожидаемому целевым JVB.

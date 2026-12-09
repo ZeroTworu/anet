@@ -9,7 +9,8 @@ use crate::consts::{
     WRTC_ICE_GATHER_POLL_INTERVAL_MS, WRTC_INITIAL_FORCE_KEYFRAMES, WRTC_OPUS_CHANNELS,
     WRTC_OPUS_CLOCK_RATE, WRTC_OPUS_PAYLOAD_TYPE, WRTC_OPUS_SILENCE_FRAME,
     WRTC_OUTGOING_BULK_CHANNEL_CAPACITY, WRTC_P2P_CHANNEL_CAPACITY,
-    WRTC_REASSERT_FORCE_KEYFRAMES, WRTC_VIDEO_CHANNEL_CAPACITY, WRTC_VIDEO_SSRC_SWITCH_GRACE_MS,
+    WRTC_REASSERT_FORCE_KEYFRAMES, WRTC_TWCC_RECEIVER_INTERVAL_MS, WRTC_VIDEO_CHANNEL_CAPACITY,
+    WRTC_VIDEO_SSRC_SWITCH_GRACE_MS,
     WRTC_VP8_CLOCK_RATE, WRTC_VP8_FALLBACK_PAYLOAD_TYPE, WRTC_VP8_PRIMARY_PAYLOAD_TYPE,
     WRTC_WS_BULK_CHANNEL_CAPACITY, WRTC_WS_CTRL_CHANNEL_CAPACITY,
 };
@@ -35,10 +36,10 @@ use futures::{SinkExt, StreamExt};
 use http::Uri;
 use log::{info, trace, warn};
 use rand::random;
-use rtc::interceptor::Registry;
+use rtc::interceptor::{Registry, Slot, TwccReceiverBuilder};
 use rtc::media_stream::MediaStreamTrack;
 use rtc::peer_connection::configuration::interceptor_registry::{
-    configure_rtcp_reports, configure_twcc, register_default_interceptors,
+    configure_rtcp_reports, configure_twcc_sender_only, register_default_interceptors,
 };
 use rtc::peer_connection::configuration::media_engine::{MediaEngine, MIME_TYPE_OPUS, MIME_TYPE_VP8};
 use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
@@ -1345,6 +1346,7 @@ pub struct WrtcPeer {
     pub remote_sdp: Mutex<String>,
     pub colibri_ws_ip: Arc<StdMutex<Option<IpAddr>>>,
     pub active_video_constraints: Arc<StdMutex<Option<ReceiverVideoConstraints>>>,
+    pub video_assumed_bandwidth_bps: Option<i64>,
     pub bind_addr: String,
     pub ice_tier_summary: String,
     pub local_candidates_summary: Vec<String>,
@@ -1396,6 +1398,7 @@ impl WrtcPeer {
             .map(|x| x.provider_kind)
             .unwrap_or(ProviderKind::KonturTalk);
         let constraints_format = provider_kind.video_constraints_format();
+        let video_assumed_bandwidth_bps = wrtc_cfg.video_assumed_bandwidth_bps;
         let feedback_policy = provider_kind.jingle_feedback_policy();
         let use_sctp_dc = !matches!(mode, WrtcMode::Ws);
         let video_seq = Arc::new(AtomicU16::new(0));
@@ -1641,7 +1644,9 @@ impl WrtcPeer {
                                 Some(ReceiverVideoConstraints::new_all(0))
                             };
                             if let Some(constraints) = initial_constraints {
-                                let normalized = constraints.normalized_for(constraints_format);
+                                let normalized = constraints
+                                    .with_assumed_bandwidth_bps(video_assumed_bandwidth_bps)
+                                    .normalized_for(constraints_format);
                                 if let Ok(json) = serde_json::to_string(&normalized) {
                                     let _ = timeout(
                                         Duration::from_secs(ws_write_timeout),
@@ -2100,7 +2105,12 @@ impl WrtcPeer {
                     Registry::new()
                 } else {
                     let registry = configure_rtcp_reports(Registry::new());
-                    configure_twcc(registry, &mut media_engine)?
+                    configure_twcc_sender_only(registry, &mut media_engine)?.with(
+                        Slot::TwccReceiver,
+                        TwccReceiverBuilder::new()
+                            .with_interval(Duration::from_millis(WRTC_TWCC_RECEIVER_INTERVAL_MS))
+                            .build(),
+                    )
                 };
 
                 let tier_servers_clone = tier.servers.clone();
@@ -2287,8 +2297,11 @@ impl WrtcPeer {
                                                             WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
                                                         )
                                                     });
-                                                let normalized =
-                                                    constraints.normalized_for(constraints_format);
+                                                let normalized = constraints
+                                                    .with_assumed_bandwidth_bps(
+                                                        video_assumed_bandwidth_bps,
+                                                    )
+                                                    .normalized_for(constraints_format);
                                                 if let Ok(json) = serde_json::to_string(&normalized) {
                                                     info!(
                                                         "[WRTC DataChannel] Sent initial ReceiverVideoConstraints on open: {json}"
@@ -2973,6 +2986,7 @@ impl WrtcPeer {
             remote_sdp: Mutex::new(initial_remote_sdp),
             colibri_ws_ip,
             active_video_constraints,
+            video_assumed_bandwidth_bps,
             bind_addr,
             ice_tier_summary,
             local_candidates_summary,
@@ -3371,7 +3385,10 @@ impl WrtcPeer {
     }
 
     pub async fn send_video_constraints(&self, constraints: &ReceiverVideoConstraints) -> AnyhowResult<()> {
-        let normalized = constraints.normalized_for(self.provider_kind.video_constraints_format());
+        let normalized = constraints
+            .clone()
+            .with_assumed_bandwidth_bps(self.video_assumed_bandwidth_bps)
+            .normalized_for(self.provider_kind.video_constraints_format());
         if let Ok(mut g) = self.active_video_constraints.lock() {
             *g = Some(normalized.clone());
         }

@@ -277,6 +277,9 @@ pub struct WrtcConfig {
     pub ws_batcher_max_delay_ms: u64,
     /// Интервал отправки фоновых пустых ключевых кадров VP8 во время простоя туннеля (в миллисекундах).
     pub video_keepalive_interval_ms: u64,
+    /// Явное значение `assumedBandwidthBps` в `ReceiverVideoConstraints` (бит/с).
+    /// По умолчанию `None` — поле не отправляется, позволяя JVB опираться на динамический TWCC BWE.
+    pub video_assumed_bandwidth_bps: Option<i64>,
     /// Пейсинг EDT micro-pacer на Downlink сервером (нc/байт; `18` ≈ 444 Мбит/с, `0` — отключить pacing).
     pub downlink_pacing_ns_per_byte: u64,
     /// Пейсинг EDT micro-pacer на Uplink клиентом (нc/байт; `22` ≈ 363 Мбит/с, `0` — отключить pacing).
@@ -331,6 +334,7 @@ impl Default for WrtcConfig {
             ws_batcher_max_bytes: WRTC_BATCHER_MAX_BYTES,
             ws_batcher_max_delay_ms: WRTC_BATCHER_MAX_DELAY_MS,
             video_keepalive_interval_ms: 1000,
+            video_assumed_bandwidth_bps: None,
             downlink_pacing_ns_per_byte: WRTC_DOWNLINK_PACING_NS_PER_BYTE,
             uplink_pacing_ns_per_byte: WRTC_UPLINK_PACING_NS_PER_BYTE,
             pacing_horizon_ns: WRTC_PACING_HORIZON_NS,

@@ -662,6 +662,10 @@ ws_batcher_max_delay_ms = 2
 video_keepalive_interval_ms = 1000
 # video_keepalive_interval_ms = 500 # для CF WARP (частый прогрев UDP-сессии на JVB и в таблице NAT Cloudflare WARP)
 
+# Необязательное переопределение assumedBandwidthBps в ReceiverVideoConstraints (бит/с).
+# Если закомментировано (по умолчанию None), поле не отправляется и JVB оценивает полосу по TWCC BWE.
+# video_assumed_bandwidth_bps = 100000000
+
 # --- Сторожевые таймеры (watchdog) и ротация комнат (в секундах) ---
 
 # Время нахождения PeerConnection в состоянии Disconnected до пересоздания пира (сек).

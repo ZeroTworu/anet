@@ -218,6 +218,12 @@ pub const VIDEO_WARMUP_ACK_PAYLOAD: [u8; 16] = [
     0,
 ];
 
+/// Интервал отправки RTCP TransportLayerCC (TWCC) фидбэка на JVB (мс).
+/// По умолчанию в `rtc-interceptor` используется 100 мс, из-за чего на высоких скоростях
+/// (~80–100 Мбит/с) один RTCP-пакет превышает MTU и теряется; 20 мс держит фидбэк
+/// компактным (~250–350 Б) и в 5 раз ускоряет сходимость TWCC BWE на JVB.
+pub const WRTC_TWCC_RECEIVER_INTERVAL_MS: u64 = 20;
+
 /// Дефолтные резервные реквизиты JVB при отсутствии кандидатов в Jingle.
 pub const WRTC_DEFAULT_FALLBACK_JVB_IP: &str = "89.169.16.6";
 pub const WRTC_DEFAULT_FALLBACK_JVB_PORT: u16 = 10002;
