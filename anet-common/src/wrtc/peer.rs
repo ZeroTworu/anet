@@ -1652,7 +1652,8 @@ impl WrtcPeer {
                             while ws_bulk_rx.try_recv().is_ok() {}
                             // Единый неразделённый цикл `ws_stream` (без `split()` / `BiLock`,
                             // которые конфликтуют с общим SSL-состоянием `tokio_boring::SslStream`).
-                            // Приоритет ветвей (`biased`): чтение входящих кадров/ACK -> управление -> bulk.
+                            // Без `biased;`: честный round-robin между чтением и записью исключает голодание
+                            // исходящих TCP ACK (`ws_bulk_rx`) при плотном входящем потоке (`iperf3 -R`).
                             let write_timeout_dur = Duration::from_secs(ws_write_timeout);
                             let mut ws_ping_interval = interval(Duration::from_secs(
                                 WRTC_COLIBRI_WS_PING_INTERVAL_SECS,
@@ -1666,7 +1667,6 @@ impl WrtcPeer {
                             let mut channel_closed = false;
                             loop {
                                 tokio::select! {
-                                    biased;
                                     msg_opt = ws_stream.next() => {
                                         match msg_opt {
                                             Some(Ok(WsMessage::Text(text))) => {
