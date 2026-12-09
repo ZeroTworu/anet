@@ -383,7 +383,7 @@ pub struct ServerConfig {
     #[serde(default)]
     pub tls_ca_cert: Option<String>,
 
-    /// Опциональное переопределение маскировки UDP для QUIC (`"none" | "xor" | "rtp_vp8" | "stun"`).
+    /// Опциональное переопределение маскировки UDP для QUIC (`"none" | "xor" | "rtp_vp8"`).
     #[serde(default)]
     pub udp_mask: Option<anet_common::udp_finalmask::UdpMask>,
 
@@ -1561,7 +1561,7 @@ mod tests {
             [[servers]]
             name = "Field Override QUIC"
             dsn = "quic://node2.example.com:8443"
-            udp_mask = "stun"
+            udp_mask = "none"
             port_hop_interval = "60..120"
             port_hop_ports = "20000..30000"
 
@@ -1578,7 +1578,7 @@ mod tests {
         assert!(eff0.port_hop_ports.is_empty());
 
         let eff1 = cfg.servers[1].effective_quic_config(&cfg.quic_transport);
-        assert_eq!(eff1.udp_mask, UdpMask::Stun);
+        assert_eq!(eff1.udp_mask, UdpMask::None);
         assert_eq!(eff1.port_hop_interval, "60..120");
         assert_eq!(eff1.port_hop_ports, "20000..30000");
 
@@ -1587,6 +1587,7 @@ mod tests {
         assert_eq!(eff2.port_hop_interval, "90..180");
         assert_eq!(eff2.port_hop_ports, "30000..31000");
         assert_eq!(cfg.servers[2].endpoint().unwrap(), "node3.example.com:8443");
+        assert!("stun".parse::<UdpMask>().is_err());
     }
 
     #[test]

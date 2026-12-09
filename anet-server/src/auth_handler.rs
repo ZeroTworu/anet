@@ -753,8 +753,11 @@ impl ServerAuthHandler {
 
         let nonce_prefix = generate_unique_nonce_prefix(self.registry.clone());
 
+        let cipher = Arc::new(Cipher::new(&temp_info.shared_key));
+        let initial_ssrc = u32::from_be_bytes(cipher.derive_hop_ssrc(0));
+
         let client_info = Arc::new(ClientTransportInfo {
-            cipher: Arc::new(Cipher::new(&temp_info.shared_key)),
+            cipher,
             sequence: Arc::new(AtomicU64::new(0)),
             assigned_ip: assigned_ip.clone(),
             session_id: session_id.clone(),
@@ -782,6 +785,8 @@ impl ServerAuthHandler {
                 anet_common::udp_finalmask::DetectedUdpMask::Unknown.as_u8(),
             ),
             rtp_clock: anet_common::udp_finalmask::RtpClockState::new(),
+            active_hop_epoch: std::sync::atomic::AtomicU32::new(0),
+            active_ssrc: std::sync::atomic::AtomicU32::new(initial_ssrc),
         });
 
         self.registry.pre_register_client(client_info.clone());

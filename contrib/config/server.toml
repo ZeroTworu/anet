@@ -481,10 +481,12 @@ max_mtu = 1400
 keep_alive_interval_seconds = 20
 
 # Примечание по маскировке UDP (`udp_mask`) и Port Hopping на сервере:
-#   - Режимы клиента `udp_mask` ("none" | "xor" | "rtp_vp8" | "stun") сервер определяет
-#     автоматически для каждой сессии (`MultiKeyAnetUdpSocket`) и отвечает в том же формате
-#     (включая STUN на хендшейке и RTP VP8 на Data Plane) — доп. настройка здесь не требуется.
-#   - Базовый Port Hopping (смена клиентского `src_port`) также работает из коробки через NAT Rebinding.
+#   - Режимы клиента `udp_mask` ("none" | "xor" | "rtp_vp8") сервер определяет автоматически
+#     для каждой сессии (`MultiKeyAnetUdpSocket`) и отвечает в том же формате: чистый
+#     RFC 5389 STUN Binding Response (с FINGERPRINT и XOR-MAPPED-ADDRESS), DTLS 1.2 Handshake
+#     на фазе ASTP, покадровый RTP/VP8 + фоновый RTCP SR/RR на Data Plane — доп. настройка не нужна.
+#   - Базовый Port Hopping (смена клиентского `src_port`, а для `rtp_vp8` также ротация `hop_ssrc`)
+#     работает из коробки через предрасчитанное окно `hop_epoch` и NAT Rebinding.
 #   - Если клиенты используют расширенный `port_hop_ports` (например "20000..30000"), достаточно
 #     одного правила REDIRECT/DNAT на локальный порт `quic_bind_to`:
 #       iptables -t nat -A PREROUTING -p udp --dport 20000:30000 -j REDIRECT --to-ports 4519

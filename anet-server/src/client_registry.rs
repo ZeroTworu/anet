@@ -3,7 +3,7 @@ use crate::multikey_udp_socket::StreamSender;
 use crate::shaper::Shaper;
 use anet_common::dto::{BillingType, NodeSessionCountItem, TrafficUsageSample};
 use anet_common::encryption::Cipher;
-use anet_common::udp_finalmask::{DetectedUdpMask, RtpClockState, UdpMask};
+use anet_common::udp_finalmask::{DetectedUdpMask, RtpClockState, UdpMask, matches_xor_prefix};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -11,7 +11,7 @@ use log::{info, warn};
 use quinn::Connection;
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::Notify;
@@ -58,10 +58,14 @@ pub struct ClientTransportInfo {
     pub quic_conn: ArcSwapOption<Connection>,
     /// Предкэшированные атомарные счётчики трафика (исключают format! и DashMap write-lock на каждый пакет)
     pub traffic_counters: OnceLock<Arc<TrafficCounters>>,
-    /// Автоопределённый режим UDP Finalmask для QUIC-сессии (0 = Unknown, 1 = None, 2 = Xor, 3 = RtpVp8, 4 = Stun)
+    /// Автоопределённый режим UDP Finalmask для QUIC-сессии (0 = Unknown, 1 = None, 2 = Xor, 3 = RtpVp8)
     pub detected_udp_mask: AtomicU8,
-    /// Серверные счётчики и 90 kHz часы RTP VP8 для Downlink-пакетов в режиме `udp_mask = "rtp_vp8"`
+    /// Серверные счётчики и кадровая машина состояний RTP/VP8 для Downlink в режиме `udp_mask = "rtp_vp8"`
     pub rtp_clock: RtpClockState,
+    /// Текущая эпоха Port Hopping (увеличивается при каждом прыжке порта клиента)
+    pub active_hop_epoch: AtomicU32,
+    /// Кэшированный 4-байтный RTP `SSRC` текущей эпохи (`cipher.derive_hop_ssrc(active_hop_epoch)`)
+    pub active_ssrc: AtomicU32,
 }
 
 impl ClientTransportInfo {
@@ -78,6 +82,16 @@ impl ClientTransportInfo {
     pub fn set_detected_udp_mask(&self, mask: UdpMask) {
         self.detected_udp_mask
             .store(DetectedUdpMask::from_mask(mask).as_u8(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn active_hop_epoch(&self) -> u32 {
+        self.active_hop_epoch.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn active_ssrc(&self) -> [u8; 4] {
+        self.active_ssrc.load(Ordering::Relaxed).to_be_bytes()
     }
 }
 
@@ -105,8 +119,10 @@ mod tests {
     }
 
     fn client(session_id: &str, fingerprint: &str) -> Arc<ClientTransportInfo> {
+        let cipher = Arc::new(Cipher::new(&[7u8; 32]));
+        let initial_ssrc = u32::from_be_bytes(cipher.derive_hop_ssrc(0));
         Arc::new(ClientTransportInfo {
-            cipher: Arc::new(Cipher::new(&[7u8; 32])),
+            cipher,
             sequence: Arc::new(AtomicU64::new(0)),
             assigned_ip: "10.0.0.3".to_string(),
             session_id: session_id.to_string(),
@@ -130,6 +146,8 @@ mod tests {
             traffic_counters: OnceLock::new(),
             detected_udp_mask: AtomicU8::new(DetectedUdpMask::Unknown.as_u8()),
             rtp_clock: RtpClockState::new(),
+            active_hop_epoch: AtomicU32::new(0),
+            active_ssrc: AtomicU32::new(initial_ssrc),
         })
     }
 
@@ -232,6 +250,35 @@ mod tests {
         assert!(registry.get_by_addr(&addr2).is_none());
         assert!(registry.get_by_addr(&addr3).is_none());
     }
+
+    #[tokio::test]
+    async fn ssrc_hop_epoch_advances_lookahead_and_cleans_up_stale_epochs() {
+        let registry = registry();
+        let client = client("sess-ssrc", "fp-ssrc");
+        registry.pre_register_client(client.clone());
+
+        let ssrc0 = client.cipher.derive_hop_ssrc(0);
+        let ssrc1 = client.cipher.derive_hop_ssrc(1);
+        let ssrc2 = client.cipher.derive_hop_ssrc(2);
+        let ssrc10 = client.cipher.derive_hop_ssrc(10);
+
+        assert_eq!(registry.get_by_ssrc(&ssrc0).map(|(_, e)| e), Some(0));
+        assert_eq!(registry.get_by_ssrc(&ssrc1).map(|(_, e)| e), Some(1));
+        assert!(registry.get_by_ssrc(&ssrc10).is_none());
+
+        registry.advance_client_hop_epoch(&client, 2);
+        assert_eq!(client.active_hop_epoch(), 2);
+        assert_eq!(client.active_ssrc(), ssrc2);
+        // Эпоха 1 остаётся в grace-окне, эпоха 0 удалена, эпоха 10 зарегистрирована в lookahead
+        assert!(registry.get_by_ssrc(&ssrc0).is_none());
+        assert_eq!(registry.get_by_ssrc(&ssrc1).map(|(_, e)| e), Some(1));
+        assert_eq!(registry.get_by_ssrc(&ssrc10).map(|(_, e)| e), Some(10));
+
+        registry.remove_client(&client).await;
+        assert!(registry.get_by_ssrc(&ssrc1).is_none());
+        assert!(registry.get_by_ssrc(&ssrc2).is_none());
+        assert!(registry.get_by_ssrc(&ssrc10).is_none());
+    }
 }
 
 struct SuspendedSession {
@@ -242,10 +289,13 @@ struct SuspendedSession {
 const RESUME_WINDOW: Duration = Duration::from_secs(anet_common::consts::WS_DEFAULT_RESUME_WINDOW_SECS);
 /// Окно подавления ping-pong роуминга для запоздалых пакетов со старого сокета при Port Hopping.
 const ROAM_REORDER_GRACE: Duration = Duration::from_secs(5);
+/// Количество будущих эпох Port Hopping (`SSRC`), заранее регистрируемых для O(1) роутинга.
+const SSRC_HOP_LOOKAHEAD: u32 = 8;
 
 #[derive(Clone)]
 pub struct ClientRegistry {
     clients_by_prefix: Arc<DashMap<[u8; 4], Arc<ClientTransportInfo>>>,
+    clients_by_ssrc: Arc<DashMap<[u8; 4], (Arc<ClientTransportInfo>, u32)>>,
     clients_by_addr: Arc<DashMap<SocketAddr, Arc<ClientTransportInfo>>>,
     clients_by_ip: Arc<DashMap<String, Arc<ClientTransportInfo>>>,
     quic_router: Arc<DashMap<String, StreamSender>>,
@@ -263,6 +313,7 @@ impl ClientRegistry {
     pub fn new(ip_pool: IpPool) -> Self {
         Self {
             clients_by_prefix: Arc::new(DashMap::new()),
+            clients_by_ssrc: Arc::new(DashMap::new()),
             clients_by_addr: Arc::new(DashMap::new()),
             clients_by_ip: Arc::new(DashMap::new()),
             quic_router: Arc::new(DashMap::new()),
@@ -565,6 +616,7 @@ impl ClientRegistry {
                     self.ipv4_router.remove(&ip_addr);
                 }
                 self.clients_by_prefix.remove(&displaced.nonce_prefix);
+                self.remove_client_ssrcs(&displaced);
                 self.clients_by_ip.remove(&displaced.assigned_ip);
                 self.remove_client_addrs(&displaced);
                 if displaced.assigned_ip != client_info.assigned_ip {
@@ -595,6 +647,7 @@ impl ClientRegistry {
                     self.ipv4_router.remove(&ip_addr);
                 }
                 self.clients_by_prefix.remove(&displaced.nonce_prefix);
+                self.remove_client_ssrcs(&displaced);
                 self.remove_client_addrs(&displaced);
             }
         }
@@ -604,6 +657,12 @@ impl ClientRegistry {
 
         self.clients_by_prefix
             .insert(client_info.nonce_prefix, client_info.clone());
+        let start_epoch = client_info.active_hop_epoch();
+        self.register_ssrc_window(
+            &client_info,
+            start_epoch,
+            start_epoch.saturating_add(SSRC_HOP_LOOKAHEAD),
+        );
         self.clients_by_addr.insert(remote_addr, client_info.clone());
         self.clients_by_ip
             .insert(client_info.assigned_ip.clone(), client_info.clone());
@@ -685,6 +744,7 @@ impl ClientRegistry {
                     .remove_if(&client_info.nonce_prefix, |_, current| {
                         current.session_id == client_info.session_id
                     });
+                self.remove_client_ssrcs(client_info);
                 self.remove_client_addrs(client_info);
                 self.clear_shaper_limit(client_ip);
 
@@ -742,6 +802,7 @@ impl ClientRegistry {
             .remove_if(&client_info.nonce_prefix, |_, current| {
                 current.session_id == client_info.session_id
             });
+        self.remove_client_ssrcs(&client_info);
         self.remove_client_addrs(&client_info);
 
         // ПРИМЕЧАНИЕ: лимит скорости намеренно НЕ снимается — плановая
@@ -842,6 +903,113 @@ impl ClientRegistry {
         self.clients_by_prefix
             .get(nonce_prefix)
             .map(|entry| entry.value().clone())
+    }
+
+    pub fn get_by_ssrc(&self, ssrc: &[u8; 4]) -> Option<(Arc<ClientTransportInfo>, u32)> {
+        self.clients_by_ssrc
+            .get(ssrc)
+            .map(|entry| entry.value().clone())
+    }
+
+    fn register_ssrc_window(
+        &self,
+        client_info: &Arc<ClientTransportInfo>,
+        from_epoch: u32,
+        to_epoch: u32,
+    ) {
+        if client_info.protocol != "quic" {
+            return;
+        }
+        for epoch in from_epoch..=to_epoch {
+            let ssrc = client_info.cipher.derive_hop_ssrc(epoch);
+            self.clients_by_ssrc
+                .insert(ssrc, (client_info.clone(), epoch));
+        }
+    }
+
+    fn remove_client_ssrcs(&self, client_info: &ClientTransportInfo) {
+        if client_info.protocol != "quic" {
+            return;
+        }
+        let active = client_info.active_hop_epoch();
+        let from_epoch = active.saturating_sub(1);
+        let to_epoch = active.saturating_add(SSRC_HOP_LOOKAHEAD);
+        for epoch in from_epoch..=to_epoch {
+            let ssrc = client_info.cipher.derive_hop_ssrc(epoch);
+            self.clients_by_ssrc.remove_if(&ssrc, |_, (current, _)| {
+                current.session_id == client_info.session_id
+            });
+        }
+    }
+
+    /// Переводит серверную сессию на новую эпоху Port Hopping `seen_epoch`:
+    /// обновляет `active_ssrc`, сбрасывает Downlink `RTP SeqNum`/`Timestamp`/`PictureID`,
+    /// расширяет окно предрегистрации и оставляет предыдущую эпоху в grace-окне.
+    pub fn advance_client_hop_epoch(&self, client_info: &Arc<ClientTransportInfo>, seen_epoch: u32) {
+        let mut current = client_info.active_hop_epoch.load(Ordering::Relaxed);
+        while seen_epoch > current {
+            match client_info.active_hop_epoch.compare_exchange_weak(
+                current,
+                seen_epoch,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    let new_ssrc = client_info.cipher.derive_hop_ssrc(seen_epoch);
+                    client_info
+                        .active_ssrc
+                        .store(u32::from_be_bytes(new_ssrc), Ordering::Relaxed);
+                    client_info.rtp_clock.reset_for_hop();
+
+                    // Расширяем lookahead-окно вперёд, если сессия ещё активна
+                    let still_registered = self
+                        .clients_by_prefix
+                        .get(&client_info.nonce_prefix)
+                        .is_some_and(|cur| cur.session_id == client_info.session_id);
+                    if still_registered {
+                        let old_hi = current.saturating_add(SSRC_HOP_LOOKAHEAD);
+                        let new_hi = seen_epoch.saturating_add(SSRC_HOP_LOOKAHEAD);
+                        if new_hi > old_hi {
+                            self.register_ssrc_window(client_info, old_hi.saturating_add(1), new_hi);
+                        }
+                    }
+
+                    // Удаляем устаревшие эпохи старше `seen_epoch - 1` (предыдущую оставляем в grace)
+                    let prune_from = current.saturating_sub(1);
+                    let keep_from = seen_epoch.saturating_sub(1);
+                    for stale_epoch in prune_from..keep_from {
+                        let stale_ssrc = client_info.cipher.derive_hop_ssrc(stale_epoch);
+                        self.clients_by_ssrc
+                            .remove_if(&stale_ssrc, |_, (cur, _)| {
+                                cur.session_id == client_info.session_id
+                            });
+                    }
+                    return;
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Медленный путь для `UdpMask::Xor` при NAT Rebinding / Port Hopping с неизвестного `SocketAddr`.
+    /// Перебирает только активные QUIC-сессии в режиме `Xor`/`Unknown` через быструю 4-байтную проверку HP-маски.
+    pub fn find_xor_client_for_packet(&self, raw: &[u8]) -> Option<Arc<ClientTransportInfo>> {
+        for entry in self.clients_by_prefix.iter() {
+            let ci = entry.value();
+            if ci.protocol != "quic" {
+                continue;
+            }
+            if !matches!(
+                ci.detected_udp_mask(),
+                DetectedUdpMask::Xor | DetectedUdpMask::Unknown
+            ) {
+                continue;
+            }
+            if matches_xor_prefix(&ci.cipher, &ci.nonce_prefix, raw) {
+                return Some(ci.clone());
+            }
+        }
+        None
     }
 
     fn remove_client_addrs(&self, client_info: &ClientTransportInfo) {

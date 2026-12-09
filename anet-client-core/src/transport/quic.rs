@@ -133,8 +133,10 @@ impl ClientTransport for QuicTransport {
         let hop_socket = anet_socket.clone();
 
         // Сообщаем серверу через QUIC Transport Parameters (max_udp_payload_size) точный потолок
-        // под выбранную маску, чтобы и Downlink гарантированно помещался в PADDING_MTU (1450 Б).
-        let envelope_limit = (PADDING_MTU - quic_cfg.udp_mask.total_overhead()) as u16;
+        // под выбранную маску и резерв случайного паддинга, чтобы и Downlink помещался в PADDING_MTU.
+        let envelope_limit = (PADDING_MTU
+            - quic_cfg.udp_mask.total_overhead()
+            - quic_cfg.udp_mask.mtu_padding_headroom()) as u16;
         let mut ep_config = EndpointConfig::default();
         let _ = ep_config.max_udp_payload_size(envelope_limit.max(1200));
 

@@ -1368,6 +1368,7 @@ mod tests {
     use std::sync::OnceLock;
 
     fn make_mock_client_info(cipher: Arc<Cipher>, session_id: &str) -> Arc<ClientTransportInfo> {
+        let initial_ssrc = u32::from_be_bytes(cipher.derive_hop_ssrc(0));
         Arc::new(ClientTransportInfo {
             cipher,
             sequence: Arc::new(AtomicU64::new(0)),
@@ -1395,6 +1396,8 @@ mod tests {
                 anet_common::udp_finalmask::DetectedUdpMask::Unknown.as_u8(),
             ),
             rtp_clock: anet_common::udp_finalmask::RtpClockState::new(),
+            active_hop_epoch: std::sync::atomic::AtomicU32::new(0),
+            active_ssrc: std::sync::atomic::AtomicU32::new(initial_ssrc),
         })
     }
 

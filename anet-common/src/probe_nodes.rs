@@ -12,7 +12,7 @@ use crate::protocol::{
 use crate::ssh_stealth::{derive_ssh_gate_private_key_from_b64, openssh_preferred_client};
 use crate::stream_framing::{frame_packet, read_next_packet};
 use crate::udp_finalmask::{
-    UdpMask, parse_stun_packet, random_stun_tx_id, wrap_stun_packet,
+    UdpMask, parse_dtls_handshake_record, wrap_dtls_handshake_record,
 };
 use crate::vnc::{
     CLIENT_CUT_TEXT, RFB_CHALLENGE_LEN, RFB_VERSION, SECURITY_TYPE_VNC_AUTH, SERVER_CUT_TEXT,
@@ -34,6 +34,7 @@ use std::collections::HashMap;
 use std::future::ready;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket, lookup_host};
@@ -546,8 +547,8 @@ async fn measure_host_pure_rtt(addr: SocketAddr, max_wait: Duration) -> Option<u
 }
 
 fn unwrap_quic_probe_response(mask: UdpMask, raw: &[u8]) -> Option<&[u8]> {
-    if mask.uses_stun_handshake() {
-        let (_msg_type, _tx_id, payload) = parse_stun_packet(raw)?;
+    if mask.uses_dtls_handshake() {
+        let (_epoch, _seq, payload) = parse_dtls_handshake_record(raw)?;
         if payload.is_empty() {
             return None;
         }
@@ -562,12 +563,13 @@ async fn send_quic_probe_packet(
     pkt: &[u8],
     frag_cfg: &FragmentConfig,
     mask: UdpMask,
+    dtls_seq: &AtomicU64,
 ) -> std::io::Result<()> {
-    let stun_msg_type = mask.handshake_stun_msg_type();
+    let use_dtls = mask.uses_dtls_handshake();
     send_fragmented_datagrams(pkt, frag_cfg, |frag| async move {
-        if let Some(msg_type) = stun_msg_type {
-            let tx_id = random_stun_tx_id();
-            let wire = wrap_stun_packet(msg_type, &tx_id, &frag);
+        if use_dtls {
+            let seq = dtls_seq.fetch_add(1, Ordering::Relaxed);
+            let wire = wrap_dtls_handshake_record(0, seq, &frag);
             socket.send(&wire).await.map(|_| ())
         } else {
             socket.send(&frag).await.map(|_| ())
@@ -589,12 +591,13 @@ async fn probe_quic(target: &ProbeTarget, timeout_dur: Duration) -> Result<(u32,
     let (probe_pkt, expected_nonce) = build_transport_probe_packet(&target.server_pub_key)?;
     let frag_cfg = FragmentConfig::default();
     let mask = target.quic_udp_mask;
+    let dtls_seq = AtomicU64::new(0);
     let mut recv_buf = [0u8; 2048];
 
     // 1. Быстрая попытка через легковесный TransportProbeRequest (с 2-байтным заголовком [0, 1] для DatagramReassembler)
     let full_started = Instant::now();
     let pure_started = Instant::now();
-    send_quic_probe_packet(&socket, &probe_pkt, &frag_cfg, mask).await?;
+    send_quic_probe_packet(&socket, &probe_pkt, &frag_cfg, mask, &dtls_seq).await?;
 
     let fast_wait = Duration::from_millis(340).min(timeout_dur / 3);
     if let Ok(Ok(len)) = timeout(fast_wait, socket.recv(&mut recv_buf)).await {
@@ -611,7 +614,7 @@ async fn probe_quic(target: &ProbeTarget, timeout_dur: Duration) -> Result<(u32,
                 let mut best_pure_rtt = first_rtt;
                 if let Ok((pkt2, nonce2)) = build_transport_probe_packet(&target.server_pub_key) {
                     let warm_started = Instant::now();
-                    if send_quic_probe_packet(&socket, &pkt2, &frag_cfg, mask)
+                    if send_quic_probe_packet(&socket, &pkt2, &frag_cfg, mask, &dtls_seq)
                         .await
                         .is_ok()
                     {
@@ -661,12 +664,12 @@ async fn probe_quic(target: &ProbeTarget, timeout_dur: Duration) -> Result<(u32,
     let dh_fut = async {
         for attempt in 0..2 {
             let dh_started = Instant::now();
-            send_quic_probe_packet(&socket, &dh_pkt, &frag_cfg, mask).await?;
+            send_quic_probe_packet(&socket, &dh_pkt, &frag_cfg, mask, &dtls_seq).await?;
             match timeout(per_dh_attempt, socket.recv(&mut recv_buf)).await {
                 Ok(Ok(len)) => {
                     let dh_rtt = dh_started.elapsed().as_millis().max(1) as u32;
                     let unwrapped = unwrap_quic_probe_response(mask, &recv_buf[..len])
-                        .ok_or_else(|| anyhow!("Invalid STUN response on QUIC probe"))?;
+                        .ok_or_else(|| anyhow!("Invalid DTLS handshake response on QUIC probe"))?;
                     let accepting = parse_any_astp_probe_response(
                         &target.server_pub_key,
                         unwrapped,

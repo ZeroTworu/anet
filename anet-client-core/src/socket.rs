@@ -1,12 +1,9 @@
 use anet_common::config::StealthConfig;
-use anet_common::consts::{
-    CLIENT_SEQUENCE_START, MAX_PACKET_SIZE, NONCE_PREFIX_LEN, PADDING_MTU,
-};
+use anet_common::consts::{CLIENT_SEQUENCE_START, MAX_PACKET_SIZE, NONCE_PREFIX_LEN};
 use anet_common::encryption::Cipher;
-use anet_common::padding_utils::calculate_padding_needed;
 use anet_common::udp_finalmask::{
-    RtpClockState, UdpMask, build_hop_stun_binding, is_empty_stun_binding_response,
-    unwrap_masked_datagram_in_place, wrap_masked_datagram,
+    RtpClockState, UdpMask, build_stun_binding_request, compute_obfuscated_padding, is_rtcp_packet,
+    is_stun_binding_response, unwrap_masked_datagram_in_place, wrap_masked_datagram,
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
 use log::debug;
@@ -19,7 +16,7 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -55,7 +52,8 @@ impl UdpPoller for AnetUdpPoller {
 }
 
 /// Улучшенная реализация AsyncUdpSocket с полным сокрытием QUIC,
-/// поддержкой UDP Finalmask (`none`/`xor`/`rtp_vp8`/`stun`) и бесшовного Port Hopping.
+/// поддержкой UDP Finalmask (`none`/`xor`/`rtp_vp8`), RTCP-мультиплексирования
+/// и несвязываемого Port Hopping (смена SSRC/Seq/Timestamp на каждом прыжке).
 pub struct AnetUdpSocket {
     io: Arc<ArcSwap<UdpSocket>>,
     draining: ArcSwapOption<DrainingSocket>,
@@ -65,6 +63,8 @@ pub struct AnetUdpSocket {
     stealth_config: StealthConfig,
     udp_mask: UdpMask,
     rtp_clock: RtpClockState,
+    hop_epoch: AtomicU32,
+    active_ssrc: AtomicU32,
     initial_server_addr: SocketAddr,
     active_dst_port: AtomicU16,
     recv_waker: Mutex<Option<Waker>>,
@@ -79,6 +79,7 @@ impl AnetUdpSocket {
         udp_mask: UdpMask,
         server_addr: SocketAddr,
     ) -> Self {
+        let initial_ssrc = u32::from_be_bytes(cipher.derive_hop_ssrc(0));
         Self {
             io: Arc::new(ArcSwap::new(io)),
             draining: ArcSwapOption::empty(),
@@ -88,6 +89,8 @@ impl AnetUdpSocket {
             stealth_config,
             udp_mask,
             rtp_clock: RtpClockState::new(),
+            hop_epoch: AtomicU32::new(0),
+            active_ssrc: AtomicU32::new(initial_ssrc),
             initial_server_addr: server_addr,
             active_dst_port: AtomicU16::new(server_addr.port()),
             recv_waker: Mutex::new(None),
@@ -95,7 +98,9 @@ impl AnetUdpSocket {
     }
 
     /// Атомарно переключает сокет на новый локальный `src_port` (и опционально на новый
-    /// `dst_port` сервера при наличии DNAT), оставляя старый сокет открытым на чтение на 2 секунды.
+    /// `dst_port` сервера при наличии DNAT), переводит `hop_epoch` на следующую эпоху
+    /// (новый `SSRC`, случайные `RTP SeqNum` и `Timestamp`) и держит старый сокет
+    /// в drain-окне на чтение.
     pub fn perform_port_hop(
         &self,
         new_socket: Arc<UdpSocket>,
@@ -116,11 +121,17 @@ impl AnetUdpSocket {
         };
         let dest = SocketAddr::new(self.initial_server_addr.ip(), dst_port);
 
-        // В режиме rtp_vp8 первым пакетом по новому 5-tuple улетает короткий валидный
-        // STUN Binding Request с nonce_prefix клиента, чтобы ТСПУ сразу классифицировал
-        // новый 5-tuple как WebRTC, а сервер мгновенно обновил remote_addr в ClientRegistry.
+        // Меняем эпоху Port Hopping -> новый SSRC + сброс RTP SeqNum/Timestamp/PictureID,
+        // чтобы старый и новый 5-tuple были криптографически несвязываемы для DPI.
+        let new_epoch = self.hop_epoch.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        let new_ssrc = u32::from_be_bytes(self.cipher.derive_hop_ssrc(new_epoch));
+        self.active_ssrc.store(new_ssrc, Ordering::Relaxed);
+        self.rtp_clock.reset_for_hop();
+
+        // В режиме rtp_vp8 первым пакетом по новому 5-tuple улетает стандартный 28-байтный
+        // RFC 5389 STUN Binding Request с FINGERPRINT (без каких-либо байт сессии).
         if self.udp_mask == UdpMask::RtpVp8 {
-            let stun_probe = build_hop_stun_binding(&self.nonce_prefix);
+            let (stun_probe, _) = build_stun_binding_request();
             let _ = new_socket.try_send_to(&stun_probe, dest);
         }
 
@@ -156,14 +167,15 @@ impl AnetUdpSocket {
 
                     let raw_packet_mut = &mut recv_buf[..filled_len];
 
-                    // Игнорируем пустой STUN Binding Success Response на наш прогрев Port Hopping.
-                    if is_empty_stun_binding_response(raw_packet_mut) {
+                    // Игнорируем STUN Binding Response (прогрев хопа) и мультиплексированный RTCP SR/RR.
+                    if is_stun_binding_response(raw_packet_mut) || is_rtcp_packet(raw_packet_mut) {
                         continue;
                     }
 
                     match unwrap_masked_datagram_in_place(
                         self.udp_mask,
                         &self.cipher,
+                        &self.nonce_prefix,
                         raw_packet_mut,
                     ) {
                         Ok(quic_payload) => {
@@ -211,6 +223,7 @@ impl Debug for AnetUdpSocket {
         f.debug_struct("AnetUdpSocket")
             .field("local_addr", &local)
             .field("udp_mask", &self.udp_mask)
+            .field("hop_epoch", &self.hop_epoch.load(Ordering::Relaxed))
             .field("active_dst_port", &self.active_dst_port.load(Ordering::Relaxed))
             .finish()
     }
@@ -226,24 +239,19 @@ impl AsyncUdpSocket for AnetUdpSocket {
     #[inline]
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
         let seq = self.sequence.fetch_add(1, Ordering::Relaxed);
-        // 1. Считаем полный размер пакета на проводе с учётом маски (38 / 53 / 58 байт)
-        let total_len = transmit.contents.len() + self.udp_mask.total_overhead();
-
-        // 2. Считаем сколько нулей добавить
-        let padding = calculate_padding_needed(total_len, self.stealth_config.padding_step);
-
-        // *Safety check: не превышаем MTU ~1450*
-        let safe_padding = if total_len + usize::from(padding) > PADDING_MTU {
-            0
-        } else {
-            padding
-        };
+        let safe_padding = compute_obfuscated_padding(
+            self.udp_mask,
+            transmit.contents.len(),
+            self.stealth_config.padding_step,
+        );
+        let ssrc = self.active_ssrc.load(Ordering::Relaxed).to_be_bytes();
 
         let wrapped_packet = wrap_masked_datagram(
             self.udp_mask,
             &self.rtp_clock,
             &self.cipher,
             &self.nonce_prefix,
+            &ssrc,
             seq,
             transmit.contents,
             safe_padding,
@@ -255,6 +263,14 @@ impl AsyncUdpSocket for AnetUdpSocket {
             self.active_dst_port.load(Ordering::Relaxed),
         );
         let sock = self.io.load();
+
+        // Периодически подмешиваем валидный RTCP SR/RR поверх активного RTP-сокета (rtcp-mux).
+        if self.udp_mask == UdpMask::RtpVp8 {
+            if let Some(rtcp) = self.rtp_clock.maybe_build_rtcp(&ssrc) {
+                let _ = sock.try_send_to(&rtcp, dest);
+            }
+        }
+
         sock.try_send_to(&wrapped_packet, dest).map(|_| ())
     }
 
@@ -275,7 +291,7 @@ impl AsyncUdpSocket for AnetUdpSocket {
             return Poll::Ready(Err(e));
         }
 
-        // Если недавно был Port Hop — дочитываем in-flight пакеты со старого сокета в окне 2 сек.
+        // Если недавно был Port Hop — дочитываем in-flight пакеты со старого сокета в drain-окне.
         if count < bufs.len() {
             if let Some(draining) = self.draining.load_full() {
                 if Instant::now() >= draining.expires_at {

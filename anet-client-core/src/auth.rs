@@ -11,7 +11,8 @@ use anet_common::protocol::{
 };
 use anet_common::stream_framing::{frame_packet, read_next_packet};
 use anet_common::udp_finalmask::{
-    UdpMask, parse_stun_packet, random_stun_tx_id, wrap_stun_packet,
+    UdpMask, build_stun_binding_request, is_stun_binding_response, parse_dtls_handshake_record,
+    wrap_dtls_handshake_record,
 };
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -20,10 +21,11 @@ use bytes::{BufMut, Bytes, BytesMut};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use log::{info, warn};
 use prost::Message;
-use rand::RngCore;
 use rand::rngs::OsRng;
+use rand::{Rng, RngCore};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::UdpSocket;
@@ -71,6 +73,8 @@ pub struct UdpAuthChannel {
     socket: Arc<UdpSocket>,
     target: SocketAddr,
     udp_mask: UdpMask,
+    dtls_seq: AtomicU64,
+    stun_warmed_up: AtomicBool,
 }
 
 impl UdpAuthChannel {
@@ -79,6 +83,8 @@ impl UdpAuthChannel {
             socket,
             target,
             udp_mask: UdpMask::None,
+            dtls_seq: AtomicU64::new(0),
+            stun_warmed_up: AtomicBool::new(false),
         }
     }
 
@@ -91,15 +97,38 @@ impl UdpAuthChannel {
 #[async_trait]
 impl AuthChannel for UdpAuthChannel {
     async fn send(&self, data: Bytes, frag: &FragmentConfig) -> Result<()> {
-        let stun_msg_type = self.udp_mask.handshake_stun_msg_type();
-        send_fragmented_datagrams(&data, frag, |chunk| async move {
-            if let Some(msg_type) = stun_msg_type {
-                let tx_id = random_stun_tx_id();
-                let wire = wrap_stun_packet(msg_type, &tx_id, &chunk);
-                self.socket.send_to(&wire, self.target).await.map(|_| ())
-            } else {
-                self.socket.send_to(&chunk, self.target).await.map(|_| ())
+        if self.udp_mask.uses_dtls_handshake() {
+            // Каноничный WebRTC прогрев: 1..3 коротких валидных RFC 5389 STUN Binding Request
+            // (28 Б с CRC-32 FINGERPRINT) и случайными нелинейными паузами 4..35 мс.
+            if !self.stun_warmed_up.swap(true, Ordering::AcqRel) {
+                let stun_count = OsRng.gen_range(1u8..=3u8);
+                for _ in 0..stun_count {
+                    let (req, _) = build_stun_binding_request();
+                    let _ = self.socket.send_to(&req, self.target).await;
+                    let delay_ms = OsRng.gen_range(4u64..=35u64);
+                    sleep(Duration::from_millis(delay_ms)).await;
+                }
             }
+
+            // Для фрагментов хендшейка в DTLS гарантируем нелинейный разброс задержек 4..35 мс,
+            // исключая роботизированные интервалы ~1.1 мс.
+            let mut dtls_frag = frag.clone();
+            if dtls_frag.enabled && dtls_frag.max_delay_ns < 4_000_000 {
+                dtls_frag.min_delay_ns = 4_000_000;
+                dtls_frag.max_delay_ns = 35_000_000;
+            }
+
+            send_fragmented_datagrams(&data, &dtls_frag, |chunk| async move {
+                let seq = self.dtls_seq.fetch_add(1, Ordering::Relaxed);
+                let wire = wrap_dtls_handshake_record(0, seq, &chunk);
+                self.socket.send_to(&wire, self.target).await.map(|_| ())
+            })
+            .await?;
+            return Ok(());
+        }
+
+        send_fragmented_datagrams(&data, frag, |chunk| async move {
+            self.socket.send_to(&chunk, self.target).await.map(|_| ())
         })
         .await?;
         Ok(())
@@ -123,14 +152,14 @@ impl AuthChannel for UdpAuthChannel {
             }
 
             let raw = &buf[..len];
-            if self.udp_mask.uses_stun_handshake() {
-                if let Some((_msg_type, _tx_id, payload)) = parse_stun_packet(raw) {
-                    if !payload.is_empty() {
-                        return Ok(Bytes::copy_from_slice(payload));
-                    }
+            if self.udp_mask.uses_dtls_handshake() {
+                if is_stun_binding_response(raw) {
                     continue;
                 }
-                log::debug!("[AUTH] Ignored non-STUN UDP packet during STUN handshake");
+                if let Some((_epoch, _seq, payload)) = parse_dtls_handshake_record(raw) {
+                    return Ok(Bytes::copy_from_slice(payload));
+                }
+                log::debug!("[AUTH] Ignored non-DTLS UDP packet during WebRTC handshake");
                 continue;
             }
 

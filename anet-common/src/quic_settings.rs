@@ -39,7 +39,7 @@ pub struct QuicConfig {
     pub idle_timeout_seconds: Option<u64>,
     pub keep_alive_interval_seconds: Option<u64>,
 
-    /// Режим маскировки UDP-заголовка (`"none"` | `"xor"` | `"rtp_vp8"` | `"stun"`).
+    /// Режим маскировки UDP-заголовка (`"none"` | `"xor"` | `"rtp_vp8"`).
     /// Настраивается на клиенте, сервер определяет автоматически по входящему потоку.
     pub udp_mask: UdpMask,
 
@@ -132,9 +132,10 @@ pub fn build_transport_config(cfg: &QuicConfig, mtu: u16) -> Result<TransportCon
         .stream_receive_window(VarInt::from_u64(final_stream_receive_window)?)
         .send_window(final_send_window);
 
-    // Настройка MTU Discovery с учётом оверхеда выбранной UDP-маски
+    // Настройка MTU Discovery с учётом оверхеда выбранной UDP-маски и резерва под рандомный паддинг
     let total_overhead = cfg.udp_mask.total_overhead();
-    let envelope_limit = (PADDING_MTU - total_overhead) as u16;
+    let pad_headroom = cfg.udp_mask.mtu_padding_headroom();
+    let envelope_limit = (PADDING_MTU - total_overhead - pad_headroom) as u16;
     let initial_mtu = mtu.min(envelope_limit).max(1200);
     let max_mtu = cfg.max_mtu.min(envelope_limit).max(initial_mtu);
     let mut mtu_config = MtuDiscoveryConfig::default();
@@ -143,8 +144,8 @@ pub fn build_transport_config(cfg: &QuicConfig, mtu: u16) -> Result<TransportCon
         .initial_mtu(initial_mtu)
         .mtu_discovery_config(Some(mtu_config));
     info!(
-        "QUIC MTU: initial {}, discovery ceiling {} ({} bytes reserved for mask '{}').",
-        initial_mtu, max_mtu, total_overhead, cfg.udp_mask
+        "QUIC MTU: initial {}, discovery ceiling {} ({} bytes mask + {} bytes pad headroom for '{}').",
+        initial_mtu, max_mtu, total_overhead, pad_headroom, cfg.udp_mask
     );
 
     // Таймаут
