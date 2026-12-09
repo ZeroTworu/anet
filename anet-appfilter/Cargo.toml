@@ -1,7 +1,8 @@
 [package]
 name = "anet-appfilter"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 
 [features]
 # По умолчанию per-app split tunneling ВЫКЛЮЧЕН: крейт собирается как заглушка

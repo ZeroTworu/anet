@@ -62,15 +62,14 @@ rustup toolchain install nightly --component rust-src
 ```
 * **eBPF-линкер (`bpf-linker`)**:
 ```bash
-# Быстрая установка готового статического бинарника (рекомендуется):
+# Рекомендуемый способ — готовый статический musl-бинарник со встроенным LLVM
+# (не зависит от системной libLLVM.so и не ломается при обновлениях Arch / Manjaro):
 cargo install cargo-binstall
-cargo binstall -y bpf-linker
-
-# Либо стандартная установка через Cargo:
-cargo install bpf-linker
+cargo binstall -y --force bpf-linker
+ldd ~/.cargo/bin/bpf-linker # должно быть: statically linked / не является динамическим исполняемым файлом
 ```
 
-> **Нюанс для Arch / Manjaro:** Если при линковке возникает ошибка `ERROR llvm: Invalid record`, значит, системный LLVM не совпадает с версией LLVM в вашем `nightly`. Установите тулчейн той же мажорной версии LLVM (например, `rustup toolchain install nightly-2026-06-15 --component rust-src` для LLVM 22) и скопируйте его в папку `~/.rustup/toolchains/nightly-x86_64-unknown-linux-gnu`.
+> **Нюанс для Arch / Manjaro:** Не ставьте `bpf-linker` через `cargo install bpf-linker` (динамическая линковка на системный `libLLVM.so.*`, которая ломается после каждого обновления `llvm-libs`) и проверьте `which -a bpf-linker`, чтобы в `PATH` не перекрывался пакет из `pacman`. Используйте статический релиз через `cargo binstall -y --force bpf-linker` и свежий `rustup toolchain install nightly --component rust-src`.
 
 #### 2. Компиляция сервера
 ```bash

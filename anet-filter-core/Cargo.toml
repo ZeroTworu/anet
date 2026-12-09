@@ -1,8 +1,8 @@
 [package]
 name = "anet-filter-core"
-version = "0.1.0"
-edition = "2024"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 description = "Core data structures and Zero-Copy .abc binary cache for ANet Smart DNS, Geo-Routing and AdBlock"
 
 [dependencies]

@@ -3,7 +3,6 @@ use anet_server::server::ANetServer;
 use anyhow::{anyhow, Result};
 use env_logger::{Builder as EnvLoggerBuilder, Env};
 use log::warn;
-use rustls::crypto::ring::default_provider;
 use std::thread::available_parallelism;
 use tokio::runtime::Builder as RuntimeBuilder;
 
@@ -17,7 +16,12 @@ fn main() -> Result<()> {
         .build()?;
 
     runtime.block_on(async move {
-        if let Err(e) = default_provider()
+        // Намеренно используем `ring`, а не `aws-lc-rs`: в бинарник уже статически
+        // линкуется `boring-sys` (BoringSSL), и `aws-lc-sys` конфликтует с ним по C-символам
+        // на musl / кросс-сборках; PQC для WRTC/HTTPS обслуживается напрямую через BoringSSL.
+        #[allow(deprecated)]
+        let crypto_provider = rustls::crypto::ring::default_provider();
+        if let Err(e) = crypto_provider
             .install_default()
             .map_err(|e| anyhow!("Failed to install crypto provider: {:?}", e))
         {

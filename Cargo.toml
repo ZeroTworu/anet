@@ -4,6 +4,11 @@ members = ["anet-server", "anet-client-cli", "anet-common", "anet-keygen",
     "anet-client-core", "anet-mobile", "anet-client-gui", "anet-auth", "anet-appfilter", "anet-ebpf-common", "anet-ebpf", "anet-filter-core"]
 default-members = ["anet-server", "anet-client-cli", "anet-common", "anet-auth", "anet-client-gui", "anet-keygen", "anet-filter-core"]
 
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
 
 [workspace.dependencies]
 rkyv = { version = "0.7.46", features = ["validation", "alloc"] }
