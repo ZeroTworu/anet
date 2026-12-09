@@ -1,11 +1,14 @@
 use crate::config::WrtcConfig;
 use crate::consts::{
     TAG_UNTAGGED, VP8_ASTP_PREFIX_LEN, VP8_INTERFRAME_HEADER, VP8_KEYFRAME_1080P_HEADER,
-    WRTC_COLIBRI_CHANNEL_CAPACITY, WRTC_COLIBRI_WS_PROBE_TIMEOUT_SECS,
-    WRTC_CONSTRAINTS_RETRY_ATTEMPTS, WRTC_CONSTRAINTS_RETRY_INTERVAL_MS, WRTC_DC_SEND_MAX_RETRIES,
-    WRTC_DC_SEND_RETRY_DELAY_MS, WRTC_DEFAULT_MAX_VIDEO_HEIGHT, WRTC_ICE_GATHER_POLL_ATTEMPTS,
-    WRTC_ICE_GATHER_POLL_INTERVAL_MS, WRTC_INITIAL_FORCE_KEYFRAMES, WRTC_KEYFRAME_INTERVAL_MASK,
-    WRTC_OPUS_CHANNELS, WRTC_OPUS_CLOCK_RATE, WRTC_OPUS_PAYLOAD_TYPE, WRTC_OPUS_SILENCE_FRAME,
+    WRTC_COLIBRI_CHANNEL_CAPACITY, WRTC_COLIBRI_WS_DRAIN_MAX_FRAMES,
+    WRTC_COLIBRI_WS_PING_INTERVAL_SECS, WRTC_COLIBRI_WS_PROBE_CHECK_INTERVAL_SECS,
+    WRTC_COLIBRI_WS_PROBE_TIMEOUT_SECS, WRTC_COLIBRI_WS_TCP_KEEPALIVE_INTERVAL_SECS,
+    WRTC_COLIBRI_WS_TCP_KEEPALIVE_TIME_SECS, WRTC_CONSTRAINTS_RETRY_ATTEMPTS,
+    WRTC_CONSTRAINTS_RETRY_INTERVAL_MS, WRTC_DC_SEND_MAX_RETRIES, WRTC_DC_SEND_RETRY_DELAY_MS,
+    WRTC_DEFAULT_MAX_VIDEO_HEIGHT, WRTC_ICE_GATHER_POLL_ATTEMPTS, WRTC_ICE_GATHER_POLL_INTERVAL_MS,
+    WRTC_INITIAL_FORCE_KEYFRAMES, WRTC_KEYFRAME_INTERVAL_MASK, WRTC_OPUS_CHANNELS,
+    WRTC_OPUS_CLOCK_RATE, WRTC_OPUS_PAYLOAD_TYPE, WRTC_OPUS_SILENCE_FRAME,
     WRTC_OUTGOING_BULK_CHANNEL_CAPACITY, WRTC_P2P_CHANNEL_CAPACITY,
     WRTC_REASSERT_FORCE_KEYFRAMES, WRTC_VIDEO_CHANNEL_CAPACITY, WRTC_VP8_CLOCK_RATE,
     WRTC_VP8_FALLBACK_PAYLOAD_TYPE, WRTC_VP8_PRIMARY_PAYLOAD_TYPE, WRTC_WS_BULK_CHANNEL_CAPACITY,
@@ -70,10 +73,7 @@ use tokio::task::AbortHandle;
 use tokio::time::{
     interval, sleep, sleep_until, timeout, Instant as TokioInstant, MissedTickBehavior,
 };
-use tokio_tungstenite::{
-    client_async_with_config,
-    tungstenite::{protocol::WebSocketConfig, Message as WsMessage},
-};
+use tokio_tungstenite::{client_async_with_config, tungstenite::Message as WsMessage};
 use webrtc::data_channel::{DataChannel, DataChannelEvent, RTCDataChannelInit};
 use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
 use webrtc::media_stream::track_local::TrackLocal;
@@ -1574,8 +1574,12 @@ impl WrtcPeer {
                                 let _ = tcp.set_nodelay(true);
                                 let sock_ref = SockRef::from(&tcp);
                                 let ka = TcpKeepalive::new()
-                                    .with_time(Duration::from_secs(10))
-                                    .with_interval(Duration::from_secs(5));
+                                    .with_time(Duration::from_secs(
+                                        WRTC_COLIBRI_WS_TCP_KEEPALIVE_TIME_SECS,
+                                    ))
+                                    .with_interval(Duration::from_secs(
+                                        WRTC_COLIBRI_WS_TCP_KEEPALIVE_INTERVAL_SECS,
+                                    ));
                                 let _ = sock_ref.set_tcp_keepalive(&ka);
                                 let stream: Box<dyn VpnStream> = if is_wss {
                                     let tls = ws_profile.connect_ws_tls(&target_host, tcp).await?;
@@ -1583,12 +1587,8 @@ impl WrtcPeer {
                                 } else {
                                     Box::new(tcp)
                                 };
-                                let ws_config = WebSocketConfig::default()
-                                    .read_buffer_size(128 * 1024)
-                                    .write_buffer_size(64 * 1024)
-                                    .max_write_buffer_size(256 * 1024);
                                 let (ws_stream, _resp) =
-                                    client_async_with_config(req, stream, Some(ws_config)).await?;
+                                    client_async_with_config(req, stream, None).await?;
                                 Ok::<_, AnyhowError>((ws_stream, peer_ip))
                             },
                         )
@@ -1650,217 +1650,198 @@ impl WrtcPeer {
                             // Сбрасываем устаревшие bulk-кадры, накопившиеся до переподключения сокета,
                             // сохраняя при этом управляющую очередь `ws_ctrl_rx`.
                             while ws_bulk_rx.try_recv().is_ok() {}
-
-                            // Разделяем WebSocket на независимые половины чтения и записи,
-                            // чтобы медленный flush в TCP-сокет никогда не блокировал чтение
-                            // входящих TCP ACK / Colibri-кадров и Ping/Pong от JVB.
-                            let (mut ws_sink, mut ws_reader) = ws_stream.split();
-                            let (ws_pong_tx, mut ws_pong_rx) = mpsc::channel::<WsMessage>(16);
+                            // Единый неразделённый цикл `ws_stream` (без `split()` / `BiLock`,
+                            // которые конфликтуют с общим SSL-состоянием `tokio_boring::SslStream`).
+                            // Приоритет ветвей (`biased`): чтение входящих кадров/ACK -> управление -> bulk.
                             let write_timeout_dur = Duration::from_secs(ws_write_timeout);
-
-                            let reader_fut = async {
-                                let mut probe_check_interval = interval(Duration::from_secs(1));
-                                probe_check_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-                                let mut last_inbound_at = TokioInstant::now();
-                                loop {
-                                    tokio::select! {
-                                        msg_opt = ws_reader.next() => {
-                                            match msg_opt {
-                                                Some(Ok(WsMessage::Text(text))) => {
-                                                    last_inbound_at = TokioInstant::now();
-                                                    ws_last_inbound_c.store(
-                                                        (ws_start_instant.elapsed().as_millis() as u64).max(1),
-                                                        Ordering::Relaxed,
-                                                    );
-                                                    ws_probe_c.store(0, Ordering::SeqCst);
-                                                    if let Ok(c_msg) = serde_json::from_str::<ColibriMessage>(&text) {
-                                                        if let Some(ref sender) = c_msg.from {
-                                                            if let Ok(mut set) = xmpp_eps_ws.lock() {
-                                                                set.remove(sender);
-                                                            }
+                            let mut ws_ping_interval = interval(Duration::from_secs(
+                                WRTC_COLIBRI_WS_PING_INTERVAL_SECS,
+                            ));
+                            ws_ping_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+                            let mut probe_check_interval = interval(Duration::from_secs(
+                                WRTC_COLIBRI_WS_PROBE_CHECK_INTERVAL_SECS,
+                            ));
+                            probe_check_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+                            let mut last_inbound_at = TokioInstant::now();
+                            let mut channel_closed = false;
+                            loop {
+                                tokio::select! {
+                                    biased;
+                                    msg_opt = ws_stream.next() => {
+                                        match msg_opt {
+                                            Some(Ok(WsMessage::Text(text))) => {
+                                                last_inbound_at = TokioInstant::now();
+                                                ws_last_inbound_c.store(
+                                                    (ws_start_instant.elapsed().as_millis() as u64).max(1),
+                                                    Ordering::Relaxed,
+                                                );
+                                                ws_probe_c.store(0, Ordering::SeqCst);
+                                                if let Ok(c_msg) = serde_json::from_str::<ColibriMessage>(&text) {
+                                                    if let Some(ref sender) = c_msg.from {
+                                                        if let Ok(mut set) = xmpp_eps_ws.lock() {
+                                                            set.remove(sender);
                                                         }
-                                                        let _ = in_tx_ws.send(c_msg).await;
                                                     }
+                                                    let _ = in_tx_ws.send(c_msg).await;
                                                 }
-                                                Some(Ok(WsMessage::Binary(bin))) => {
-                                                    last_inbound_at = TokioInstant::now();
-                                                    ws_last_inbound_c.store(
-                                                        (ws_start_instant.elapsed().as_millis() as u64).max(1),
-                                                        Ordering::Relaxed,
-                                                    );
-                                                    ws_probe_c.store(0, Ordering::SeqCst);
-                                                    if let Ok(c_msg) = serde_json::from_slice::<ColibriMessage>(&bin) {
-                                                        if let Some(ref sender) = c_msg.from {
-                                                            if let Ok(mut set) = xmpp_eps_ws.lock() {
-                                                                set.remove(sender);
-                                                            }
-                                                        }
-                                                        let _ = in_tx_ws.send(c_msg).await;
-                                                    }
-                                                }
-                                                Some(Ok(WsMessage::Ping(data))) => {
-                                                    last_inbound_at = TokioInstant::now();
-                                                    ws_last_inbound_c.store(
-                                                        (ws_start_instant.elapsed().as_millis() as u64).max(1),
-                                                        Ordering::Relaxed,
-                                                    );
-                                                    let _ = ws_pong_tx.try_send(WsMessage::Pong(data));
-                                                }
-                                                Some(Ok(WsMessage::Pong(_))) => {
-                                                    last_inbound_at = TokioInstant::now();
-                                                    ws_last_inbound_c.store(
-                                                        (ws_start_instant.elapsed().as_millis() as u64).max(1),
-                                                        Ordering::Relaxed,
-                                                    );
-                                                }
-                                                Some(Ok(WsMessage::Close(frame))) => {
-                                                    warn!("[WRTC WS] Colibri-WS closed by JVB: {frame:?}");
-                                                    break;
-                                                }
-                                                Some(Err(e)) => {
-                                                    warn!("[WRTC WS] Colibri-WS read error: {e}");
-                                                    break;
-                                                }
-                                                None => {
-                                                    warn!("[WRTC WS] Colibri-WS stream ended");
-                                                    break;
-                                                }
-                                                _ => {}
                                             }
-                                        }
-                                        _ = probe_check_interval.tick() => {
-                                            let probe_ms = ws_probe_c.load(Ordering::Relaxed);
-                                            if probe_ms > 0 {
-                                                let now_ms = ws_start_instant.elapsed().as_millis() as u64;
-                                                let probe_timeout_ms = WRTC_COLIBRI_WS_PROBE_TIMEOUT_SECS * 1000;
-                                                if now_ms.saturating_sub(probe_ms) >= probe_timeout_ms
-                                                    && !dc_open_ws.load(Ordering::Relaxed)
-                                                    && !(has_video_flag && is_connected_ws.load(Ordering::Relaxed))
-                                                {
-                                                    warn!(
-                                                        "[WRTC WS] Colibri-WS active probe timed out after {}ms without peer response; reconnecting background socket...",
-                                                        now_ms.saturating_sub(probe_ms)
-                                                    );
-                                                    ws_probe_c.store(0, Ordering::SeqCst);
+                                            Some(Ok(WsMessage::Binary(bin))) => {
+                                                last_inbound_at = TokioInstant::now();
+                                                ws_last_inbound_c.store(
+                                                    (ws_start_instant.elapsed().as_millis() as u64).max(1),
+                                                    Ordering::Relaxed,
+                                                );
+                                                ws_probe_c.store(0, Ordering::SeqCst);
+                                                if let Ok(c_msg) = serde_json::from_slice::<ColibriMessage>(&bin) {
+                                                    if let Some(ref sender) = c_msg.from {
+                                                        if let Ok(mut set) = xmpp_eps_ws.lock() {
+                                                            set.remove(sender);
+                                                        }
+                                                    }
+                                                    let _ = in_tx_ws.send(c_msg).await;
+                                                }
+                                            }
+                                            Some(Ok(WsMessage::Ping(data))) => {
+                                                last_inbound_at = TokioInstant::now();
+                                                ws_last_inbound_c.store(
+                                                    (ws_start_instant.elapsed().as_millis() as u64).max(1),
+                                                    Ordering::Relaxed,
+                                                );
+                                                let pong_res = timeout(
+                                                    write_timeout_dur,
+                                                    ws_stream.send(WsMessage::Pong(data)),
+                                                )
+                                                .await;
+                                                if pong_res.map_or(true, |r| r.is_err()) {
+                                                    warn!("[WRTC WS] Colibri-WS pong write failed or timed out");
                                                     break;
                                                 }
                                             }
+                                            Some(Ok(WsMessage::Pong(_))) => {
+                                                last_inbound_at = TokioInstant::now();
+                                                ws_last_inbound_c.store(
+                                                    (ws_start_instant.elapsed().as_millis() as u64).max(1),
+                                                    Ordering::Relaxed,
+                                                );
+                                            }
+                                            Some(Ok(WsMessage::Close(frame))) => {
+                                                warn!("[WRTC WS] Colibri-WS closed by JVB: {frame:?}");
+                                                break;
+                                            }
+                                            Some(Err(e)) => {
+                                                warn!("[WRTC WS] Colibri-WS read error: {e}");
+                                                break;
+                                            }
+                                            None => {
+                                                warn!("[WRTC WS] Colibri-WS stream ended");
+                                                break;
+                                            }
+                                            _ => {}
                                         }
-                                        _ = sleep_until(last_inbound_at + colibri_read_timeout) => {
-                                            warn!(
-                                                "[WRTC WS] Colibri-WS read timeout ({:?} without inbound frames); reconnecting background socket...",
-                                                colibri_read_timeout
-                                            );
+                                    }
+                                    ctrl_opt = ws_ctrl_rx.recv() => {
+                                        let Some(ctrl_text) = ctrl_opt else {
+                                            channel_closed = true;
+                                            break;
+                                        };
+                                        let send_res = timeout(
+                                            write_timeout_dur,
+                                            async {
+                                                ws_stream
+                                                    .feed(WsMessage::Text(ctrl_text.into()))
+                                                    .await?;
+                                                for _ in 0..WRTC_COLIBRI_WS_DRAIN_MAX_FRAMES {
+                                                    match ws_ctrl_rx.try_recv() {
+                                                        Ok(more_ctrl) => {
+                                                            ws_stream
+                                                                .feed(WsMessage::Text(
+                                                                    more_ctrl.into(),
+                                                                ))
+                                                                .await?;
+                                                        }
+                                                        Err(_) => break,
+                                                    }
+                                                }
+                                                ws_stream.flush().await
+                                            },
+                                        )
+                                        .await;
+                                        if send_res.map_or(true, |r| r.is_err()) {
+                                            warn!("[WRTC WS] Colibri-WS control write failed or timed out");
                                             break;
                                         }
                                     }
-                                }
-                            };
-
-                            let writer_fut = async {
-                                let mut ws_ping_interval = interval(Duration::from_secs(10));
-                                ws_ping_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-                                loop {
-                                    tokio::select! {
-                                        biased;
-                                        Some(pong_msg) = ws_pong_rx.recv() => {
-                                            let pong_res = timeout(
-                                                write_timeout_dur,
-                                                ws_sink.send(pong_msg),
-                                            )
-                                            .await;
-                                            if pong_res.map_or(true, |r| r.is_err()) {
-                                                warn!("[WRTC WS] Colibri-WS pong write failed or timed out");
-                                                break false;
-                                            }
-                                        }
-                                        ctrl_opt = ws_ctrl_rx.recv() => {
-                                            let Some(ctrl_text) = ctrl_opt else {
-                                                break true;
-                                            };
-                                            let send_res = timeout(
-                                                write_timeout_dur,
-                                                async {
-                                                    ws_sink
-                                                        .feed(WsMessage::Text(ctrl_text.into()))
-                                                        .await?;
-                                                    for _ in 0..7 {
-                                                        match ws_ctrl_rx.try_recv() {
-                                                            Ok(more_ctrl) => {
-                                                                ws_sink
-                                                                    .feed(WsMessage::Text(
-                                                                        more_ctrl.into(),
-                                                                    ))
-                                                                    .await?;
-                                                            }
-                                                            Err(_) => break,
-                                                        }
+                                    bulk_opt = ws_bulk_rx.recv() => {
+                                        let Some(json_text) = bulk_opt else {
+                                            channel_closed = true;
+                                            break;
+                                        };
+                                        let send_res = timeout(
+                                            write_timeout_dur,
+                                            async {
+                                                ws_stream
+                                                    .feed(WsMessage::Text(json_text.into()))
+                                                    .await?;
+                                                for _ in 0..WRTC_COLIBRI_WS_DRAIN_MAX_FRAMES {
+                                                    if !ws_ctrl_rx.is_empty() {
+                                                        break;
                                                     }
-                                                    ws_sink.flush().await
-                                                },
-                                            )
-                                            .await;
-                                            if send_res.map_or(true, |r| r.is_err()) {
-                                                warn!("[WRTC WS] Colibri-WS control write failed or timed out");
-                                                break false;
-                                            }
-                                        }
-                                        _ = ws_ping_interval.tick() => {
-                                            let ping_res = timeout(
-                                                write_timeout_dur,
-                                                ws_sink.send(WsMessage::Ping(Vec::new().into())),
-                                            )
-                                            .await;
-                                            if ping_res.map_or(true, |r| r.is_err()) {
-                                                warn!("[WRTC WS] Colibri-WS keepalive ping failed or timed out");
-                                                break false;
-                                            }
-                                        }
-                                        bulk_opt = ws_bulk_rx.recv() => {
-                                            let Some(json_text) = bulk_opt else {
-                                                break true;
-                                            };
-                                            let send_res = timeout(
-                                                write_timeout_dur,
-                                                async {
-                                                    ws_sink
-                                                        .feed(WsMessage::Text(json_text.into()))
-                                                        .await?;
-                                                    for _ in 0..7 {
-                                                        if !ws_ctrl_rx.is_empty()
-                                                            || !ws_pong_rx.is_empty()
-                                                        {
-                                                            break;
+                                                    match ws_bulk_rx.try_recv() {
+                                                        Ok(more_text) => {
+                                                            ws_stream
+                                                                .feed(WsMessage::Text(
+                                                                    more_text.into(),
+                                                                ))
+                                                                .await?;
                                                         }
-                                                        match ws_bulk_rx.try_recv() {
-                                                            Ok(more_text) => {
-                                                                ws_sink
-                                                                    .feed(WsMessage::Text(
-                                                                        more_text.into(),
-                                                                    ))
-                                                                    .await?;
-                                                            }
-                                                            Err(_) => break,
-                                                        }
+                                                        Err(_) => break,
                                                     }
-                                                    ws_sink.flush().await
-                                                },
-                                            )
-                                            .await;
-                                            if send_res.map_or(true, |r| r.is_err()) {
-                                                warn!("[WRTC WS] Colibri-WS bulk write failed or timed out");
-                                                break false;
+                                                }
+                                                ws_stream.flush().await
+                                            },
+                                        )
+                                        .await;
+                                        if send_res.map_or(true, |r| r.is_err()) {
+                                            warn!("[WRTC WS] Colibri-WS bulk write failed or timed out");
+                                            break;
+                                        }
+                                    }
+                                    _ = ws_ping_interval.tick() => {
+                                        let ping_res = timeout(
+                                            write_timeout_dur,
+                                            ws_stream.send(WsMessage::Ping(Vec::new().into())),
+                                        )
+                                        .await;
+                                        if ping_res.map_or(true, |r| r.is_err()) {
+                                            warn!("[WRTC WS] Colibri-WS keepalive ping failed or timed out");
+                                            break;
+                                        }
+                                    }
+                                    _ = probe_check_interval.tick() => {
+                                        let probe_ms = ws_probe_c.load(Ordering::Relaxed);
+                                        if probe_ms > 0 {
+                                            let now_ms = ws_start_instant.elapsed().as_millis() as u64;
+                                            let probe_timeout_ms = WRTC_COLIBRI_WS_PROBE_TIMEOUT_SECS * 1000;
+                                            if now_ms.saturating_sub(probe_ms) >= probe_timeout_ms
+                                                && !dc_open_ws.load(Ordering::Relaxed)
+                                                && !(has_video_flag && is_connected_ws.load(Ordering::Relaxed))
+                                            {
+                                                warn!(
+                                                    "[WRTC WS] Colibri-WS active probe timed out after {}ms without peer response; reconnecting background socket...",
+                                                    now_ms.saturating_sub(probe_ms)
+                                                );
+                                                ws_probe_c.store(0, Ordering::SeqCst);
+                                                break;
                                             }
                                         }
                                     }
-                                }
-                            };
-
-                            let mut channel_closed = false;
-                            tokio::select! {
-                                _ = reader_fut => {}
-                                closed = writer_fut => {
-                                    channel_closed = closed;
+                                    _ = sleep_until(last_inbound_at + colibri_read_timeout) => {
+                                        warn!(
+                                            "[WRTC WS] Colibri-WS read timeout ({:?} without inbound frames); reconnecting background socket...",
+                                            colibri_read_timeout
+                                        );
+                                        break;
+                                    }
                                 }
                             }
 
@@ -2485,7 +2466,6 @@ impl WrtcPeer {
                             is_discovery,
                             is_p2p_sig,
                             is_video_stall,
-                            from_ctrl,
                         ) = tokio::select! {
                             biased;
                             ctrl_opt = ctrl_outgoing_rx.recv() => {
@@ -2508,14 +2488,14 @@ impl WrtcPeer {
                                         let is_video_stall = matches!(msg.msg_payload, WrtcMessage::VideoRxStall { .. });
                                         let msg_to_opt = msg.to.clone();
                                         let Ok(json_str) = serde_json::to_string(&msg) else { continue; };
-                                        (json_str, msg_to_opt, is_batch, is_astp, is_keepalive, is_probe, is_discovery, is_p2p_sig, is_video_stall, true)
+                                        (json_str, msg_to_opt, is_batch, is_astp, is_keepalive, is_probe, is_discovery, is_p2p_sig, is_video_stall)
                                     }
                                     None => break,
                                 }
                             }
                             raw_opt = raw_outgoing_rx.recv() => {
                                 match raw_opt {
-                                    Some(raw) => (raw, None, false, false, false, false, false, false, false, true),
+                                    Some(raw) => (raw, None, false, false, false, false, false, false, false),
                                     None => break,
                                 }
                             }
@@ -2539,7 +2519,7 @@ impl WrtcPeer {
                                         let is_video_stall = matches!(msg.msg_payload, WrtcMessage::VideoRxStall { .. });
                                         let msg_to_opt = msg.to.clone();
                                         let Ok(json_str) = serde_json::to_string(&msg) else { continue; };
-                                        (json_str, msg_to_opt, is_batch, is_astp, is_keepalive, is_probe, is_discovery, is_p2p_sig, is_video_stall, false)
+                                        (json_str, msg_to_opt, is_batch, is_astp, is_keepalive, is_probe, is_discovery, is_p2p_sig, is_video_stall)
                                     }
                                     None => break,
                                 }
@@ -2627,15 +2607,11 @@ impl WrtcPeer {
                                     Ordering::SeqCst,
                                 );
                             }
-                            if from_ctrl || !is_batch {
+                            if !is_batch {
                                 if let Err(e) = ws_ctrl_tx_out.try_send(json_str.clone()) {
                                     match e {
                                         TrySendError::Full(_) => {
-                                            if is_batch {
-                                                trace!("[WRTC WS] Control queue full, priority batch dropped");
-                                            } else {
-                                                warn!("[WRTC WS] Control queue full for control frame, routing to XMPP fallback");
-                                            }
+                                            warn!("[WRTC WS] Control queue full for control frame, routing to XMPP fallback");
                                         }
                                         TrySendError::Closed(_) => {}
                                     }
@@ -3441,19 +3417,6 @@ impl WrtcPeer {
                 .send(msg)
                 .await
                 .map_err(|_| anyhow!("WebRTC DataChannel control channel closed")),
-        }
-    }
-
-    pub async fn send_priority_batch(&self, msg: ColibriMessage) -> AnyhowResult<()> {
-        match self.ctrl_outgoing_tx.try_send(msg) {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(_)) => {
-                trace!("[WRTC] Priority control queue full; dropping priority AstpBatch");
-                Ok(())
-            }
-            Err(TrySendError::Closed(_)) => {
-                Err(anyhow!("WebRTC DataChannel control channel closed"))
-            }
         }
     }
 

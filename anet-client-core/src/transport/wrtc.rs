@@ -21,7 +21,7 @@ use anet_common::transport::{
     unwrap_packet_bytes, wrap_packet_padded, wrap_packet_slice, wrap_packet_slice_with_headroom,
 };
 use anet_common::wrtc::{
-    batcher::{is_priority_ip_packet, unpack_batch, PacketBatcher},
+    batcher::{flush_wrtc_batcher, is_priority_ip_packet, unpack_batch, PacketBatcher},
     colibri::{
         client_tag_from_ip, compute_server_endpoint_suffix_from_b64, verify_beacon,
         ColibriMessage, ReceiverVideoConstraints, WrtcMessage, WrtcMode,
@@ -61,32 +61,6 @@ fn current_timestamp_secs() -> u64 {
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
-}
-
-async fn flush_wrtc_batcher(
-    batcher: &mut PacketBatcher,
-    peer: &WrtcPeer,
-    target_id: &str,
-    force_all: bool,
-) -> Result<()> {
-    while let Some(prio_data) = batcher.flush_priority() {
-        let b64 = BASE64_STANDARD.encode(&prio_data);
-        let msg = ColibriMessage::astp_batch(target_id.to_string(), b64);
-        peer.send_priority_batch(msg).await?;
-    }
-    while if force_all {
-        !batcher.is_empty()
-    } else {
-        batcher.should_flush()
-    } {
-        let Some(batch_data) = batcher.flush() else {
-            break;
-        };
-        let b64 = BASE64_STANDARD.encode(&batch_data);
-        let msg = ColibriMessage::astp_batch(target_id.to_string(), b64);
-        peer.send(msg).await?;
-    }
-    Ok(())
 }
 
 pub struct WrtcTransport {
@@ -1345,19 +1319,6 @@ impl ClientTransport for WrtcTransport {
                             } else if let Ok(Some(next_p)) = frame_reader.try_next_packet() {
                                 packet = next_p;
                             } else {
-                                if batcher.has_priority() {
-                                    if let Err(e) = flush_wrtc_batcher(
-                                        &mut batcher,
-                                        &peer_tx,
-                                        &target_srv_tx,
-                                        false,
-                                    )
-                                    .await
-                                    {
-                                        warn!("[WRTC Client] Peer send priority batch error: {e}");
-                                        return;
-                                    }
-                                }
                                 break;
                             }
                         }

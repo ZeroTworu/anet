@@ -117,19 +117,20 @@ pub const WRTC_PACING_HORIZON_NS: u64 = 3_000_000;
 /// Размеры внутренних очередей и буферов подсистемы WebRTC.
 pub const WRTC_COLIBRI_CHANNEL_CAPACITY: usize = 16384;
 pub const WRTC_VIDEO_CHANNEL_CAPACITY: usize = 32768;
-/// Ограниченная глубина очереди bulk-батчей перед сериализацией (128 * 4 КБ ≈ 512 КБ), чтобы TCP получал своевременный tail-drop.
-pub const WRTC_OUTGOING_BULK_CHANNEL_CAPACITY: usize = 128;
-/// Выделенная очередь управляющих и приоритетных кадров Colibri-WS (никогда не блокируется bulk-трафиком).
+/// Глубина очереди bulk-батчей перед сериализацией в Colibri-WS / DataChannel.
+pub const WRTC_OUTGOING_BULK_CHANNEL_CAPACITY: usize = 4096;
+/// Выделенная очередь управляющих кадров Colibri-WS (никогда не блокируется bulk-трафиком).
 pub const WRTC_WS_CTRL_CHANNEL_CAPACITY: usize = 512;
-/// Ограниченная очередь bulk-батчей Colibri-WS (96 * 4 КБ ≈ 384 КБ полезной нагрузки) против bufferbloat.
-pub const WRTC_WS_BULK_CHANNEL_CAPACITY: usize = 96;
+/// Глубина очереди bulk-батчей Colibri-WS, достаточная для BDP многопоточного TCP без преждевременного tail-drop.
+pub const WRTC_WS_BULK_CHANNEL_CAPACITY: usize = 2048;
 pub const WRTC_P2P_CHANNEL_CAPACITY: usize = 4096;
 pub const WRTC_XMPP_CHANNEL_CAPACITY: usize = 128;
 pub const WRTC_XMPP_RAW_WS_CHANNEL_CAPACITY: usize = 32;
 pub const WRTC_DUPLEX_BUFFER_SIZE: usize = 4 * 1024 * 1024;
 
 /// Параметры микро-батчирования и коалесценции пакетов в WebRTC.
-pub const WRTC_BATCHER_MAX_BYTES: usize = 4096;
+/// 12 КБ — оптимум пропускной способности Colibri-WS на чистом канале (для WARP можно задать 4096 через `ws_batcher_max_bytes` в конфиге).
+pub const WRTC_BATCHER_MAX_BYTES: usize = 12288;
 pub const WRTC_BATCHER_MAX_DELAY_MS: u64 = 2;
 pub const WRTC_VIDEO_BATCH_MAX_PACKETS: usize = 16;
 pub const WRTC_UPLINK_BURST_MAX_PACKETS: usize = 64;
@@ -156,6 +157,15 @@ pub const WRTC_SDP_RENEGOTIATE_TIMEOUT_SECS: u64 = 5;
 pub const WRTC_COLIBRI_WS_READ_TIMEOUT_SECS: u64 = 15;
 /// Таймаут ожидания входящего ответа/трафика по Colibri WebSocket после отправки активного зонда (Ping / ASTP).
 pub const WRTC_COLIBRI_WS_PROBE_TIMEOUT_SECS: u64 = 6;
+/// Интервал keepalive WebSocket Ping в фоновом соединении Colibri-WS (в секундах).
+pub const WRTC_COLIBRI_WS_PING_INTERVAL_SECS: u64 = 10;
+/// Период проверки таймаута активного зонда в фоновом соединении Colibri-WS (в секундах).
+pub const WRTC_COLIBRI_WS_PROBE_CHECK_INTERVAL_SECS: u64 = 1;
+/// Максимум дополнительных кадров, объединяемых в один `flush()` цикла записи Colibri-WS (1 + 15 = 16 кадров).
+pub const WRTC_COLIBRI_WS_DRAIN_MAX_FRAMES: usize = 15;
+/// Параметры TCP Keepalive сокета Colibri-WS (в секундах).
+pub const WRTC_COLIBRI_WS_TCP_KEEPALIVE_TIME_SECS: u64 = 10;
+pub const WRTC_COLIBRI_WS_TCP_KEEPALIVE_INTERVAL_SECS: u64 = 5;
 
 /// Параметры обхода L4 ECMP / LAG Hash Slicing (Fast TCP Ephemeral Port Hopping и Multi-Socket UDP ICE).
 pub const WRTC_TCP_PORT_HOP_ATTEMPTS: usize = 8;

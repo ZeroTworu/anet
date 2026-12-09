@@ -16,7 +16,7 @@ use anet_common::transport::{
     unwrap_packet_bytes, wrap_packet_padded, wrap_packet_slice, wrap_packet_slice_with_headroom,
 };
 use anet_common::wrtc::{
-    batcher::{is_priority_ip_packet, unpack_batch, PacketBatcher},
+    batcher::{flush_wrtc_batcher, is_priority_ip_packet, unpack_batch, PacketBatcher},
     colibri::{
         client_tag_from_ip, compute_server_endpoint_suffix, generate_server_endpoint_id,
         sign_beacon, ColibriMessage, ReceiverVideoConstraints, WrtcMessage, WrtcMode,
@@ -48,36 +48,6 @@ use tokio::time::{interval, sleep, sleep_until, timeout, Instant, MissedTickBeha
 fn endpoint_to_socket_addr(ep: &str) -> SocketAddr {
     let num = u32::from_str_radix(ep, 16).unwrap_or(0);
     SocketAddr::new(IpAddr::V4(Ipv4Addr::from(num)), 0)
-}
-
-async fn flush_wrtc_batcher(
-    batcher: &mut PacketBatcher,
-    peer: &WrtcPeer,
-    target_id: &str,
-    force_all: bool,
-) -> bool {
-    while let Some(prio_data) = batcher.flush_priority() {
-        let b64 = BASE64_STANDARD.encode(&prio_data);
-        let msg = ColibriMessage::astp_batch(target_id.to_string(), b64);
-        if peer.send_priority_batch(msg).await.is_err() {
-            return false;
-        }
-    }
-    while if force_all {
-        !batcher.is_empty()
-    } else {
-        batcher.should_flush()
-    } {
-        let Some(batch_data) = batcher.flush() else {
-            break;
-        };
-        let b64 = BASE64_STANDARD.encode(&batch_data);
-        let msg = ColibriMessage::astp_batch(target_id.to_string(), b64);
-        if peer.send(msg).await.is_err() {
-            return false;
-        }
-    }
-    true
 }
 
 fn extract_sdp_ice_ufrag(sdp: &str) -> Option<String> {
@@ -1444,15 +1414,6 @@ pub async fn run_wrtc_server(
                                                                 } else if let Ok(next_p) = rx_router.try_recv() {
                                                                     packet = next_p;
                                                                 } else {
-                                                                    if batcher.has_priority() {
-                                                                        let _ = flush_wrtc_batcher(
-                                                                            &mut batcher,
-                                                                            &peer_downlink,
-                                                                            &target_client_id,
-                                                                            false,
-                                                                        )
-                                                                        .await;
-                                                                    }
                                                                     break;
                                                                 }
                                                             }
