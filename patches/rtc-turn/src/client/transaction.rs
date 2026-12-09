@@ -19,11 +19,65 @@ const RELIABLE_TRANSACTION_TIMEOUT: Duration = Duration::from_millis(39_500);
 
 pub(crate) enum TransactionType {
     BindingRequest,
+    /// The anonymous Allocate, under the id [`Client::allocate`](crate::client::Client::allocate)
+    /// hands its caller.
     AllocateAttempt,
-    AllocateRequest(TextAttribute),
-    CreatePermissionRequest(RelayedAddr, Option<SocketAddr>),
-    RefreshRequest(RelayedAddr),
-    ChannelBindRequest(RelayedAddr, SocketAddr),
+    /// The authenticated retry after a 401. It is a new transaction under a fresh id (RFC 8489
+    /// §6), so it remembers which allocation it belongs to: `allocation` is the id `allocate()`
+    /// returned, and every event about this request names it, not the id on the wire.
+    AllocateRequest {
+        nonce: TextAttribute,
+        allocation: TransactionId,
+    },
+    CreatePermissionRequest(RelayedAddr, Option<SocketAddr>, StaleNonceRetry),
+    /// The allocation, and the lifetime the request asked for: zero when it is a `close()`.
+    RefreshRequest(RelayedAddr, Duration, StaleNonceRetry),
+    ChannelBindRequest(RelayedAddr, SocketAddr, StaleNonceRetry),
+}
+
+/// What a request sent again after a 438 (Stale Nonce) carries over from the first one.
+///
+/// RFC 8489 §9.2.5 has the client retry a request rejected with 438 using the nonce in the
+/// rejection. The retry is a new transaction with a new id, but it is still the request the
+/// caller made: anything reported about it names `first_id`, the id the caller was handed.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StaleNonceRetry {
+    pub(crate) first_id: TransactionId,
+    /// How many times this request has already been rejected with 438.
+    pub(crate) rejections: u16,
+}
+
+impl StaleNonceRetry {
+    /// A request on its first attempt, sent under `id`.
+    pub(crate) fn first(id: TransactionId) -> Self {
+        Self {
+            first_id: id,
+            rejections: 0,
+        }
+    }
+
+    /// The same request, sent again after one more 438.
+    pub(crate) fn rejected(self) -> Self {
+        Self {
+            first_id: self.first_id,
+            rejections: self.rejections + 1,
+        }
+    }
+}
+
+impl TransactionType {
+    /// The method of the request, which its response has to have too.
+    pub(crate) fn method(&self) -> Method {
+        match self {
+            TransactionType::BindingRequest => METHOD_BINDING,
+            TransactionType::AllocateAttempt | TransactionType::AllocateRequest { .. } => {
+                METHOD_ALLOCATE
+            }
+            TransactionType::CreatePermissionRequest(..) => METHOD_CREATE_PERMISSION,
+            TransactionType::RefreshRequest(..) => METHOD_REFRESH,
+            TransactionType::ChannelBindRequest(..) => METHOD_CHANNEL_BIND,
+        }
+    }
 }
 
 // TransactionConfig is a set of config params used by NewTransaction
@@ -37,6 +91,8 @@ pub(crate) struct TransactionConfig {
     pub(crate) peer_addr: SocketAddr,
     pub(crate) transport_protocol: TransportProtocol,
     pub(crate) interval: u64,
+    /// The key the request was signed with, if it was.
+    pub(crate) integrity_key: Option<Vec<u8>>,
 }
 
 // Transaction represents a transaction
@@ -51,6 +107,9 @@ pub(crate) struct Transaction {
     pub(crate) interval: u64,
     pub(crate) timeout: Instant,
     pub(crate) transmits: VecDeque<TransportMessage<BytesMut>>,
+    /// The key the request was signed with, if it was. Kept for each request, as the credentials
+    /// may be replaced before it is answered.
+    pub(crate) integrity_key: Option<Vec<u8>>,
 }
 
 impl Transaction {
@@ -71,6 +130,7 @@ impl Transaction {
                 config.now.add(Duration::from_millis(config.interval))
             },
             transmits: VecDeque::new(),
+            integrity_key: config.integrity_key,
         }
     }
 
@@ -141,6 +201,12 @@ fn is_reliable(transport_protocol: TransportProtocol) -> bool {
     transport_protocol != TransportProtocol::UDP
 }
 
+/// Whether two transport addresses are the same, also if one is an IPv4-mapped IPv6 address, as a
+/// dual-stack socket reports it.
+pub(crate) fn same_addr(a: SocketAddr, b: SocketAddr) -> bool {
+    a.port() == b.port() && a.ip().to_canonical() == b.ip().to_canonical()
+}
+
 // TransactionMap is a thread-safe transaction map
 #[derive(Default)]
 pub(crate) struct TransactionMap {
@@ -181,8 +247,19 @@ impl TransactionMap {
         }
 
         for key in keys {
-            self.tr_map.remove(&key);
-            self.events.push_back(Event::TransactionTimeout(key));
+            let exhausted = self.tr_map.remove(&key);
+            // Where the request on the wire and the one its caller knows have different ids:
+            // the authenticated Allocate retry, and a request sent again after a 438 (Stale Nonce).
+            let timed_out = match exhausted.as_ref().map(|tr| &tr.transaction_type) {
+                Some(TransactionType::AllocateRequest { allocation, .. }) => *allocation,
+                Some(
+                    TransactionType::CreatePermissionRequest(_, _, retry)
+                    | TransactionType::RefreshRequest(_, _, retry)
+                    | TransactionType::ChannelBindRequest(_, _, retry),
+                ) => retry.first_id,
+                _ => key,
+            };
+            self.events.push_back(Event::TransactionTimeout(timed_out));
         }
     }
 
@@ -208,6 +285,11 @@ impl TransactionMap {
     // Find looks up a transaction by its key
     pub(crate) fn find(&self, tid: &TransactionId) -> Option<&Transaction> {
         self.tr_map.get(tid)
+    }
+
+    /// Whether a request to `addr` is waiting for its response.
+    pub(crate) fn is_waiting_for(&self, addr: SocketAddr) -> bool {
+        self.tr_map.values().any(|tr| same_addr(tr.peer_addr, addr))
     }
 
     pub(crate) fn get(&mut self, tid: &TransactionId) -> Option<&mut Transaction> {
