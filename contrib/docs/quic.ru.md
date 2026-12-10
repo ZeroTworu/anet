@@ -1,6 +1,6 @@
 # Архитектура и спецификация транспорта `quic` (ASTP over Obfuscated QUIC)
 
-> Актуально на @2c53562
+> Актуально на @8c831ed
 
 ---
 
@@ -24,7 +24,7 @@
    * Внешний заголовок `RTP+VP8` (`raw[0..15]`) в `rtp_vp8` (и маркер режима `[1]` в `xor`) привязывается через AEAD AAD — подмена хотя бы 1 бита заголовка немедленно ломает проверку подлинности.
 4. **Поддержка UDP-фрагментации хендшейка (`DatagramReassembler`):** Первые пакеты рукопожатия (до появления сессионного ключа) могут дробиться клиентом на $N$ независимых UDP-фрагментов со случайными точками разреза и задержками (`[stealth] frag_enabled = true`; для `rtp_vp8` гарантируется нелинейный разброс `4..35 мс` между DTLS-записями) и собираться на сервере даже при перестановке датаграмм.
 5. **Zero-Copy дешифрация на месте (`unwrap_masked_datagram_in_place` / `unwrap_packet_in_place`):** Приём пакетов в `AnetUdpSocket` и `MultiKeyAnetUdpSocket` выполняется в стековом буфере без промежуточных аллокаций кучи, после чего чистый QUIC-пакет передаётся напрямую в слайс `IoSliceMut` движка `quinn`.
-6. **Адаптивный расчёт окон BDP, динамический MTU с резервом под случайный паддинг и BBR/Cubic:** Модуль `anet-common/src/quic_settings.rs` вычисляет окна управления потоком по формуле $\text{BDP} \times 2.5$, вычитает из `PADDING_MTU = 1450` оверхед выбранной маски (`+38` / `+49` Б) и резерв под анти-фингерпринт паддинг (`0` / `+48` Б), синхронизируя потолок Downlink с сервером через RFC 9000 `max_udp_payload_size`.
+6. **Адаптивный расчёт окон BDP, динамический MTU с учётом `[stealth]` и BBR/Cubic:** Модуль `anet-common/src/quic_settings.rs` вычисляет окна управления потоком по формуле $\text{BDP} \times 2.5$, вычитает из `PADDING_MTU = 1450` оверхед выбранной маски (`+38` / `+49` Б) и динамический резерв `pad_headroom` из `[stealth].padding_step` (`0 Б` при `"0"` / `"64"`, либо `min(max, 48)` при диапазоне `"X..Y"`), синхронизируя потолок Downlink с сервером через RFC 9000 `max_udp_payload_size`.
 7. **Несвязываемый Port Hopping и бесшовный NAT Rebinding:** При ротации `src_port` (и опционального `dst_port` через DNAT) `AnetUdpSocket` держит старый сокет в 10-секундном drain-окне, а в режиме `rtp_vp8` дополнительно переходит на следующую эпоху `hop_epoch`: вычисляет новый `SSRC = derive_hop_ssrc(hop_epoch)`, сбрасывает `RTP SeqNum`/`Timestamp`/`PictureID` в свежие случайные значения и отправляет чистый 28-байтный RFC 5389 `STUN Binding Request` (0 байт сессии). Сервер предрегистрирует окно `SSRC_HOP_LOOKAHEAD = 8` будущих эпох (`clients_by_ssrc`), сохраняет предыдущую эпоху в grace-окне и бесшовно мигрирует сессию без разрыва QUIC и TUN.
 
 ---
@@ -107,7 +107,7 @@
      ```text
      [0x16 (Handshake)] [0xFE 0xFD (DTLS 1.2)] [Epoch: u16 BE] [Seq: u48 BE] [Len: u16 BE] [ASTP Frag...]
      ```
-     * Между фрагментами DTLS-хендшейка гарантируется нелинейный разброс задержек **`4..=35 мс`** (даже если глобальный `max_jitter_ns` меньше `4 мс`), исключая роботизированные интервалы ~1 мс.
+     * Между фрагментами DTLS-хендшейка гарантируется нелинейный разброс задержек **`4..=35 мс`** (даже если глобальный `jitter_ns` меньше `4 мс`), исключая роботизированные интервалы ~1 мс.
      * Сервер распознаёт префикс `0x16 0xfe 0xfd`, снимает 13-байтный заголовок, запоминает `HandshakeWireMode::DtlsHandshake { epoch, next_seq }` вместе с `DatagramReassembler` (`DashMap<SocketAddr, (Instant, DatagramReassembler, HandshakeWireMode)>`, таймаут `QUIC_REASSEMBLY_TIMEOUT = 5s`).
      * Воркер `serve_udp_auth_layer` отправляет ответы Phase II и Phase IV (а также ответы `TransportProbeResponse`) через `wire_mode.wrap_response(&resp)` в таком же формате DTLS 1.2 Handshake Record (или `Plain` для `none`/`xor`).
 
@@ -137,11 +137,11 @@
 
 Настройка задаётся **исключительно на клиенте** (`[quic_transport] udp_mask = "..."`, `[[servers]] udp_mask = "..."` или query-параметр `dsn`: `quic://host:port?mask=rtp_vp8`). Сервер автоматически определяет режим по первым пакетам клиента и отвечает тем же форматом.
 
-| Режим `udp_mask` | Оверхед конверта | Резерв паддинга | `envelope_limit` (MTU 1450) | Что видит DPI / ТСПУ на проводе | Когда выбирать |
+| Режим `udp_mask` | Оверхед конверта | `envelope_limit` (`padding="0"` / `"64"`) | `envelope_limit` (`padding="0..96"`) | Что видит DPI / ТСПУ на проводе | Когда выбирать |
 | :--- | :---: | :---: | :---: | :--- | :--- |
-| **`none`** | **+38 Б** | `0 Б` | `1412 Б` | Классический ASTP: открытые `[nonce_prefix(4B), 80/00 00 00 00, seq(4B)]` + шифротекст + Poly1305 tag. | Старые серверы, прямые/доверенные каналы без ТСПУ, максимальный MTU. **Под ТСПУ триггерит полисер.** |
-| **`xor`** | **+38 Б** | `+48 Б` | `1364 Б` | **0 статических байт на проводе.** Все 12 байт `nonce` (`nonce_prefix` + `seq`) маскируются через keyed ChaCha20-Poly1305 PRF от 16-байтного тега (`hp_key`). AAD = `[1]`. Анти-фингерпринт паддинг `0..=96 Б` размывает размерные пики (ACK, PATH_CHALLENGE, bulk). | Нужен «чистый криптошум» без имитации конкретного протокола и без единой константы в заголовке. Пробивает все статистические и байтовые сигнатуры, но **не попадает в белые списки ВКС**. |
-| **`rtp_vp8`** *(рекомендуемый)* | **+49 Б** *(+11 Б к ASTP)* | `+48 Б` | `1353 Б` | **Каноничный профиль WebRTC/ВКС:**<br>1. `1..3` чистых RFC 5389 `STUN Binding` (`28 Б` / `40 Б` с CRC-32 `FINGERPRINT`).<br>2. ASTP-хендшейк в записях `DTLS 1.2 Handshake` (`0x16 0xfe 0xfd`, паузы `4..35 мс`).<br>3. Data Plane: покадровый **RTP v2** (`PT=96`, честные `M`/`S`-биты, общий `Timestamp` и `PictureID` на кадр, шаг ~3000 тиков ±180 @ 30 fps, ротируемый `hop_ssrc`) + 3-байтный **VP8 Descriptor** + keyed HP-маскинг `seq` (`[15..23]`, **без** дублирующегося `nonce_prefix`) + AAD на `[0..15]` + случайный паддинг `0..=96 Б`.<br>4. Мультиплексированный **`RTCP SR/RR`** (`PT=200/201` + опц. SDES CNAME, `28..76 Б` каждые `2..5 с`, `rtcp-mux`). | **Основной режим против ТСПУ и поведенческого DPI.** Поток с первого пакета и при каждом Port Hop выглядит как реальный WebRTC-видеозвонок (STUN $\to$ DTLS $\to$ RTP/VP8 + RTCP). |
+| **`none`** | **+38 Б** | `1412 Б` | `1364 Б` | Классический ASTP: открытые `[nonce_prefix(4B), 80/00 00 00 00, seq(4B)]` + шифротекст + Poly1305 tag. | Старые серверы, прямые/доверенные каналы без ТСПУ, максимальный MTU. **Под ТСПУ триггерит полисер.** |
+| **`xor`** | **+38 Б** | `1412 Б` | `1364 Б` | **0 статических байт на проводе.** Все 12 байт `nonce` (`nonce_prefix` + `seq`) маскируются через keyed ChaCha20-Poly1305 PRF от 16-байтного тега (`hp_key`). AAD = `[1]`. Паддинг управляется строго `[stealth].padding_step` (`"0"`, `"64"` или диапазон `"0..96"`). | Нужен «чистый криптошум» без имитации конкретного протокола и без единой константы в заголовке. Пробивает все статистические и байтовые сигнатуры, но **не попадает в белые списки ВКС**. |
+| **`rtp_vp8`** *(рекомендуемый)* | **+49 Б** *(+11 Б к ASTP)* | `1401 Б` | `1353 Б` | **Каноничный профиль WebRTC/ВКС:**<br>1. `1..3` чистых RFC 5389 `STUN Binding` (`28 Б` / `40 Б` с CRC-32 `FINGERPRINT`).<br>2. ASTP-хендшейк в записях `DTLS 1.2 Handshake` (`0x16 0xfe 0xfd`, паузы `4..35 мс`).<br>3. Data Plane: покадровый **RTP v2** (`PT=96`, честные `M`/`S`-биты, общий `Timestamp` и `PictureID` на кадр, шаг ~3000 тиков ±180 @ 30 fps, ротируемый `hop_ssrc`) + 3-байтный **VP8 Descriptor** + keyed HP-маскинг `seq` (`[15..23]`, **без** дублирующегося `nonce_prefix`) + AAD на `[0..15]` + паддинг из `[stealth].padding_step`.<br>4. Мультиплексированный **`RTCP SR/RR`** (`PT=200/201` + опц. SDES CNAME, `28..56 Б` каждые `2..5 с`, `rtcp-mux`). | **Основной режим против ТСПУ и поведенческого DPI.** Поток с первого пакета и при каждом Port Hop выглядит как реальный WebRTC-видеозвонок (STUN $\to$ DTLS $\to$ RTP/VP8 + RTCP). |
 
 #### Wire-формат `xor` (+38 Б) и `rtp_vp8` (+49 Б)
 
@@ -173,9 +173,11 @@
    * Мелкие управляющие/ACK пакеты (`payload_len < 400` Б) оформляются как одиночные кадры (`S=1`, `M=1`).
    * Крупные bulk-пакеты объединяются в логические видеокадры из `2..=9` пакетов (либо новый кадр при паузе `> 18 мс`): `S=1` (`0x90`) только на первом пакете, `S=0` (`0x80`) на продолжениях, `M=1` (`0xE0`) только на последнем пакете кадра; `Timestamp` и `PictureID` идентичны внутри всего кадра.
    * Каждые `2..5` с (со случайным джиттером) на обоих направлениях (`AnetUdpSocket::try_send` и `MultiKeyAnetUdpSocket::try_send`) поверх активного RTP-сокета подмешивается валидный пакет **`RTCP Sender Report` (`PT=200`, 28 Б)** или **`RTCP Receiver Report` (`PT=201`, 32 Б)** с 50% вероятностью составного блока **`SDES CNAME` (`PT=202`, +24 Б)** — итоговая длина `28..56` Б, полная совместимость с RFC 5761 `rtcp-mux`.
-3. **Анти-фингерпринт паддинг длин (`compute_obfuscated_padding`):**
-   * Для `none` сохраняется классическое выравнивание по `padding_step` (с защитой от превышения `PADDING_MTU = 1450`).
-   * Для `xor` и `rtp_vp8` к каждому пакету добавляется равномерно-случайный паддинг **`0..=min(96, PADDING_MTU - base_wire_len)`** байт, размывающий характерные пики длин управляющих пакетов (ACK, `PATH_CHALLENGE`, хвосты bulk-пачек). Зарезервированный `RANDOM_PAD_MTU_HEADROOM = 48 Б` гарантирует случайный разброс даже на полноразмерных bulk-пакетах без IP-фрагментации.
+3. **Управляемый паддинг длин (`PaddingSpec` + `compute_obfuscated_padding`):**
+   * QUIC **строго** подчиняется `[stealth].padding_step` (алиас `padding`) во всех режимах (`none`, `xor`, `rtp_vp8`) — никакого скрытого хардкода паддинга нет:
+     * `"0"` / `0` (`PaddingSpec::Disabled`): паддинг = `0 Б`, резерв MTU `pad_headroom = 0 Б` (`1401 Б` для `rtp_vp8`, `1412 Б` для `xor`/`none` — например, серверный `mtu = 1370` работает без урезания).
+     * `"X..Y"` (например `"0..96"`, `PaddingSpec::Range`): к каждому пакету добавляется случайный анти-фингерпринт паддинг в `[X..=min(Y, PADDING_MTU - base_wire_len)]` Б, а QUIC автоматически резервирует `pad_headroom = min(Y, 48)` Б под разброс длин даже на полноразмерных bulk-пакетах.
+     * `"N"` / `N` (например `"64"`, `PaddingSpec::Step`): классическое выравнивание до кратного `N` Б с защитой от превышения `PADDING_MTU = 1450` и `pad_headroom = 0 Б`.
 4. **Порядок демультиплексирования на сервере (`MultiKeyAnetUdpSocket::poll_recv`):**
    1. **RTCP (`is_rtcp_packet`, `V=2`, `PT=200..=204`):** обновляет `touch_client` для известного `remote_addr` и отбрасывается до дешифрации.
    2. **RTP VP8 (`is_rtp_vp8_datagram`, длина $\ge 49$ Б, `V=2`, `PT=96`):** $O(1)$ поиск `ssrc = raw[8..12]` в `clients_by_ssrc` $\to$ расшифровка в режиме `UdpMask::RtpVp8` (с проверкой AAD `[0..15]`) $\to$ фиксация `detected_udp_mask = RtpVp8`, вызов `advance_client_hop_epoch(&client_info, hop_epoch)` (обновляет Downlink `active_ssrc`, сбрасывает Downlink `rtp_clock` и двигает окно lookahead) и `update_client_addr`.
@@ -216,7 +218,7 @@
   ```
 * **Критерии корректности:**
   * **Первые 12 байт (`udp[8:12]`) полностью случайны в каждом пакете** — нет ни константного `nonce_prefix`, ни нулей счётчика, ни корреляции с сырым `tag[0..8]`.
-  * Размеры одинаковых управляющих пакетов имеют случайный разброс (до `+96 Б`), максимальный размер UDP payload $\le 1450$ Б (`max_mtu` зажат до `1364 Б`).
+  * При `padding_step = "0..96"` размеры одинаковых управляющих пакетов имеют случайный разброс (до `+96 Б`), максимальный размер UDP payload $\le 1450$ Б (`max_mtu` зажат до `1412 Б` при `"0"` или `1364 Б` при `"0..96"`).
   * **Негативный тест (НЕ должно поймать ни одного пакета Data Plane):**
     ```bash
     sudo tcpdump -nn -i any -c 5 "udp port <PORT> and (udp[12:4] == 0x80000000 or udp[12:4] == 0x00000000)"
@@ -246,7 +248,7 @@
     * `udp[16:4]` = `hop_ssrc` (константа в пределах эпохи, **НЕ** повторяется после заголовка VP8!).
     * `udp[20:3]` = **`9080 <pic_id>`** (`S=1`) на первом пакете кадра и **`8080 <pic_id>`** (`S=0`) на продолжениях кадра с тем же `pic_id`.
     * `udp[23:8]` = случайный `masked_seq` (keyed HP, никаких `nonce_prefix` и нулей).
-    * Максимальный размер UDP payload $\le 1450$ Б (`max_mtu` зажат до `1353 Б`), IP-фрагментов нет.
+    * Максимальный размер UDP payload $\le 1450$ Б (`max_mtu` зажат до `1401 Б` при `padding_step = "0"` или до `1353 Б` при `padding_step = "0..96"`), IP-фрагментов нет.
 * **Шаг D — проверить фоновый `RTCP SR/RR` (`rtcp-mux`):**
   ```bash
   sudo tcpdump -nn -i any -X -c 6 "udp port <PORT> and udp[8] & 0xc0 == 0x80 and udp[9] >= 200 and udp[9] <= 204"
@@ -302,13 +304,16 @@ config.enable_segmentation_offload(false);
 ```
 **Причина:** Каждый UDP-пакет шифруется в `AnetUdpSocket::try_send` со своим уникальным `sequence` (nonce), AAD и тегом Poly1305. Если бы `quinn` склеивал несколько QUIC-пакетов в один GSO супер-сегмент, криптографический адаптер зашифровал бы их как единую датаграмму, нарушив границы пакетов при расшифровке.
 
-### 4.3. Согласование MTU и PMTUD с учётом `udp_mask` и резерва паддинга
-Чтобы зашифрованный конверт (`+38` Б для `none`/`xor`, `+49` Б для `rtp_vp8`) вместе со случайным анти-фингерпринт паддингом гарантированно помещался в `PADDING_MTU = 1450` без IP-фрагментации:
-* Верхний потолок для QUIC (`envelope_limit`) рассчитывается динамически от выбранного `udp_mask`:
-  $$\text{envelope\_limit} = 1450 - \text{udp\_mask.total\_overhead()} - \text{udp\_mask.mtu\_padding\_headroom()} \in \{1412,\; 1364,\; 1353\}\text{ байт}$$
+### 4.3. Согласование MTU и PMTUD с учётом `udp_mask` и `[stealth]`
+Чтобы зашифрованный конверт (`+38` Б для `none`/`xor`, `+49` Б для `rtp_vp8`) вместе с настроенным в `[stealth]` паддингом гарантированно помещался в `PADDING_MTU = 1450` без IP-фрагментации:
+* Верхний потолок для QUIC (`envelope_limit`) рассчитывается динамически от `udp_mask` и `padding_spec = stealth.padding_spec()`:
+  $$\text{pad\_headroom} = \begin{cases} 0, & \text{если } \texttt{padding\_step} = \texttt{"0"} \text{ или шаг } \texttt{"N"} \\ \min(Y,\; 48), & \text{если задан диапазон } \texttt{"X..Y"} \end{cases}$$
+  $$\text{envelope\_limit} = 1450 - \text{udp\_mask.total\_overhead()} - \text{pad\_headroom}$$
+  * При `padding_step = "0"` (или `"64"`): `1412 Б` (`none`/`xor`), **`1401 Б`** (`rtp_vp8`).
+  * При `padding_step = "0..96"`: `1364 Б` (`none`/`xor`), **`1353 Б`** (`rtp_vp8`).
 * `initial_mtu = mtu.min(envelope_limit).max(1200)`.
 * Верхняя граница Path MTU Discovery (`MtuDiscoveryConfig::upper_bound`) ограничивается `cfg.max_mtu.min(envelope_limit).max(initial_mtu)`.
-* На клиенте `EndpointConfig::max_udp_payload_size(envelope_limit)` передаётся серверу в QUIC Transport Parameters (RFC 9000), поэтому сервер автоматически ограничивает размер Downlink-пакетов под маску каждого конкретного клиента без изменения `server.toml`.
+* На клиенте `EndpointConfig::max_udp_payload_size(envelope_limit)` передаётся серверу в QUIC Transport Parameters (RFC 9000), поэтому сервер автоматически ограничивает размер Downlink-пакетов под маску и `[stealth]` каждого конкретного клиента без изменения `server.toml`.
 
 ### 4.4. Защита от вымывания NAT на клиенте
 В `anet-client-core/src/transport/quic.rs` клиент задаёт дефолты таймаутов перед сборкой `TransportConfig`, если пользователь не переопределил их явно:
@@ -347,9 +352,9 @@ config.enable_segmentation_offload(false);
 
 ### 5.1. Пакетная запись в стрим (`COALESCE_BUDGET_BYTES = 64 КБ`)
 Как на клиенте (`client.rs`), так и на сервере (`bridge_with_jitter` в `anet-common/src/jitter.rs`):
-* При отсутствии искусственного джиттера (`max_jitter_ns <= min_jitter_ns`) воркер отправки вычитывает первый пакет из канала `rx.recv().await`, а затем в неблокирующем цикле `rx.try_recv()` добирает все ожидающие в очереди IP-пакеты в единый буфер `BytesMut` вплоть до бюджета **`COALESCE_BUDGET_BYTES = 65 536` байт** через `frame_packet_into(&mut buf, &packet)`.
+* При отсутствии искусственного джиттера (`!stealth.is_jitter_enabled()`, т.е. `jitter_ns = "0"` и `max_jitter_ns == 0`) воркер отправки вычитывает первый пакет из канала `rx.recv().await`, а затем в неблокирующем цикле `rx.try_recv()` добирает все ожидающие в очереди IP-пакеты в единый буфер `BytesMut` вплоть до бюджета **`COALESCE_BUDGET_BYTES = 65 536` байт** через `frame_packet_into(&mut buf, &packet)`.
 * Весь накопленный батч записывается в `SendStream` одним вызовом `stream.write_all(&buf).await` без принудительного `flush()`, позволяя `quinn` максимально плотно упаковывать QUIC STREAM-фреймы в UDP-датаграммы.
-* Если джиттер включён (`max_jitter_ns > min_jitter_ns`), каждый пакет ставится в очередь задержки `FuturesUnordered` (до `MAX_PENDING_JITTER_PACKETS = 256` пакетов в полёте) на случайное время $\text{delay} \in [\text{min\_jitter\_ns}, \text{max\_jitter\_ns}]$.
+* Если джиттер включён (`jitter_ns = "X..Y"`, алиас `jitter`, или legacy `min_jitter_ns` / `max_jitter_ns`), каждый пакет ставится в очередь задержки `FuturesUnordered` (до `MAX_PENDING_JITTER_PACKETS = 256` пакетов в полёте) на случайное время $\text{delay} \in [\text{min\_ns}, \text{max\_ns}]$.
 
 ### 5.2. Неблокирующий Backpressure, лимит конкурентных рукопожатий и вытеснение старых `writer_task` (`servers/quic.rs`)
 1. **Ограничение числа параллельных рукопожатий (`QUIC_HANDSHAKE_CONCURRENCY_LIMIT = 128`):**
@@ -386,14 +391,14 @@ algorithm = "bbr"                   # "bbr" (по умолчанию) или "cu
 expected_rtt_ms = 60
 bandwidth_down_mbps = 200
 bandwidth_up_mbps = 100
-max_mtu = 1400                      # Автоматически зажимается до 1412 / 1364 / 1353 Б под выбранный udp_mask
+max_mtu = 1400                      # Зажимается до 1412 / 1401 Б (padding="0") или 1364 / 1353 Б (padding="0..96")
 keep_alive_interval_seconds = 7     # По умолчанию на клиенте 7 сек (защита от NAT timeout)
 idle_timeout_seconds = 60
 
 # Режим маскировки UDP-заголовка (настраивается только на клиенте, сервер определяет автоматически):
-#   "none"    — классический ASTP без маскировки (+38 Б, max MTU 1412 Б; для прямых каналов)
-#   "xor"     — keyed Header Protection всех 12 байт nonce (0 статических байт) + случайный паддинг (+38 Б, max MTU 1364 Б)
-#   "rtp_vp8" — [рекомендуемый] STUN FINGERPRINT -> DTLS 1.2 Handshake -> покадровый RTP/VP8 + RTCP SR/RR (+49 Б, max MTU 1353 Б)
+#   "none"    — классический ASTP без маскировки (+38 Б, max MTU 1412 Б / 1364 Б с "0..96")
+#   "xor"     — keyed Header Protection всех 12 байт nonce (0 статических байт; +38 Б, max MTU 1412 Б / 1364 Б)
+#   "rtp_vp8" — [рекомендуемый] STUN FINGERPRINT -> DTLS 1.2 Handshake -> покадровый RTP/VP8 + RTCP SR/RR (+49 Б, max MTU 1401 Б / 1353 Б)
 udp_mask = "rtp_vp8"
 
 # Принудительная ротация UDP 5-tuple (Port Hopping):
@@ -401,9 +406,8 @@ port_hop_interval = "120..300"      # Интервал смены клиентс
 port_hop_ports = ""                 # Опциональный диапазон dst_port сервера (рек. "20000..30000" при DNAT)
 
 [stealth]
-padding_step = 64                   # Выравнивание размера UDP-датаграмм в none (в xor/rtp_vp8 используется рандомный паддинг 0..96 Б)
-min_jitter_ns = 0
-max_jitter_ns = 0
+padding_step = "0"                  # "0" (выкл.) | "0..96" (случайный диапазон против DPI) | "64" (шаг; алиас `padding`)
+jitter_ns = "0"                     # "0" (выкл.) | "1000000..5000000" (1..5 ms; алиас `jitter`; legacy min/max_jitter_ns поддержаны)
 frag_enabled = false                # ASTP-фрагментация UDP-датаграмм хендшейка (Phase I / Phase III)
 frag_chunks = "2..4"                # Диапазон числа чанков в стиле Xcore (приоритет над min/max)
 frag_min_chunks = 2
@@ -439,9 +443,8 @@ keep_alive_interval_seconds = 20
 idle_timeout_seconds = 3600
 
 [stealth]
-padding_step = 64
-min_jitter_ns = 0
-max_jitter_ns = 0
+padding_step = "0"                  # "0" (выкл.) | "0..96" (случайный диапазон) | "64" (шаг выравнивания; алиас `padding`)
+jitter_ns = "0"                     # "0" (выкл.) | "1000000..5000000" (алиас `jitter`; legacy min/max_jitter_ns поддержаны)
 ```
 
 > **Примечания:**
