@@ -1,4 +1,4 @@
-> Актуально на @743a336
+> Актуально на @df620a0
 
 ## 1. Введение и модель угроз ТСПУ (`tspu-detect.svg`)
 
@@ -33,9 +33,10 @@
 | **`randomized`** | **Всегда Да** | **Всегда Да (`true`)** | Валидные пресеты (`29-23-24` или `29-23-24-25`, **строго `P-256` перед `P-384`**) | OCSP + SCT | Валидные браузерные матрицы под текущую ОС (без Safari на Linux/Win) | Синхронизируется с выбранным шаблоном браузера для текущей сессии |
 | **`auto`** *(по умолчанию)* | Авто | Авто | Авто (под текущую ОС компиляции) | Авто | На Linux/Windows/Android приоритет `Chrome`; на iOS — `Safari`; на macOS — `Chrome`/`Safari` | Намертво привязывает L4 к L7 и исключает конфликт ОС |
 
-### Разделение ALPN для HTTP/2 и WebSocket
-* **`BrowserProfile::build_reqwest_builder`** (`build_ssl_connector_with_config`): всегда анонсирует в ALPN оба протокола `h2` и `http/1.1` (`b"\x02h2\x08http/1.1"`). Префикс JA4 имеет вид `t13d...h2`.
-* **`BrowserProfile::connect_ws_tls`** (`build_ws_ssl_connector_with_config`): для всех WebSocket-соединений (`websocket.rs`, `xmpp.rs`, `peer.rs` Colibri-WS) и потокового `turns_proxy.rs` анонсирует в ALPN строго `http/1.1` (`b"\x08http/1.1"`). Префикс JA4 имеет вид `t13d...h1`.
+### Разделение ALPN для HTTP/2, WSS (RFC 8441) и WebSocket HTTP/1.1
+* **`BrowserProfile::build_reqwest_builder`** (`build_ssl_connector_with_config`): анонсирует в ALPN `h2` и `http/1.1` (`b"\x02h2\x08http/1.1"`), включает `ech_grease` (`0xfe0d`), `alps_h2` (`0x44cd`) и `cert_compression` (`0x001b`) согласно активному профилю. Префикс JA4 имеет вид `t13d...h2`.
+* **`BrowserProfile::connect_h2_ws_tls`** (`connect_h2_ws_tls_with_config`): используется в `WSS`-транспорте (`websocket.rs`) по умолчанию для `wss://` — анонсирует `["h2", "http/1.1"]` + `ech_grease` + `alps_h2` и открывает WebSocket через **RFC 8441 Extended CONNECT (`:protocol=websocket`)** (убирая аномальный `ALPN: http/1.1` при работе через Cloudflare/CDN). Если сервер выбирает `http/1.1` — поток переиспользуется без лишнего RTT; если сервер поддерживает `h2`, но не поддерживает RFC 8441 (например, Nginx), клиент кеширует фоллбэк на `connect_ws_tls` на текущую сессию.
+* **`BrowserProfile::connect_ws_tls`** (`build_ws_ssl_connector_with_config`): используется для HTTP/1.1 Upgrade-фоллбэка `websocket.rs`, WebRTC signaling (`xmpp.rs`, `peer.rs` Colibri-WS) и потокового `turns_proxy.rs` — анонсирует в ALPN строго `http/1.1` (`b"\x08http/1.1"`). Префикс JA4 имеет вид `t13d...h1`.
 
 ---
 
@@ -204,11 +205,12 @@ openssl s_client -connect example.com:443 -servername example.com </dev/null 2>/
 1. **Проблема:**
    * Без FFI-вызовов `boring_sys` в `ClientHello` отсутствуют три ключевых браузерных расширения: `encrypted_client_hello` GREASE (`0xfe0d`), `compress_certificate` (`0x001b`, RFC 8879 — Brotli у Chrome, Zlib у Safari, Zlib+Brotli у Firefox) и `application_settings` / ALPS (`0x4469` для `h2` у Chrome).
    * В `patches/reqwest-boring/src/boring_tls.rs` метод `Config::preconfigured` (используемый при вызове `.tls_built_in_boring_connector`) не инициализирует `SessionCache` (из-за чего при повторных соединениях к тому же хосту не отправляется `pre_shared_key` `0x0029`) и жёстко ставит `verify_hostname: true` даже при `SslVerifyMode::NONE` (ломая `verify_peer = false` и IP-подключения).
-2. **Реализация в `anet-common/src/boring_tls.rs` и `patches/reqwest-boring/src/boring_tls.rs`:**
-   * Через `boring_sys` активированы:
-     * `SSL_set_enable_ech_grease(ssl, 1)` для профилей `Chrome`, `Firefox` и `Randomized`;
-     * `SSL_CTX_add_cert_compression_alg` с распаковкой Brotli (`2`, через крейт `brotli`) и Zlib (`1`, через крейт `flate2`);
-     * `SSL_add_application_settings` (`h2`) для HTTP/2 коннектора профиля `Chrome`.
+2. **Реализация в `anet-common/src/boring_tls.rs`, `anet-common/src/http_help.rs` и `patches/reqwest-boring` (актуально на `@df620a0`):**
+   * Реально подключены и управляются из `[[browser_profiles]]`:
+     * `ech_grease` (`0xfe0d`) через `ConnectConfiguration::set_enable_ech_grease(true)` — по умолчанию включён в `Chrome`, `Firefox`, `Randomized` и выключен в `Safari`;
+     * `alps_h2` (`0x44cd`, новый кодпоинт ALPS в BoringSSL 5.6) через `boring_sys::SSL_add_application_settings(..., b"h2", 2, b"", 0)` — по умолчанию включён в `Chrome` при наличии `h2` в ALPN (пробрасывается через `.tls_ech_grease()` / `.tls_alps_h2()` в `reqwest-boring` и через `apply_ssl_profile_extensions()` в `tokio-boring`);
+     * `cert_compression` (`0x001b`, RFC 8879) — `brotli` (`2`, крейт `brotli`) и `zlib` (`1`, крейт `flate2`) через `boring::ssl::CertificateCompressor`, а `zstd` (`3`, крейт `zstd`) через `boring_sys::SSL_CTX_add_cert_compression_alg` (`Chrome: ["brotli"]`, `Firefox: ["zlib", "brotli", "zstd"]`, `Safari: ["zlib"]`; значение `["none"]` полностью отключает расширение).
+   * Постквантовый гибрид `X25519MLKEM768` включён по умолчанию в `Chrome` (159), `Firefox` (162) и `Safari` (27.2) с безопасным фоллбэком на классические кривые при отсутствии поддержки.
    * В `patches/reqwest-boring/src/boring_tls.rs` в `Config::preconfigured` подключён `SessionCache` (`SslSessionCacheMode::CLIENT` + `set_new_session_callback`), а флаг `verify_hostname` автоматически синхронизируется с `ssl.verify_mode() != SslVerifyMode::NONE`.
 
 ---
@@ -216,21 +218,21 @@ openssl s_client -connect example.com:443 -servername example.com </dev/null 2>/
 ## 5. Пользовательская конфигурация профилей `[[browser_profiles]]` в `client.toml` и `server.toml`
 
 Помимо встроенных в бинарник эталонных профилей (`Chrome`, `Firefox`, `Safari`), конфигурационные файлы `client.toml`, `server.toml` и `contrib/client_template.toml` поддерживают массив таблиц **`[[browser_profiles]]`**.
-Это позволяет переопределять параметры существующих профилей (по имени `name = "Chrome" | "Firefox" | "Safari"`) или добавлять собственные кастомные профили без пересборки бинарников.
+Это позволяет обновлять версии браузеров и переопределять параметры существующих профилей (по имени `name = "Chrome" | "Firefox" | "Safari"`) или добавлять собственные кастомные профили в `.toml` без пересборки бинарников. При перезагрузке конфига с пустым списком `[[browser_profiles]]` активные оверрайды корректно сбрасываются к встроенным эталонам (**Chrome 159 / Edge 159**, **Firefox 162**, **Safari 27.2**).
 
 ### 5.1. Поддерживаемые поля `[[browser_profiles]]`
 * `name` — имя профиля (`"Chrome"`, `"Firefox"`, `"Safari"` или произвольное имя).
 * `cipher_list` — строка шифров TLS 1.2 в формате BoringSSL (`SSL_CTX_set_cipher_list`).
-* `curves` — список эллиптических кривых / групп (`"X25519:P-256:P-384"` или `"X25519:P-256:P-384:P-521"`).
+* `curves` — список эллиптических кривых / групп (`"X25519MLKEM768:X25519:P-256:P-384"` для Chrome, `"X25519MLKEM768:X25519:P-256:P-384:P-521"` для Firefox/Safari).
 * `sigalgs` — список алгоритмов подписи (`SSL_CTX_set_sigalgs_list`).
 * `grease` — включение GREASE (`true` / `false`).
 * `permute_extensions` — случайная перестановка порядка расширений TLS (`true` / `false`).
 * `session_ticket` — отправка расширения `session_ticket (0x0023)` (`true` для Chrome/Firefox, `false` для Safari).
 * `ocsp_stapling` и `signed_cert_timestamps` — управление расширениями `status_request (0x0005)` и `SCT (0x0012)`.
 * `ech_grease` — отправка расширения `encrypted_client_hello` GREASE (`0xfe0d`).
-* `alps_h2` — отправка расширения `application_settings / ALPS (0x4469)` для протокола `h2`.
-* `cert_compression` — массив алгоритмов сжатия сертификатов RFC 8879 (`["brotli"]`, `["zlib"]`, `["zlib", "brotli"]`).
-* `user_agents` — список строк `User-Agent` (при создании профиля выбирается случайная строка из списка).
+* `alps_h2` — отправка расширения `application_settings / ALPS (0x44cd)` для протокола `h2`.
+* `cert_compression` — массив алгоритмов сжатия сертификатов RFC 8879 (`["brotli"]`, `["zlib"]`, `["zlib", "brotli", "zstd"]`; `["none"]` отключает расширение).
+* `user_agents` — список строк `User-Agent` (при создании профиля выбирается случайная строка из списка; для Chrome/Edge/YaBrowser автоматически пересчитываются `sec-ch-ua`, `sec-ch-ua-mobile` и `sec-ch-ua-platform`, если они не переопределены явно в `headers`).
 * `headers` — упорядоченный список дополнительных HTTP-заголовков в формате `"Header-Name: value"` (применяется к HTTP/HTTPS запросам в указанном порядке).
 * `ws_headers_order` — порядок заголовков HTTP/1.1 WebSocket Upgrade.
 * `h2_initial_stream_window_size`, `h2_initial_connection_window_size`, `h2_max_header_list_size` — синхронизированные с браузером параметры кадра HTTP/2 `SETTINGS`.
@@ -290,9 +292,9 @@ tshark -r anet_client_hello.pcap -Y "tls.handshake.type == 1" \
 1. GREASE и перестановка расширений (Extension Permutation): присутствуют ли GREASE-значения (0x?a?a) во всех 5 точках (Cipher Suites, Extensions, Supported Groups, Key Share, Supported Versions)? Совпадает ли GREASE-группа в Key Share с первой GREASE-группой в Supported Groups? Соответствует ли наличие/отсутствие GREASE и перестановки расширений заявленному браузеру (Chrome — GREASE + permutation; Safari — GREASE без permutation; Firefox — без классических GREASE)?
 2. Порядок и состав Cipher Suites (JA3 vs JA4_b): соответствует ли список и приоритет шифров TLS 1.3 и TLS 1.2 реальному браузеру? Проверь, нет ли гибридного конфликта (например, порядка TLS 1.3 0x1301->0x1302->0x1303 от BoringSSL при шифрах TLS 1.2 от Firefox, или урезанного списка шифров Safari без RSA-блока). Совпадает ли вычисленный JA4_b с эталонным хешем браузера (8daaf6152771 для Chrome, 5b57614c22b0 для Firefox)?
 3. Supported Groups и Signature Algorithms: присутствуют ли корректные кривые (29-23-24 для Chrome; наличие P-521 = 0x0019 для Firefox/Safari; нет ли аномального порядка P-384 перед P-256)? Проверь список signature_algorithms (0x000d): 8 алгоритмов у Chrome, 11 алгоритмов (включая legacy 0x0203/0x0201) у Firefox и Safari. Не обрезан ли список до 9 алгоритмов (маркер Go crypto/tls)?
-4. Набор и скелет TLS-расширений (JA4_c): проверь наличие status_request (OCSP, 0x0005), signed_certificate_timestamp (SCT, 0x0012 — обязан быть у Chrome/Safari и отсутствовать у Firefox), отсутствие session_ticket (0x0023) у Safari, наличие compress_certificate (0x001b) / ALPS (0x4469) / ECH (0xfe0d) / padding (0x0015).
+4. Набор и скелет TLS-расширений (JA4_c): проверь наличие status_request (OCSP, 0x0005), signed_certificate_timestamp (SCT, 0x0012 — обязан быть у Chrome/Safari и отсутствовать у Firefox), отсутствие session_ticket (0x0023) у Safari, наличие compress_certificate (0x001b) / ALPS (0x44cd или 0x4469) / ECH (0xfe0d) / padding (0x0015).
 5. Размер пакета и сегментация TCP (BoringSSL Padding & Post-Quantum): проверь общий размер TLS Record и TCP-пейлоада. Укладывается ли ClientHello в один TCP-сегмент (< 1460 байт MSS, например 517 байт при выравнивании BoringSSL padding до 512 байт), и уместно ли наличие padding (0x0015) для выбранного профиля?
-6. ALPN (0x0010): проверь, что для HTTP/2-транспорта (AHTTP/REST) анонсируется ["h2", "http/1.1"] (JA4 префикс h2), а для WebSocket (WSS/XMPP/Colibri/TURNS) — строго ["http/1.1"] без "h2" (JA4 префикс h1).
+6. ALPN (0x0010): проверь, что для HTTP/2-транспорта (AHTTP/REST) и WSS over HTTP/2 (RFC 8441) анонсируется ["h2", "http/1.1"] (JA4 префикс h2), а для WebSocket HTTP/1.1 fallback / XMPP / Colibri / TURNS — строго ["http/1.1"] (JA4 префикс h1).
 7. Синхронизация L3/L4/L6/L7 (OS & Browser Consistency): совпадает ли IP TTL, флаг DF и TCP Window / Options с ОС и выбранным браузером (например, нет ли отправки профиля Safari с Linux/Windows TCP-стека, или утечки заголовков sec-ch-ua* при профиле Firefox/Safari)?
 8. Итоговый вердикт по схеме детектов ТСПУ / DPI: оцени по 10-балльной шкале стойкость пакета против пассивного DPI (чёрные списки библиотек Go/rustls/OpenSSL vs белые списки браузерных JA3/JA4) и укажи точные строки кода в boring_tls.rs / http_help.rs, если требуются исправления.
 

@@ -100,11 +100,11 @@
 - [ ] Убрать фиксированный 1.000s 23-пакетный SRTCP-бёрст в `WrtcMode::Ws` (и добавить RFC 3550 jitter там, где RTCP нужен).
 
 ### Этап B — Обновление браузерных FP на текущем `boring` (Chrome 159 / Firefox 162 / Safari 27.2)
-- [ ] Снять/сверить эталонные параметры `ClientHello` (JA3/JA4), `cipher_list`, `curves`, `sigalgs`, расширения и HTTP/2 `SETTINGS` по актуальным релизам (`curl-impersonate`, `wreq-util`, `utls`, исходники Chromium/NSS/WebKit).
-- [ ] Обновить L7-шаблоны (`http_help.rs`, `contrib/client_template.toml`, `contrib/config/client.toml`, `contrib/config/server.toml`) до **Chrome 159 / Edge 159**, **Firefox 162**, **Safari 27.2**.
-- [ ] Включить `X25519MLKEM768` по умолчанию в профилях `Firefox`, `Safari` и `Randomized` (`boring_tls.rs`).
-- [ ] Реально подключить в `boring_tls.rs` неиспользуемые сейчас поля `BrowserProfileConfig`: `ech_grease`, `alps_h2`, `cert_compression` (проверить доступность методов в `boring 5.4.0` / `boring-sys`).
-- [ ] Обновить unit-тесты `parse_client_hello_record` в `boring_tls.rs` и `http_help.rs`.
+- [ ] Снять/сверить эталонные параметры `ClientHello` (JA3/JA4), `cipher_list`, `curves`, `sigalgs`, расширения и HTTP/2 `SETTINGS` по живым дампам актуальных релизов (`tshark` против Chrome 159 / Firefox 162 / Safari 27.2).
+- [x] Обновить L7-шаблоны (`http_help.rs`, `contrib/client_template.toml`, `contrib/config/client.toml`, `contrib/config/server.toml`) до **Chrome 159 / Edge 159**, **Firefox 162**, **Safari 27.2** с авто-синхронизацией `sec-ch-ua*` при переопределении `user_agents` (`@df620a0`).
+- [x] Включить `X25519MLKEM768` по умолчанию в профилях `Firefox`, `Safari` и `Randomized` (`boring_tls.rs`, `@df620a0`).
+- [x] Реально подключить в `boring_tls.rs` и `patches/reqwest-boring` поля `BrowserProfileConfig`: `ech_grease` (`0xfe0d`), `alps_h2` (`0x44cd`), `cert_compression` (`zlib`/`brotli`/`zstd`/`none`) (`@df620a0`).
+- [x] Обновить unit-тесты `parse_client_hello_record` в `boring_tls.rs` и `http_help.rs` (`@df620a0`).
 
 ### Этап C — Апгрейд `boring` под 2027 (`trust_anchors 0xca34`, новый ALPS, MTC / ML-DSA)
 - [ ] Проверить свежую версию `boring` / `boring-sys` и совместимость `patches/reqwest-boring`.

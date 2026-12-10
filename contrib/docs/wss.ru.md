@@ -1,6 +1,6 @@
 # Транспорт `ws://` / `wss://` (WebSocket): топология, режимы работы и настройка
 
-> Актуально на @6955962
+> Актуально на @df620a0
 
 ## 1. Режимы развёртывания: напрямую и через CDN / Edge-прокси
 
@@ -65,8 +65,14 @@
    * Первый слот выполняет полное ASTP-рукопожатие, а остальные подключаются за **1 RTT** по протоколу `WS_MUX_BIND` (`ANETMUX1` / `ANETOK01`). На сервере `WsSessionPool` и маршруты `ClientRegistry` регистрируются **до** отправки финального `AuthResponse`, исключая гонку при мгновенном старте `WS_MUX_BIND` от соседних слотов (при сбое отправки `AuthResponse` выполняется откат регистрации).
    * Если серверный пул потерян (например, из-за перезапуска узла или протухания сессии) или отклонён по `WS_MUX_BIND`, даже при локально ненулевом `active_slots` воркер слота по достижении порогов `bind_reject_max_retries` / `bind_max_retries` отменяет устаревшее поколение (`cancel_tx`) и запускает восстановление ASTP-сессии с актуальным `cur_gen.session_id`.
    * На сервере `resume_window_secs` (по умолчанию `45` с) задаёт время удержания suspended-сессии. Если к моменту Phase 3 `resume_session_id` уже недоступен, при `resume_allow_fresh_fallback = true` сервер освобождает возможную полумёртвую запись с тем же `session_id`, при необходимости перепроверяет права доступа у `AuthProvider` и выдаёт новую сессию (либо сразу возвращает `AuthError` при `resume_allow_fresh_fallback = false`). Если при этом сменился туннельный IP/шлюз и на клиенте включён `abort_on_ip_change = true`, транспорт немедленно завершает `reconnect_astp_session`, позволяя `ANetClient` сразу пересоздать TUN и маршруты.
-7. **Предразрешение адресов (`PinnedTargets`), bypass-маршруты и `WS_COOKIE_JAR`:**
-   * Перед подъёмом TUN клиент один раз резолвит хост из `dsn` (предпочитая IPv4 и отдавая их через `bypass_ips()` для гарантированного создания `/32` bypass-маршрутов, с IPv6 в хвосте), крутит адреса по round-robin, логирует полные цепочки ошибок (`{e:#}`) при реконнектах и сохраняет `Set-Cookie` от CDN/прокси в разрезе хоста между слотами пула и переподключениями.
+7. **Предразрешение адресов (`PinnedTargets`), bypass-маршруты и общий `BrowserProfile::cookie_jar`:**
+   * Перед подъёмом TUN клиент один раз резолвит хост из `dsn` (предпочитая IPv4 и отдавая их через `bypass_ips()` для гарантированного создания `/32` bypass-маршрутов, с IPv6 в хвосте), крутит адреса по round-robin и логирует полные цепочки ошибок (`{e:#}`) при реконнектах.
+   * `Set-Cookie` от CDN/прокси (как на HTTP/1.1 Upgrade, так и на HTTP/2 Extended CONNECT) сохраняются в общий `BrowserProfile::cookie_jar`, поэтому заголовок `Cookie` подставляется **до** сортировки строго на своё место из `ws_headers_order` (а не дописывается в конец запроса).
+8. **WSS поверх HTTP/2 (RFC 8441 Extended CONNECT) с авто-фоллбэком на HTTP/1.1 и L7-выравнивание:**
+   * Для `wss://` клиент сначала устанавливает TLS с полноценным браузерным `ALPN: ["h2", "http/1.1"]`, `ech_grease` (`0xfe0d`), `alps_h2` (`0x44cd`) и `cert_compression` (`0x001b`). Если сервер согласует `h2` и присылает `SETTINGS_ENABLE_CONNECT_PROTOCOL = 1` (Cloudflare и современные CDN), клиент открывает WebSocket через `:method = CONNECT`, `:protocol = websocket` (RFC 8441) поверх `H2WsStream`.
+   * Если сервер выбирает `http/1.1`, клиент сразу выполняет HTTP/1.1 Upgrade в том же TLS-соединении (**0 лишних RTT**). Если сервер выбирает `h2`, но не поддерживает RFC 8441 (например, стандартный Nginx), клиент кеширует фоллбэк в `PinnedTargets` на текущую сессию и автоматически переключается на HTTP/1.1 Upgrade.
+   * В Upgrade / CONNECT-запросы добавляется стандартный браузерный `Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits` (при отсутствии подтверждения сервером сжатие не активируется и не тратит CPU).
+   * Клиент **не инициирует** собственные 4-байтовые `Message::Ping` (браузеры никогда не шлют клиентские WS Ping — keepalive держит сервер, клиент исправно отвечает `Pong`).
 
 ### 3.1. Зачем вообще нужен пул параллельных соединений («нафига параллелиться»)
 
@@ -236,7 +242,7 @@ server {
 
 ```toml
 [stealth]
-# Профиль TLS ClientHello (ALPN: strictly "http/1.1" для WSS) и синхронизированных HTTP Upgrade заголовков:
+# Профиль TLS ClientHello (ALPN: "h2, http/1.1" для WSS/RFC 8441 с фоллбэком на "http/1.1") и HTTP-заголовков:
 # "auto" (по умолчанию) | "chrome" | "firefox" | "safari" | "randomized"
 tls_fingerprint = "auto"
 # Защита от активного спуфинга ТСПУ (по умолчанию: true — разрывает соединение на этапе TLS Handshake
@@ -285,7 +291,8 @@ write_timeout_ms = 10000
 close_timeout_ms = 2000
 handshake_timeout_secs = 15
 
-# Диапазон случайного интервала клиентского keepalive Ping (сек)
+# Устаревшие поля клиентского WS Ping (сохранены для обратной совместимости конфига;
+# клиент больше не инициирует WS Ping — keepalive ведёт сервер, клиент отвечает Pong)
 ping_interval_min_secs = 25
 ping_interval_max_secs = 50
 
@@ -316,7 +323,7 @@ reconnect_retry_max_ms = 1400
 abort_on_ip_change = true
 ```
 
-*Примечание по проверке сертификата, порядку заголовков Upgrade и защите от активного спуфинга ТСПУ:* клиентский TLS-коннектор WebSocket на базе BoringSSL анонсирует в ALPN строго `["http/1.1"]`, формирует порядок HTTP/1.1 Upgrade-заголовков строго по профилю браузера (`ws_headers_order` из `[[browser_profiles]]`) и по умолчанию (`tls_verify_peer = true`) проверяет цепочку доверия сертификата (WebPKI + совпадение домена SNI) либо сверяет криптографический пин `tls_pin_sha256`. Если ТСПУ пытается перехватить TLS-сессию поддельным сертификатом, рукопожатие обрывается на уровне TLS до отправки заголовка `Upgrade: websocket` и пути `/socket`. Подробные команды `tcpdump` / `tshark` и описание `[[browser_profiles]]` приведены в [`boringssl_migration.ru.md`](./boringssl_migration.ru.md).
+*Примечание по проверке сертификата, RFC 8441 и защите от активного спуфинга ТСПУ:* клиентский TLS-коннектор WebSocket на базе BoringSSL для `wss://` пробует `ALPN: ["h2", "http/1.1"]` + RFC 8441 Extended CONNECT (`:protocol=websocket`) с автоматическим фоллбэком на HTTP/1.1 Upgrade (`ALPN: ["http/1.1"]`), формирует порядок заголовков (включая `Cookie` и `Sec-WebSocket-Extensions`) строго по профилю браузера (`ws_headers_order` из `[[browser_profiles]]`) и по умолчанию (`tls_verify_peer = true`) проверяет цепочку доверия сертификата (WebPKI + совпадение домена SNI) либо сверяет криптографический пин `tls_pin_sha256`. Если ТСПУ пытается перехватить TLS-сессию поддельным сертификатом, рукопожатие обрывается на уровне TLS до отправки заголовка `Upgrade: websocket` и пути `/socket`. Подробные команды `tcpdump` / `tshark` и описание `[[browser_profiles]]` приведены в [`boringssl_migration.ru.md`](./boringssl_migration.ru.md).
 
 ### 5.2. Сервер (`server.toml`)
 
