@@ -505,7 +505,7 @@ pub struct VideoDiagCounters {
 
 fn log_jvb_control_message(source: &str, text: &str) {
     let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.contains(""EndpointStats"") {
+    if trimmed.is_empty() || trimmed.contains(r#""EndpointStats""#) {
         return;
     }
     if trimmed.len() <= 512 {
