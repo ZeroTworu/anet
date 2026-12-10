@@ -1,12 +1,14 @@
 use crate::config::WrtcConfig;
 use crate::consts::{
-    TAG_UNTAGGED, VP8_ASTP_PREFIX_LEN, VP8_KEYFRAME_1080P_HEADER, WRTC_COLIBRI_CHANNEL_CAPACITY,
-    WRTC_COLIBRI_WS_DRAIN_MAX_FRAMES, WRTC_COLIBRI_WS_PING_INTERVAL_SECS,
-    WRTC_COLIBRI_WS_PROBE_CHECK_INTERVAL_SECS, WRTC_COLIBRI_WS_PROBE_TIMEOUT_SECS,
-    WRTC_COLIBRI_WS_TCP_KEEPALIVE_INTERVAL_SECS, WRTC_COLIBRI_WS_TCP_KEEPALIVE_TIME_SECS,
-    WRTC_CONSTRAINTS_RETRY_ATTEMPTS, WRTC_CONSTRAINTS_RETRY_INTERVAL_MS, WRTC_DC_SEND_MAX_RETRIES,
-    WRTC_DC_SEND_RETRY_DELAY_MS, WRTC_DEFAULT_MAX_VIDEO_HEIGHT, WRTC_ICE_GATHER_POLL_ATTEMPTS,
-    WRTC_ICE_GATHER_POLL_INTERVAL_MS, WRTC_INITIAL_FORCE_KEYFRAMES, WRTC_OPUS_CHANNELS,
+    TAG_UNTAGGED, VP8_ASTP_PREFIX_LEN, VP8_INTERFRAME_HEADER, VP8_KEYFRAME_1080P_HEADER,
+    WRTC_COLIBRI_CHANNEL_CAPACITY, WRTC_COLIBRI_WS_DRAIN_MAX_FRAMES,
+    WRTC_COLIBRI_WS_PING_INTERVAL_SECS, WRTC_COLIBRI_WS_PROBE_CHECK_INTERVAL_SECS,
+    WRTC_COLIBRI_WS_PROBE_TIMEOUT_SECS, WRTC_COLIBRI_WS_TCP_KEEPALIVE_INTERVAL_SECS,
+    WRTC_COLIBRI_WS_TCP_KEEPALIVE_TIME_SECS, WRTC_CONSTRAINTS_RETRY_ATTEMPTS,
+    WRTC_CONSTRAINTS_RETRY_INTERVAL_MS, WRTC_DC_SEND_MAX_RETRIES, WRTC_DC_SEND_RETRY_DELAY_MS,
+    WRTC_DEFAULT_MAX_VIDEO_HEIGHT, WRTC_ICE_GATHER_POLL_ATTEMPTS,
+    WRTC_ICE_GATHER_POLL_INTERVAL_MS, WRTC_INITIAL_FORCE_KEYFRAMES, WRTC_KEYFRAME_INTERVAL_MASK,
+    WRTC_OPUS_CHANNELS,
     WRTC_OPUS_CLOCK_RATE, WRTC_OPUS_PAYLOAD_TYPE, WRTC_OPUS_SILENCE_FRAME,
     WRTC_OUTGOING_BULK_CHANNEL_CAPACITY, WRTC_P2P_CHANNEL_CAPACITY,
     WRTC_REASSERT_FORCE_KEYFRAMES, WRTC_TWCC_RECEIVER_INTERVAL_MS, WRTC_VIDEO_CHANNEL_CAPACITY,
@@ -3394,17 +3396,35 @@ impl WrtcPeer {
         *last_ts_guard = ts;
 
         let elapsed_ms = self.start_instant.elapsed().as_millis() as u64;
-        self.last_video_tx_ms.store(elapsed_ms, Ordering::Relaxed);
-        self.force_keyframe_remaining.store(0, Ordering::Relaxed);
+        let prev_tx_ms = self.last_video_tx_ms.swap(elapsed_ms, Ordering::Relaxed);
+        let idle_ms = elapsed_ms.saturating_sub(prev_tx_ms);
+        let force_kf = self
+            .force_keyframe_remaining
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                if n > 0 {
+                    Some(n - 1)
+                } else {
+                    None
+                }
+            })
+            .is_ok();
+        // Чередуем ключевой кадр VP8 (P=0, 1080p) с межкадрами (P=1): ключевой кадр
+        // отправляется при старте/восстановлении, после паузы >= 15 мс и каждые 32 пакета,
+        // чтобы JVB не сбрасывал `Vp8FrameMap` и проекцию потока на каждом RTP-пакете.
+        let vp8_header = if force_kf
+            || (frame_num & WRTC_KEYFRAME_INTERVAL_MASK) == 0
+            || idle_ms >= 15
+        {
+            &VP8_KEYFRAME_1080P_HEADER
+        } else {
+            &VP8_INTERFRAME_HEADER
+        };
 
-        // Каждый RTP-кадр маркируем как автономный VP8 keyframe (P=0): при потерях или переупорядочивании
-        // пакетов JVB `Vp8AdaptiveTrackProjectionContext` не переходит в режим `needsKeyframe=true`
-        // и не сбрасывает последующие пакеты.
         payload[0] = 0x90;
         payload[1] = 0x80;
         payload[2] = 0x80 | ((pic_id >> 8) as u8);
         payload[3] = (pic_id & 0xFF) as u8;
-        payload[4..24].copy_from_slice(&VP8_KEYFRAME_1080P_HEADER);
+        payload[4..24].copy_from_slice(vp8_header);
         payload[24..26].copy_from_slice(&client_tag.to_be_bytes());
 
         let frozen = payload.freeze();

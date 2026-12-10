@@ -346,7 +346,7 @@ pub struct ServerConfig {
     #[serde(default)]
     pub wrtc_mode: Option<String>,
     /// Политика RTCP/BWE для данного WRTC-узла (`"off" | "rtcp_only" | "twcc"`).
-    /// Если не задана — используется глобальное значение `[wrtc].bwe_mode` (по умолчанию `"off"`).
+    /// Если не задана — используется глобальное значение `[wrtc].bwe_mode` (по умолчанию `"rtcp_only"`).
     /// Также поддерживается query-параметр `?bwe=...` в `dsn`.
     #[serde(default)]
     pub wrtc_bwe: Option<String>,

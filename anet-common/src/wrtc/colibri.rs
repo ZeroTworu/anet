@@ -243,12 +243,14 @@ impl FromStr for WrtcMode {
 #[serde(rename_all = "snake_case")]
 pub enum WrtcBweMode {
     /// Без TWCC и RTCP-интерсепторов (`LegacyRembOnly` + пустой `Registry`).
-    /// Максимальная пропускная способность без ограничений BWE на стороне медиасервера.
-    #[serde(alias = "auto", alias = "none", alias = "disabled")]
+    /// Минимальные накладные расходы; на части медиасерверов JVB без RTCP SR/RR
+    /// возможны периодические замирания входящего видеопотока.
+    #[serde(alias = "none", alias = "disabled")]
     Off,
     /// Стандартные RTCP SR/RR-отчёты без согласования `transport-cc` (TWCC).
-    /// Повышает совместимость в нестабильных сетях без активации троттлинга BWE.
-    #[serde(alias = "rtcp", alias = "sr_rr")]
+    /// Режим по умолчанию: предотвращает таймауты и замирания видеопотока на JVB
+    /// без активации троттлинга TWCC BWE.
+    #[serde(alias = "auto", alias = "rtcp", alias = "sr_rr")]
     RtcpOnly,
     /// Полное двустороннее согласование `transport-cc` (TWCC) и RTCP SR/RR
     /// с маркировкой видеопотока как `desktop` (`allow-oversend-onstage`).
@@ -258,7 +260,7 @@ pub enum WrtcBweMode {
 
 impl Default for WrtcBweMode {
     fn default() -> Self {
-        WrtcBweMode::Off
+        WrtcBweMode::RtcpOnly
     }
 }
 
@@ -277,9 +279,9 @@ impl FromStr for WrtcBweMode {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Ok(match s.trim().to_lowercase().as_str() {
-            "rtcp_only" | "rtcp" | "sr_rr" => WrtcBweMode::RtcpOnly,
+            "off" | "none" | "disabled" => WrtcBweMode::Off,
             "twcc" | "full" | "bwe" | "cc" => WrtcBweMode::Twcc,
-            _ => WrtcBweMode::Off,
+            _ => WrtcBweMode::RtcpOnly,
         })
     }
 }

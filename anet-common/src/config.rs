@@ -326,8 +326,8 @@ pub struct WrtcConfig {
     pub ws_batcher_max_delay_ms: u64,
     /// Интервал отправки фоновых пустых ключевых кадров VP8 во время простоя туннеля (в миллисекундах).
     pub video_keepalive_interval_ms: u64,
-    /// Глобальная политика RTCP / BWE для WebRTC (`"off" | "rtcp_only" | "twcc"`).
-    /// По умолчанию `"off"` (максимальная пропускная способность без ограничений BWE).
+    /// Глобальная политика RTCP / BWE для WebRTC (`"rtcp_only" | "off" | "twcc"`).
+    /// По умолчанию `"rtcp_only"` (RTCP SR/RR без TWCC — максимальная скорость без замираний JVB).
     /// Может переопределяться индивидуально для каждого узла через `wrtc_bwe`.
     pub bwe_mode: WrtcBweMode,
     /// Явное значение `assumedBandwidthBps` в `ReceiverVideoConstraints` (бит/с).
@@ -388,7 +388,7 @@ impl Default for WrtcConfig {
             ws_batcher_max_bytes: WRTC_BATCHER_MAX_BYTES,
             ws_batcher_max_delay_ms: WRTC_BATCHER_MAX_DELAY_MS,
             video_keepalive_interval_ms: 1000,
-            bwe_mode: WrtcBweMode::Off,
+            bwe_mode: WrtcBweMode::RtcpOnly,
             video_assumed_bandwidth_bps: None,
             downlink_pacing_ns_per_byte: WRTC_DOWNLINK_PACING_NS_PER_BYTE,
             uplink_pacing_ns_per_byte: WRTC_UPLINK_PACING_NS_PER_BYTE,

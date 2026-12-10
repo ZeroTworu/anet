@@ -68,15 +68,15 @@ ssh_host_key = "/opt/anet/anet_ssh_host_key"
 #   - "auto"            — автоматический выбор между видеопотоком, DataChannel и Colibri-WS.
 #
 # Политика телеметрии `wrtc_bwe` для серверного плеча `Сервер ↔ JVB`:
-#   - "off"       — (рекомендуется по умолчанию) без TWCC и RTCP-интерсепторов. Медиасервер не режет
-#                   входящий и исходящий битрейт сервера; при этом клиенты в нестабильных сетях могут
-#                   независимо использовать `wrtc_bwe = "rtcp_only"`, `"twcc"` или `wrtc_mode = "ws"`
-#                   в этой же комнате.
-#   - "rtcp_only" — стандартные RTCP SR/RR-отчёты без transport-cc (TWCC).
-#   - "twcc"      — полное двустороннее согласование transport-cc (TWCC) и RTCP SR/RR.
+#   - "rtcp_only" — (рекомендуется по умолчанию) стандартные RTCP SR/RR-отчёты без transport-cc (TWCC).
+#                   Медиасервер поддерживает активный видеопоток без периодических пауз и без троттлинга BWE;
+#                   клиенты в этой же комнате могут независимо использовать `wrtc_bwe = "rtcp_only"`,
+#                   `"twcc"` или `wrtc_mode = "ws"`.
+#   - "off"       — без TWCC и RTCP-интерсепторов (диагностический режим).
+#   - "twcc"      — полное двустороннее согласование transport-cc (TWCC) и RTCP SR/RR (для Jitsi 2.3+).
 # wrtc_room_url = "wrtc://meet.example.com/example-room-id"
 # wrtc_mode = "media_video"
-# wrtc_bwe = "off"
+# wrtc_bwe = "rtcp_only"
 wrtc_media_keepalive_interval_ms = 20  # Эмуляция Opus тишины (мс) для предотвращения таймаута JVB
 wrtc_ping_interval_secs = 25           # Двойной пинг WebSocket и XMPP (сек) — для чистого коннекта
 # wrtc_ping_interval_secs = 10         # для CF WARP (частый пинг XMPP/Colibri-WS не дает NAT Cloudflare WARP и Prosody закрыть сигнальный сокет во время нагрузок)
@@ -657,10 +657,10 @@ video_keepalive_interval_ms = 1000
 # video_keepalive_interval_ms = 500 # для CF WARP (частый прогрев UDP-сессии на JVB и в таблице NAT Cloudflare WARP)
 
 # Глобальная политика RTCP / BWE для WebRTC по умолчанию (переопределяется полем `wrtc_bwe` в [server]):
-#   - "off"       — (по умолчанию) без TWCC и RTCP-интерсепторов; максимальная пропускная способность.
-#   - "rtcp_only" — стандартные RTCP SR/RR-отчёты без transport-cc; работа в нестабильных сетях без троттлинга BWE.
-#   - "twcc"      — полный двусторонний transport-cc (TWCC) и RTCP SR/RR; максимальная совместимость в сложных сетях.
-bwe_mode = "off"
+#   - "rtcp_only" — (по умолчанию) стандартные RTCP SR/RR-отчёты без transport-cc; максимальная скорость без пауз JVB.
+#   - "off"       — без TWCC и RTCP-интерсепторов (диагностический режим).
+#   - "twcc"      — полный двусторонний transport-cc (TWCC) и RTCP SR/RR; для Jitsi 2.3+ и сложных сетей.
+bwe_mode = "rtcp_only"
 
 # Необязательное переопределение assumedBandwidthBps в ReceiverVideoConstraints (бит/с).
 # Если закомментировано (по умолчанию None), поле не отправляется. Актуально только при `bwe_mode = "twcc"`
