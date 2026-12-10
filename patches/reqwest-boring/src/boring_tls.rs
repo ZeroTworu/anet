@@ -151,6 +151,12 @@ pub struct PrebuiltBoringTls {
         Arc<std::sync::Mutex<std::collections::HashMap<SessionKey, boring::ssl::SslSession>>>,
 }
 
+impl std::fmt::Debug for PrebuiltBoringTls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PrebuiltBoringTls").finish_non_exhaustive()
+    }
+}
+
 impl PrebuiltBoringTls {
     /// Builds a shared BoringSSL connector from a configured `SslConnectorBuilder`,
     /// wiring client-side TLS session ticket caching for resumption.
