@@ -197,7 +197,7 @@ pub fn tune_udp_socket_buffers(sock: &UdpSocket, buffer_size: usize) {
 /// системного `PADDING_MTU`, оверхеда выбранной `udp_mask` и резерва под `[stealth]` паддинг.
 /// Используется как для `MtuDiscoveryConfig::upper_bound`, так и для `EndpointConfig::max_udp_payload_size`,
 /// чтобы ограничивать размер датаграмм с обеих сторон (включая Downlink от пира).
-pub fn effective_quic_payload_limit(cfg: &QuicTransportConfig, pad_headroom: usize) -> u16 {
+pub fn effective_quic_payload_limit(cfg: &QuicConfig, pad_headroom: usize) -> u16 {
     let wire_ceiling = (cfg.max_mtu as usize).min(PADDING_MTU);
     let total_overhead = cfg.udp_mask.total_overhead();
     (wire_ceiling.saturating_sub(total_overhead + pad_headroom) as u16).max(1200)
