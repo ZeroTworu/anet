@@ -1,4 +1,4 @@
-> Актуально на @df620a0
+> Актуально на @072b0b1
 
 ## 1. Введение и модель угроз ТСПУ (`tspu-detect.svg`)
 
@@ -301,3 +301,14 @@ tshark -r anet_client_hello.pcap -Y "tls.handshake.type == 1" \
 Вот дамп:
 [ВСТАВЬТЕ ВЫВОД TCPDUMP -XX ИЛИ TSHARK -V СЮДА]
 ```
+---
+
+## Обновление @072b0b1: Кэширование `SslConnector`, общий TLS 1.3 `SessionCache` и чистка legacy-профилей
+
+1. **Кэширование `SslConnector` и общий `SessionCache` (устранение задержки `+18..21 мс` и `0%` PSK resumption):**
+   * В `anet-common/src/boring_tls.rs` добавлен потокобезопасный кэш `TLS_CONNECTOR_CACHE` (`CachedSslConnector` с общим `SslSession` map) для `connect_ws_tls_with_config`, `connect_h2_ws_tls_with_config` и `connect_raw_tls_with_config`. Корневое хранилище `X509Store` больше не пересобирается на каждый сокет пула, а тикеты TLS 1.3 (`NewSessionTicket`) разделяются между всеми сокетами одной сессии.
+   * В `patches/reqwest-boring` добавлен `reqwest::tls::PrebuiltBoringTls` (`TlsBackend::BuiltBoringShared`), кэшируемый в `anet-common/src/http_help.rs` (`REQWEST_TLS_CACHE`), благодаря чему все клиенты `uplink_client_pool` и `downlink_client` в `AHTTP` разделяют один `SSL_CTX` и общий кэш TLS 1.3 PSK-сессий.
+   * При вызове `set_browser_profiles(...)` инкрементируется `BROWSER_PROFILES_GENERATION` и очищается `TLS_CONNECTOR_CACHE`.
+2. **Очистка устаревших алгоритмов в профилях браузеров (код + `.toml`):**
+   * `Safari`: удалены legacy 3DES-шифры (`*DES-CBC3-SHA`).
+   * `Firefox`: удалены устаревшие SHA-1 сигнатуры (`ecdsa_sha1:rsa_pkcs1_sha1`).

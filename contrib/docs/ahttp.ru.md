@@ -1,6 +1,6 @@
 # Транспорт `ahttp` (`http://` / `https://`): архитектура, режимы работы и настройка
 
-> Актуально на @8a08957
+> Актуально на @072b0b1
 
 ## 1. Назначение и режимы работы (Напрямую, Cloudflare и строгие CDN)
 
@@ -447,3 +447,15 @@ heavy_uplink_threshold_bytes = 8192
    * Для обхода DPI по SNI и JA3/JA4 используйте `?fp=chrome|firefox|randomized` и `?tls_frag=1&tfrag=10..20&tdelay=0`.
    * Ошибки сети, таймауты, `401`/`404`/`429`/`503` и сбои расшифровки (`unwrap` / `FrameReader`) пишутся в лог на уровне **`warn!`** с полной цепочкой причин (`{e:#}`) — смотреть можно прямо на стандартном уровне логирования без `debug`.
 
+
+---
+
+## Обновление @072b0b1: Устранение Connection Race, общий TLS 1.3 `SessionCache` и браузерные HTTP/2 SETTINGS
+
+1. **Устранение холодной гонки соединений (`Connection Race`):**
+   * В `anet-client-core/src/transport/ahttp.rs` добавлен per-slot прогрев (`slot_warmed`): слот `0` прогревается на этапе `authenticate_http_session`, а для дополнительных слотов `1..N` первый запрос удерживает per-slot lock до завершения `req.send()`, предотвращая лавину лишних TLS-рукопожатий с последующими `GOAWAY`/`RST`.
+2. **Общий `SslConnector` + TLS 1.3 PSK `SessionCache`:**
+   * Все клиенты `uplink_client_pool` и `downlink_client` разделяют кэшированный `PrebuiltBoringTls`, благодаря чему последующие соединения используют TLS 1.3 PSK resumption.
+3. **Согласование дефолтов `[ahttp]` в шаблонах `.toml` с `[[browser_profiles]]`:**
+   * В `contrib/config/client.toml` и `contrib/client_template.toml` выставлены `http2_adaptive_window = false`, `tcp_pool_size = 1`, `concurrency = 8`, `pool_max_idle_per_host = 2`, `micro_coalesce_us = 2500`, `micro_coalesce_min_bytes = 0`, а `http2_max_frame_size` и `http2_max_header_list_size` оставлены закомментированными, чтобы применялись нативные браузерные HTTP/2 окна и лимиты из `[[browser_profiles]]`.
+   * Для выравнивания размеров зашифрованных тел (как Uplink, так и Downlink в `anet-server/src/servers/http_stream.rs`) достаточно включить `[stealth].padding_step = "0..96"` на клиенте и сервере.

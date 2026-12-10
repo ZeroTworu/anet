@@ -1,6 +1,6 @@
 # Транспорт `ws://` / `wss://` (WebSocket): топология, режимы работы и настройка
 
-> Актуально на @df620a0
+> Актуально на @072b0b1
 
 ## 1. Режимы развёртывания: напрямую и через CDN / Edge-прокси
 
@@ -284,7 +284,7 @@ websocket_max_session_secs = 1800
 # Размер скользящего окна ReassemblyQueue и таймаут дыры последовательности (мс).
 # Для каналов 250+ Мбит/с рекомендуется увеличивать окно до 4096..8192.
 reassembly_queue_max_size = 2048
-reassembly_gap_timeout_ms = 60
+reassembly_gap_timeout_ms = 150
 
 # Таймауты операций WebSocket (мс / сек)
 write_timeout_ms = 10000
@@ -338,7 +338,7 @@ websocket_path = "/socket"
 # Окно переупорядочивания входящего uplink-трафика на сервере (по умолчанию 2048 / 60 мс).
 # Для каналов 250+ Мбит/с рекомендуется 4096..8192.
 reassembly_queue_max_size = 2048
-reassembly_gap_timeout_ms = 60
+reassembly_gap_timeout_ms = 150
 
 # Таймауты записи, закрытия и HTTP Upgrade / ASTP-рукопожатия (мс / сек)
 write_timeout_ms = 10000
@@ -363,3 +363,15 @@ max_write_buffer_size = 524288
 resume_window_secs = 45
 resume_allow_fresh_fallback = true
 ```
+
+---
+
+## Обновление @072b0b1: H2 Decoy `GET /` при фоллбэке, симметричный Flow-Affinity и стаггеринг пула
+
+1. **HTTP/2 Decoy `GET /` вместо пустого `GOAWAY` на серверах без RFC 8441 (Gcore / Nginx):**
+   * Если сервер/CDN согласовал `ALPN: h2`, но не прислал `SETTINGS_ENABLE_CONNECT_PROTOCOL = 1`, клиент отправляет браузерный HTTP/2 `GET /` (`BrowserProfile::build_h2_decoy_get_request`), сохраняет полученные `Set-Cookie` в `profile.cookie_jar`, вычитывает тело (до `256 КБ`) и держит H2-соединение открытым в фоне `30..90 с`, а перед HTTP/1.1 Upgrade делает браузерную паузу `80..220 мс`.
+2. **Симметричный 5-tuple Flow-Affinity (`[websocket].pool_scheduler`):**
+   * По умолчанию `pool_scheduler = "flow_hash"` (можно переключить обратно на `"round_robin"`). Клиент и сервер используют симметричный хэш внутреннего IP-потока (`anet_common::transport::symmetric_ip_flow_hash`) и per-slot очереди без общего `Mutex`, а сервер дополнительно запоминает `flow_hash -> slot_id` по Uplink, возвращая Downlink того же потока в тот же WS-сокет. Это устраняет искусственное распределение 50/50 и кросс-сокетовое переупорядочивание.
+3. **Стаггеринг старта пула и общий TLS 1.3 `SessionCache`:**
+   * Слоты `1..N` запускаются с разбросом `90..220 мс * slot_idx`, подхватывая TLS 1.3 PSK-тикет от слота `0` без синхронного SYN-шторма.
+   * Базовый `WS_REASSEMBLY_GAP_TIMEOUT_MS` поднят с `60` до `150 мс`.

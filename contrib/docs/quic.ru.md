@@ -1,6 +1,6 @@
 # Архитектура и спецификация транспорта `quic` (ASTP over Obfuscated QUIC)
 
-> Актуально на @8c831ed
+> Актуально на @072b0b1
 
 ---
 
@@ -450,3 +450,17 @@ jitter_ns = "0"                     # "0" (выкл.) | "1000000..5000000" (ал
 > **Примечания:**
 > * **Автоопределение на сервере:** `server.toml` не требует указания `udp_mask` или включения базового `Port Hopping` — сервер обслуживает клиентов в режимах `none`, `xor` и `rtp_vp8` одновременно на одном `quic_bind_to`, автоматически распознаёт `STUN Binding`, `DTLS 1.2 Handshake`, покадровый `RTP/VP8`, `RTCP SR/RR` и ротацию `hop_ssrc`.
 > * **Сертификат `quic_cert`:** Клиент **не использует** системные корневые УЦ при проверке TLS внутри QUIC. Сервер передаёт свой PEM-сертификат `quic_cert` внутри зашифрованного и аутентифицированного ответа `AuthResponse` (Phase IV), а клиент добавляет ровно этот сертификат в изолированный `rustls::RootCertStore` и подключается с фиксированным SNI `"alco"`.
+
+---
+
+## Обновление @072b0b1: Устранение артефактов `rtp_vp8`, MTU-потолка и STUN/DTLS-тайминга
+
+1. **Независимый Downlink SSRC (без RFC 3550 SSRC collision):**
+   * В `anet-common/src/encryption.rs` добавлен `Cipher::derive_hop_ssrc_downlink(hop_epoch)` (доменный байт `0x03`), а сервер (`ClientTransportInfo::active_downlink_ssrc` + `MultiKeyAnetUdpSocket`) подставляет его в исходящие RTP- и RTCP SR/RR-пакеты. Uplink и Downlink больше не используют одинаковый `SSRC`.
+2. **Честные 90 кГц RTP-часы и закрытие кадров без брошенных `M=0`:**
+   * `RtpClockState` в `anet-common/src/udp_finalmask.rs` привязан к монотонному `Instant` (честные `90 000 Гц ± 45` тиков вместо фиксированного шага `30 fps` при burst-трафике).
+   * При паузе `> 18 мс` внутри открытого кадра текущий кадр корректно закрывается маркером `M=1` (`S=0`) перед сменой `PictureID`, исключая «висячие» незакрытые кадры.
+3. **Сквозной расчёт MTU с учётом `max_mtu`, маски и `[stealth].padding_step`:**
+   * Добавлена единая функция `effective_quic_payload_limit(cfg, pad_headroom)` в `anet-common/src/quic_settings.rs`, вычитающая `udp_mask.total_overhead() + pad_headroom` из `min(cfg.max_mtu, PADDING_MTU)`. Применяется к `MtuDiscoveryConfig::upper_bound` и `EndpointConfig::max_udp_payload_size` на клиенте и сервере.
+4. **Ожидание `STUN Binding Response` перед DTLS:**
+   * В `UdpAuthChannel::send` (`anet-client-core/src/auth.rs`) клиент после отправки STUN Binding Request ждёт реальный `STUN Binding Response` от сервера (до `250 мс` с 1 повтором) плюс случайный джиттер `3..15 мс`, прежде чем посылать первый DTLS-фрагмент.
