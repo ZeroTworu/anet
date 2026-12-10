@@ -488,16 +488,14 @@ impl ServerConfig {
     ) -> anet_common::wrtc::colibri::WrtcBweMode {
         let mut mode = wrtc.bwe_mode;
         if let Some(ref raw) = self.wrtc_bwe {
-            if let Ok(parsed) = raw.parse() {
-                mode = parsed;
-            }
+            let Ok(parsed) = raw.parse();
+            mode = parsed;
         }
         if let Ok(parsed_url) = reqwest::Url::parse(&self.dsn) {
             for (k, v) in parsed_url.query_pairs() {
                 if matches!(k.as_ref(), "bwe" | "wrtc_bwe") {
-                    if let Ok(parsed) = v.parse() {
-                        mode = parsed;
-                    }
+                    let Ok(parsed) = v.parse();
+                    mode = parsed;
                 }
             }
         }
