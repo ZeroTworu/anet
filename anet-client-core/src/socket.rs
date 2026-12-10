@@ -242,7 +242,7 @@ impl AsyncUdpSocket for AnetUdpSocket {
         let safe_padding = compute_obfuscated_padding(
             self.udp_mask,
             transmit.contents.len(),
-            self.stealth_config.padding_step,
+            self.stealth_config.padding_spec(),
         );
         let ssrc = self.active_ssrc.load(Ordering::Relaxed).to_be_bytes();
 

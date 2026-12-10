@@ -113,7 +113,11 @@ impl ClientTransport for QuicTransport {
         let auth_handler = AuthHandler::new(&self.config, self.server.server_pub_key.as_deref())?;
         let (auth_response, shared_key) = auth_handler.authenticate(&channel).await?;
 
-        let transport_config = build_transport_config(&quic_cfg, auth_response.mtu as u16)?;
+        let pad_headroom = quic_cfg
+            .udp_mask
+            .mtu_padding_headroom(self.config.stealth.padding_spec());
+        let transport_config =
+            build_transport_config(&quic_cfg, auth_response.mtu as u16, pad_headroom)?;
 
         let cipher = Arc::new(Cipher::new(&shared_key));
         let nonce_prefix: [u8; 4] = auth_response
@@ -133,10 +137,9 @@ impl ClientTransport for QuicTransport {
         let hop_socket = anet_socket.clone();
 
         // Сообщаем серверу через QUIC Transport Parameters (max_udp_payload_size) точный потолок
-        // под выбранную маску и резерв случайного паддинга, чтобы и Downlink помещался в PADDING_MTU.
-        let envelope_limit = (PADDING_MTU
-            - quic_cfg.udp_mask.total_overhead()
-            - quic_cfg.udp_mask.mtu_padding_headroom()) as u16;
+        // под выбранную маску и резерв `[stealth]` паддинга, чтобы и Downlink помещался в PADDING_MTU.
+        let envelope_limit =
+            PADDING_MTU.saturating_sub(quic_cfg.udp_mask.total_overhead() + pad_headroom) as u16;
         let mut ep_config = EndpointConfig::default();
         let _ = ep_config.max_udp_payload_size(envelope_limit.max(1200));
 

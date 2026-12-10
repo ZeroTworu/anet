@@ -66,12 +66,13 @@ impl FragmentConfig {
             let hi = cfg.frag_max_chunks.max(lo);
             (lo, hi)
         };
+        let (min_delay_ns, max_delay_ns) = cfg.jitter_range_ns();
         Self {
             enabled: cfg.frag_enabled,
             min_chunks,
             max_chunks,
-            min_delay_ns: cfg.min_jitter_ns,
-            max_delay_ns: cfg.max_jitter_ns,
+            min_delay_ns,
+            max_delay_ns,
         }
     }
 }

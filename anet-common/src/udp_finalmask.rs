@@ -2,7 +2,7 @@
 //!
 //! - `UdpMask::None`: классический ASTP (+38 Б, 100% совместимость со старыми клиентами).
 //! - `UdpMask::Xor`: чистый криптошум (+38 Б, 0 статичных байт) — все 12 байт нонса
-//!   маскируются keyed PRF `Cipher::header_protection_mask(tag)` + случайный паддинг длин.
+//!   маскируются keyed PRF `Cipher::header_protection_mask(tag)` (паддинг управляется `[stealth]`).
 //! - `UdpMask::RtpVp8`: полноценная WebRTC-мимикрия (+49 Б) — короткие валидные RFC 5389
 //!   `STUN Binding` (с `FINGERPRINT` CRC-32) → `DTLS 1.2 Handshake` (`0x16 0xfe 0xfd`) →
 //!   кадровый `RTP/VP8` (`M`, `S`, групповой `Timestamp`/`PictureID`, `hop_ssrc`) +
@@ -10,7 +10,7 @@
 
 use crate::consts::{NONCE_LEN, NONCE_PREFIX_LEN, PADDING_MTU, TRANSPORT_ENVELOPE_OVERHEAD};
 use crate::encryption::{Cipher, EncryptionError};
-use crate::padding_utils::calculate_padding_needed;
+use crate::padding_utils::PaddingSpec;
 use crate::transport::{LARGE_PACKET_LEN_SENTINEL, unwrap_packet_in_place};
 use anyhow::{Result, anyhow};
 use bytes::{BufMut, Bytes, BytesMut};
@@ -76,12 +76,6 @@ const RTP_FRAME_TIMESTAMP_JITTER: i64 = 180;
 /// Максимальный промежуток внутри одного логического видеокадра (мс).
 const RTP_INTRA_FRAME_MAX_GAP_MS: u64 = 18;
 
-/// Максимальный случайный анти-фингерпринт паддинг поверх `padding_step` (режимы `xor`/`rtp_vp8`).
-pub const RANDOM_PAD_MAX_BYTES: u16 = 96;
-/// Резерв MTU в `quic_settings.rs` для `xor`/`rtp_vp8`, чтобы даже полноразмерные пакеты
-/// bulk-загрузки получали случайный разброс длин без фрагментации IP.
-pub const RANDOM_PAD_MTU_HEADROOM: usize = 48;
-
 /// Смещение эпохи NTP (1900) относительно UNIX (1970) в секундах.
 const NTP_UNIX_EPOCH_OFFSET: u64 = 2_208_988_800;
 
@@ -93,7 +87,7 @@ pub enum UdpMask {
     /// Классический ASTP без дополнительной обёртки (+38 Б, max MTU 1412 Б).
     #[default]
     None = 0,
-    /// Чистый криптошум: keyed Header Protection всех 12 байт нонса + рандомный паддинг (+38 Б).
+    /// Чистый криптошум: keyed Header Protection всех 12 байт нонса (+38 Б).
     Xor = 1,
     /// WebRTC-мимикрия: STUN → DTLS 1.2 Handshake → кадровый RTP/VP8 + RTCP + HP (+49 Б).
     RtpVp8 = 2,
@@ -113,13 +107,10 @@ impl UdpMask {
         }
     }
 
-    /// Резерв MTU под случайный анти-фингерпринт паддинг для bulk-пакетов.
+    /// Резерв MTU под случайный диапазон паддинга из `[stealth]` (`0`, если паддинг отключён или задан шагом).
     #[inline]
-    pub const fn mtu_padding_headroom(self) -> usize {
-        match self {
-            UdpMask::None => 0,
-            UdpMask::Xor | UdpMask::RtpVp8 => RANDOM_PAD_MTU_HEADROOM,
-        }
+    pub const fn mtu_padding_headroom(self, padding_spec: PaddingSpec) -> usize {
+        padding_spec.mtu_headroom()
     }
 
     /// Использует ли режим каноничную последовательность `STUN Binding → DTLS 1.2 Handshake`.
@@ -704,36 +695,16 @@ pub fn extract_rtp_ssrc(raw: &[u8]) -> Option<[u8; NONCE_PREFIX_LEN]> {
 // Анти-фингерпринт паддинг длин и упаковка/распаковка Data Plane
 // ============================================================================
 
-/// Вычисляет безопасный размер паддинга (в байтах) с учётом `padding_step`, случайного
-/// анти-фингерпринт джиттера (`0..=96` Б для `xor`/`rtp_vp8`) и потолка `PADDING_MTU`.
+/// Вычисляет безопасный размер паддинга (в байтах) строго по спецификации `[stealth]`
+/// (`Disabled` / `Step(N)` / `Range { min, max }`) с жёстким потолком `PADDING_MTU`.
 #[inline]
-pub fn compute_obfuscated_padding(mask: UdpMask, payload_len: usize, padding_step: u16) -> u16 {
+pub fn compute_obfuscated_padding(
+    mask: UdpMask,
+    payload_len: usize,
+    padding_spec: PaddingSpec,
+) -> u16 {
     let base_wire_len = payload_len + mask.total_overhead();
-    let max_room = PADDING_MTU.saturating_sub(base_wire_len);
-    if max_room == 0 {
-        return 0;
-    }
-
-    match mask {
-        UdpMask::None => {
-            let step_pad = calculate_padding_needed(base_wire_len, padding_step);
-            if usize::from(step_pad) > max_room {
-                0
-            } else {
-                step_pad
-            }
-        }
-        UdpMask::Xor | UdpMask::RtpVp8 => {
-            // Случайный разброс длины разрушает пики управляющих пакетов (85/140/146 Б),
-            // одинаковые пары PATH_CHALLENGE (1253 Б) и регулярный шаг хвоста bulk-burst.
-            let cap = max_room.min(usize::from(RANDOM_PAD_MAX_BYTES)) as u16;
-            if cap == 0 {
-                0
-            } else {
-                OsRng.gen_range(0u16..=cap)
-            }
-        }
-    }
+    padding_spec.calculate_bounded(base_wire_len, PADDING_MTU)
 }
 
 /// Упаковывает, шифрует и маскирует датаграмму Data Plane за одну аллокацию `BytesMut`.
@@ -1104,5 +1075,38 @@ mod tests {
         assert_eq!(parse_optional_range_u64("90", 5, 3600), Some((90, 90)));
         assert_eq!(parse_optional_port_range("20000..30000"), Some((20000, 30000)));
         assert_eq!(parse_optional_port_range(""), None);
+    }
+
+    #[test]
+    fn obfuscated_padding_honors_stealth_spec() {
+        assert_eq!(
+            compute_obfuscated_padding(UdpMask::RtpVp8, 1370, PaddingSpec::Disabled),
+            0
+        );
+        assert_eq!(
+            UdpMask::RtpVp8.mtu_padding_headroom(PaddingSpec::Disabled),
+            0
+        );
+        assert_eq!(
+            UdpMask::RtpVp8.mtu_padding_headroom(PaddingSpec::Step(64)),
+            0
+        );
+        assert_eq!(
+            UdpMask::RtpVp8.mtu_padding_headroom(PaddingSpec::Range { min: 0, max: 96 }),
+            48
+        );
+        // base_wire_len = 200 + 49 = 249 -> next multiple of 64 is 256 -> pad = 7
+        assert_eq!(
+            compute_obfuscated_padding(UdpMask::RtpVp8, 200, PaddingSpec::Step(64)),
+            7
+        );
+        for _ in 0..16 {
+            let p = compute_obfuscated_padding(
+                UdpMask::Xor,
+                400,
+                PaddingSpec::Range { min: 8, max: 64 },
+            );
+            assert!((8..=64).contains(&p));
+        }
     }
 }

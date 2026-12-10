@@ -50,7 +50,7 @@ where
 
 struct WsSessionPool {
     client_info: Arc<ClientTransportInfo>,
-    padding_step: u16,
+    padding_step: anet_common::padding_utils::PaddingSpec,
     rx_router: Arc<Mutex<mpsc::Receiver<Bytes>>>,
     uplink_tx: mpsc::Sender<Vec<(u64, Bytes)>>,
     active_sockets: AtomicUsize,
@@ -608,7 +608,7 @@ async fn handle_session(
 
             let pool = Arc::new(WsSessionPool {
                 client_info: client_info.clone(),
-                padding_step: config.stealth.padding_step,
+                padding_step: config.stealth.padding_spec(),
                 rx_router: Arc::new(Mutex::new(rx_router)),
                 uplink_tx,
                 active_sockets: AtomicUsize::new(1),

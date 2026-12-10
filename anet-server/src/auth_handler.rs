@@ -18,7 +18,7 @@ use anet_common::consts::{NONCE_LEN, PROTO_PAD_FIELD_OVERHEAD};
 use anet_common::crypto_utils;
 use anet_common::dto::BillingType as DtoBillingType;
 use anet_common::encryption::Cipher;
-use anet_common::padding_utils::{calculate_padding_needed, generate_random_padding};
+use anet_common::padding_utils::{PaddingSpec, generate_random_padding};
 use anet_common::protocol::{
     message::Content, AuthDenyNotification, AuthResponse, BillingType as ProtoBillingType,
     DhClientExchange, DhServerExchange, EncryptedAuthRequest, EncryptedAuthResponse,
@@ -38,7 +38,7 @@ pub struct ServerAuthHandler {
     server_signing_key: SigningKey,
     handshake_cipher: Arc<Cipher>,
     quic_cert_pem: String,
-    padding_step: u16,
+    padding_spec: PaddingSpec,
     wrtc_mtu_cap: Option<u16>,
     resume_allow_fresh_fallback: bool,
 }
@@ -278,7 +278,7 @@ impl ServerAuthHandler {
         auth_provider: Arc<AuthProvider>,
         server_signing_key: SigningKey,
         quic_cert_pem: String,
-        padding_step: u16,
+        padding_spec: impl Into<PaddingSpec>,
     ) -> Self {
         let pub_key_bytes = server_signing_key.verifying_key().to_bytes();
         let handshake_cipher = Arc::new(crypto_utils::create_handshake_cipher(&pub_key_bytes));
@@ -290,7 +290,7 @@ impl ServerAuthHandler {
             server_signing_key,
             handshake_cipher,
             quic_cert_pem,
-            padding_step,
+            padding_spec: padding_spec.into(),
             wrtc_mtu_cap: None,
             resume_allow_fresh_fallback: true,
         }
@@ -366,7 +366,7 @@ impl ServerAuthHandler {
                 };
                 let wire_len = resp_msg.encoded_len() + NONCE_LEN + PROTO_PAD_FIELD_OVERHEAD;
                 resp_msg.padding =
-                    generate_random_padding(calculate_padding_needed(wire_len, self.padding_step));
+                    generate_random_padding(self.padding_spec.calculate_unbounded(wire_len));
                 let resp_bytes = self.encode_obfuscated_packet(resp_msg)?;
                 Ok((Some(resp_bytes), None))
             }
@@ -508,7 +508,7 @@ impl ServerAuthHandler {
 
                 let wire_len = response_message.encoded_len() + 16;
                 response_message.padding =
-                    generate_random_padding(calculate_padding_needed(wire_len, self.padding_step));
+                    generate_random_padding(self.padding_spec.calculate_unbounded(wire_len));
 
                 Ok(response_message)
             }
@@ -527,7 +527,7 @@ impl ServerAuthHandler {
 
                 let wire_len = response_message.encoded_len() + 16;
                 response_message.padding =
-                    generate_random_padding(calculate_padding_needed(wire_len, self.padding_step));
+                    generate_random_padding(self.padding_spec.calculate_unbounded(wire_len));
 
                 Ok(response_message)
             }
@@ -581,10 +581,8 @@ impl ServerAuthHandler {
                     padding: vec![],
                 };
                 let wire_len = deny_msg.encoded_len() + NONCE_LEN + PROTO_PAD_FIELD_OVERHEAD;
-                deny_msg.padding = generate_random_padding(calculate_padding_needed(
-                    wire_len,
-                    self.padding_step,
-                ));
+                deny_msg.padding =
+                    generate_random_padding(self.padding_spec.calculate_unbounded(wire_len));
                 return Ok((deny_msg, None));
             }
 
@@ -646,10 +644,9 @@ impl ServerAuthHandler {
                         };
                         let wire_len =
                             deny_msg.encoded_len() + NONCE_LEN + PROTO_PAD_FIELD_OVERHEAD;
-                        deny_msg.padding = generate_random_padding(calculate_padding_needed(
-                            wire_len,
-                            self.padding_step,
-                        ));
+                        deny_msg.padding = generate_random_padding(
+                            self.padding_spec.calculate_unbounded(wire_len),
+                        );
                         return Ok((deny_msg, None));
                     }
                 }
@@ -714,10 +711,9 @@ impl ServerAuthHandler {
                         };
                         let wire_len =
                             deny_msg.encoded_len() + NONCE_LEN + PROTO_PAD_FIELD_OVERHEAD;
-                        deny_msg.padding = generate_random_padding(calculate_padding_needed(
-                            wire_len,
-                            self.padding_step,
-                        ));
+                        deny_msg.padding = generate_random_padding(
+                            self.padding_spec.calculate_unbounded(wire_len),
+                        );
                         return Ok((deny_msg, None));
                     }
                 }
@@ -829,10 +825,10 @@ impl ServerAuthHandler {
             content: Some(Content::AuthResponse(response_payload.clone())),
             padding: vec![],
         };
-        inner_msg.padding = generate_random_padding(calculate_padding_needed(
-            inner_msg.encoded_len() + PROTO_PAD_FIELD_OVERHEAD,
-            self.padding_step,
-        ));
+        inner_msg.padding = generate_random_padding(
+            self.padding_spec
+                .calculate_unbounded(inner_msg.encoded_len() + PROTO_PAD_FIELD_OVERHEAD),
+        );
 
         let mut raw_resp = Vec::new();
         inner_msg.encode(&mut raw_resp)?;
@@ -849,10 +845,11 @@ impl ServerAuthHandler {
             })),
             padding: vec![],
         };
-        outer_msg.padding = generate_random_padding(calculate_padding_needed(
-            outer_msg.encoded_len() + NONCE_LEN + PROTO_PAD_FIELD_OVERHEAD,
-            self.padding_step,
-        ));
+        outer_msg.padding = generate_random_padding(
+            self.padding_spec.calculate_unbounded(
+                outer_msg.encoded_len() + NONCE_LEN + PROTO_PAD_FIELD_OVERHEAD,
+            ),
+        );
 
         Ok((outer_msg, Some((client_info, response_payload))))
     }

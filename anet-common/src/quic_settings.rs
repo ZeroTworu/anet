@@ -84,7 +84,11 @@ fn calculate_window_from_bdp(mbps: u32, rtt_ms: u32) -> u64 {
     (bdp * 5 / 2).max(1_048_576)
 }
 
-pub fn build_transport_config(cfg: &QuicConfig, mtu: u16) -> Result<TransportConfig> {
+pub fn build_transport_config(
+    cfg: &QuicConfig,
+    mtu: u16,
+    pad_headroom: usize,
+) -> Result<TransportConfig> {
     let mut config = TransportConfig::default();
     let rtt_duration = Duration::from_millis(cfg.expected_rtt_ms.max(1) as u64);
 
@@ -132,10 +136,9 @@ pub fn build_transport_config(cfg: &QuicConfig, mtu: u16) -> Result<TransportCon
         .stream_receive_window(VarInt::from_u64(final_stream_receive_window)?)
         .send_window(final_send_window);
 
-    // Настройка MTU Discovery с учётом оверхеда выбранной UDP-маски и резерва под рандомный паддинг
+    // Настройка MTU Discovery с учётом оверхеда выбранной UDP-маски и резерва под `[stealth]` паддинг
     let total_overhead = cfg.udp_mask.total_overhead();
-    let pad_headroom = cfg.udp_mask.mtu_padding_headroom();
-    let envelope_limit = (PADDING_MTU - total_overhead - pad_headroom) as u16;
+    let envelope_limit = PADDING_MTU.saturating_sub(total_overhead + pad_headroom) as u16;
     let initial_mtu = mtu.min(envelope_limit).max(1200);
     let max_mtu = cfg.max_mtu.min(envelope_limit).max(initial_mtu);
     let mut mtu_config = MtuDiscoveryConfig::default();

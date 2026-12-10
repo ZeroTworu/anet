@@ -9,7 +9,6 @@ use anet_common::consts::{
 };
 use anet_common::encryption::Cipher;
 use anet_common::handshake_fragmentation::FragmentConfig;
-use anet_common::padding_utils::calculate_padding_needed;
 use anet_common::protocol::AuthResponse;
 use anet_common::ssh_stealth::{
     derive_ssh_gate_private_key_from_b64, openssh_preferred_client, SshHandshakeFragStream,
@@ -431,8 +430,8 @@ async fn send_to_server(
     nonce_prefix: [u8; 4],
     mut stop_rx: oneshot::Receiver<()>,
 ) -> Result<Option<(ReadHalf<DuplexStream>, FrameReader)>> {
-    let padding_step = stealth.padding_step;
-    let jitter_enabled = stealth.max_jitter_ns > stealth.min_jitter_ns;
+    let padding_spec = stealth.padding_spec();
+    let jitter_enabled = stealth.is_jitter_enabled();
     let mut rng = StdRng::from_entropy();
     let mut pending = FuturesUnordered::<BoxFuture<'static, Bytes>>::new();
     let mut input_open = true;
@@ -441,12 +440,7 @@ async fn send_to_server(
     let encrypt_into = |packet: Bytes, buf: &mut BytesMut| -> Result<()> {
         let seq = sequence.fetch_add(1, Ordering::Relaxed);
         let total_len = packet.len() + TRANSPORT_ENVELOPE_OVERHEAD;
-        let pad = calculate_padding_needed(total_len, padding_step);
-        let safe_pad = if total_len + usize::from(pad) > PADDING_MTU {
-            0
-        } else {
-            pad
-        };
+        let safe_pad = padding_spec.calculate_bounded(total_len, PADDING_MTU);
         let encrypted = wrap_packet(&cipher, &nonce_prefix, seq, packet, safe_pad)?;
         frame_packet_into(buf, &encrypted);
         Ok(())
@@ -608,7 +602,12 @@ fn schedule_with_jitter(
     stealth: &StealthConfig,
     rng: &mut StdRng,
 ) {
-    let delay = rng.gen_range(stealth.min_jitter_ns..=stealth.max_jitter_ns);
+    let (min_ns, max_ns) = stealth.jitter_range_ns();
+    let delay = if min_ns >= max_ns {
+        max_ns
+    } else {
+        rng.gen_range(min_ns..=max_ns)
+    };
     pending.push(
         async move {
             if delay > 0 {

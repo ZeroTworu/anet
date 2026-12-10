@@ -46,7 +46,7 @@ interval_minutes = 1
 #                                     ?tls_frag=1|0, ?tfrag=10..20, ?tdelay=0
 #   AHTTP: ?stream=1|0, ?poll=1|0, ?cdn=1 (48 КБ + ?poll=1), ?method=POST, ?budget=BYTES, ?pool=N
 #   WSS:   ?pool=N / ?mux=N (1..8)
-#   QUIC:  ?mask=none|xor|rtp_vp8|stun, ?hop_interval=120..300, ?hop_ports=20000..30000
+#   QUIC:  ?mask=none|xor|rtp_vp8, ?hop_interval=120..300, ?hop_ports=20000..30000
 #   IMAP:  ?acc=user:pass&acc=..., ?max_batch_kb=N, ?batch_coalesce_ms=N, ?fetch_max_messages=N,
 #          ?idle_active_poll_ms=N, ?idle_active_window_ms=N, ?idle_refresh_interval_ms=N,
 #          ?expunge_batch_size=N, ?expunge_idle_delay_ms=N, ?max_inflight_batches=N,
@@ -242,9 +242,11 @@ frag_max_chunks = 3
 # Пресет 2 (Мягкий DPI, без задержек):   tls_frag_enabled = true, tls_frag_length = "10..20", tls_frag_delay_ms = "0", frag_enabled = false
 # Пресет 3 (QUIC / SSH / VNC хендшейк):  tls_frag_enabled = false, frag_enabled = true, frag_chunks = "2..4"
 
-min_jitter_ns = 1000000   # 1 ms
-max_jitter_ns = 5000000   # 5 ms
-padding_step = 64
+# Паддинг (`padding_step` / алиас `padding`) и джиттер (`jitter_ns` / алиас `jitter`) в формате "X..Y" или "N":
+#   padding_step = "0" (выкл.) | "0..96" (случайный диапазон, рек. для DPI) | "64" (шаг выравнивания; legacy числа тоже поддерживаются)
+#   jitter_ns    = "0" (выкл.) | "1000000..5000000" (1..5 ms; legacy min_jitter_ns / max_jitter_ns тоже поддерживаются)
+padding_step = "0"
+jitter_ns = "0"
 # -------------------------------------------------------------------------
 # Маскировка TLS-отпечатка BoringSSL (JA3/JA4) и синхронизация с HTTP (L4/L7)
 # -------------------------------------------------------------------------
@@ -303,9 +305,9 @@ max_mtu = 1400
 keep_alive_interval_seconds = 20
 
 # Режим маскировки UDP-заголовка QUIC (настраивается на клиенте, сервер определяет автоматически):
-#   "none"    — классический ASTP без маскировки (+38 Б, макс. MTU 1412 Б; для прямых каналов)
-#   "xor"     — ключевой Header Protection всех 12 байт nonce (0 статических байт) + случайный паддинг (+38 Б, макс. MTU 1364 Б)
-#   "rtp_vp8" — [рекомендуемый] STUN FINGERPRINT -> DTLS 1.2 Handshake -> покадровый RTP/VP8 + RTCP SR/RR (+49 Б, макс. MTU 1353 Б)
+#   "none"    — классический ASTP без маскировки (+38 Б, макс. MTU 1412 Б без range-паддинга / 1364 Б с "0..96")
+#   "xor"     — ключевой Header Protection всех 12 байт nonce (0 статических байт; +38 Б, макс. MTU 1412 Б / 1364 Б с "0..96")
+#   "rtp_vp8" — [рекомендуемый] STUN FINGERPRINT -> DTLS 1.2 Handshake -> покадровый RTP/VP8 + RTCP SR/RR (+49 Б, макс. MTU 1401 Б / 1353 Б с "0..96")
 udp_mask = "rtp_vp8"
 
 # Принудительная ротация UDP 5-tuple (Port Hopping):

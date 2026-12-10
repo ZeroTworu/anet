@@ -45,8 +45,11 @@ impl VpnHandler {
             .first()
             .ok_or_else(|| anyhow::anyhow!("No servers defined in [[servers]]"))?;
         let quic_cfg = first_server.effective_quic_config(&self.config.quic_transport);
+        let pad_headroom = quic_cfg
+            .udp_mask
+            .mtu_padding_headroom(self.config.stealth.padding_spec());
         let transport_config =
-            build_transport_config(&quic_cfg, auth_response.mtu as u16)?;
+            build_transport_config(&quic_cfg, auth_response.mtu as u16, pad_headroom)?;
 
         // 2. Создание сокета (AnetUdpSocket)
         let addr_str = first_server.endpoint()?;

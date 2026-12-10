@@ -4,7 +4,7 @@ use anet_common::consts::{MAX_PACKET_SIZE, NONCE_LEN, PROTO_PAD_FIELD_OVERHEAD};
 use anet_common::crypto_utils::{self, derive_shared_key, generate_key_fingerprint, sign_data};
 use anet_common::encryption::Cipher;
 use anet_common::handshake_fragmentation::{FragmentConfig, send_fragmented_datagrams};
-use anet_common::padding_utils::{calculate_padding_needed, generate_random_padding};
+use anet_common::padding_utils::{PaddingSpec, generate_random_padding};
 use anet_common::protocol::{
     AuthRequest, AuthResponse, DhClientExchange, EncryptedAuthRequest, EncryptedAuthResponse,
     Message as AnetMessage, message::Content,
@@ -214,7 +214,7 @@ pub struct AuthHandler {
     signing_key: SigningKey,
     client_public_key: VerifyingKey,
     client_id: String,
-    padding_step: u16,
+    padding_spec: PaddingSpec,
     frag_cfg: FragmentConfig,
     resume_session_id: Option<String>,
 }
@@ -267,7 +267,7 @@ impl AuthHandler {
             signing_key,
             client_public_key,
             client_id,
-            padding_step: cfg.stealth.padding_step,
+            padding_spec: cfg.stealth.padding_spec(),
             frag_cfg: FragmentConfig::from_stealth(&cfg.stealth),
             resume_session_id,
         })
@@ -340,7 +340,7 @@ impl AuthHandler {
         };
 
         let current_wire_len = dh_init_msg.encoded_len() + NONCE_LEN + PROTO_PAD_FIELD_OVERHEAD;
-        let needed = calculate_padding_needed(current_wire_len, self.padding_step);
+        let needed = self.padding_spec.calculate_unbounded(current_wire_len);
         dh_init_msg.padding = generate_random_padding(needed);
 
         let request_packet = self.create_handshake_packet(&dh_init_msg)?;
@@ -528,7 +528,7 @@ impl AuthHandler {
         };
 
         let current_wire_len = auth_payload.encoded_len() + PROTO_PAD_FIELD_OVERHEAD;
-        let needed = calculate_padding_needed(current_wire_len, self.padding_step);
+        let needed = self.padding_spec.calculate_unbounded(current_wire_len);
         auth_payload.padding = generate_random_padding(needed);
 
         let mut raw_auth_request = Vec::new();
@@ -549,7 +549,7 @@ impl AuthHandler {
         };
 
         let outer_len = wrapped_msg.encoded_len() + NONCE_LEN + PROTO_PAD_FIELD_OVERHEAD;
-        let needed = calculate_padding_needed(outer_len, self.padding_step);
+        let needed = self.padding_spec.calculate_unbounded(outer_len);
         wrapped_msg.padding = generate_random_padding(needed);
 
         let handshake_cipher = crypto_utils::create_handshake_cipher(&self.server_pub_key_bytes);

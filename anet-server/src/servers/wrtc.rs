@@ -334,7 +334,7 @@ pub async fn run_wrtc_server(
         let tun_clone = tun_tx.clone();
         let clients_map = active_clients.clone();
         let srv_id = server_endpoint_id.clone();
-        let padding_step = config.stealth.padding_step;
+        let padding_step = config.stealth.padding_spec();
         let min_tun_mtu_global = config.wrtc.min_tun_mtu.clamp(576, 1500);
         let wrtc_max_tun_mtu_global =
             (config.wrtc.max_video_batch_bytes.clamp(400, 1400) + 30) as u16;
@@ -1369,7 +1369,7 @@ pub async fn run_wrtc_server(
                                                                             let seq = c_info
                                                                                 .sequence
                                                                                 .fetch_add(1, Ordering::Relaxed);
-                                                                            let effective_pad = if p2p_active || client_uses_video || dl_stalled { 0 } else { padding_step };
+                                                                            let effective_pad = if p2p_active || client_uses_video || dl_stalled { anet_common::padding_utils::PaddingSpec::Disabled } else { padding_step };
                                                                             if let Ok(encrypted) = wrap_packet_padded(
                                                                                 &c_info.cipher,
                                                                                 &c_info.nonce_prefix,

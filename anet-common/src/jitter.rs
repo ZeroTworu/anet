@@ -3,7 +3,6 @@ use crate::consts::{
     COALESCE_BUDGET_BYTES, CRYPTO_COALESCE_BUDGET_BYTES, MAX_PENDING_JITTER_PACKETS, PADDING_MTU,
 };
 use crate::encryption::Cipher;
-use crate::padding_utils::calculate_padding_needed;
 use crate::stream_framing::{FrameReader, frame_packet_into};
 use crate::transport::{unwrap_packet_bytes_in_place, wrap_packet};
 use anyhow::{Result, anyhow};
@@ -30,7 +29,8 @@ pub async fn bridge_with_jitter<S>(
 where
     S: AsyncWriteExt + Unpin + Send + 'static,
 {
-    let jitter_enabled = config.max_jitter_ns > config.min_jitter_ns;
+    let (min_jitter_ns, max_jitter_ns) = config.jitter_range_ns();
+    let jitter_enabled = max_jitter_ns > 0;
     let mut rng = StdRng::from_entropy();
     let mut pending = FuturesUnordered::<BoxFuture<'static, Bytes>>::new();
     let mut input_open = true;
@@ -45,7 +45,7 @@ where
         } else if pending.is_empty() {
             match rx.recv().await {
                 Some(packet) => {
-                    schedule_with_jitter(&mut pending, packet, &config, &mut rng);
+                    schedule_with_jitter(&mut pending, packet, min_jitter_ns, max_jitter_ns, &mut rng);
                     continue;
                 }
                 None => {
@@ -60,7 +60,7 @@ where
                 packet = rx.recv() => {
                     match packet {
                         Some(packet) => {
-                            schedule_with_jitter(&mut pending, packet, &config, &mut rng);
+                            schedule_with_jitter(&mut pending, packet, min_jitter_ns, max_jitter_ns, &mut rng);
                             continue;
                         }
                         None => {
@@ -109,8 +109,9 @@ pub async fn bridge_crypto_stream_with_jitter<S>(
 where
     S: AsyncWriteExt + Unpin + Send + 'static,
 {
-    let padding_step = config.padding_step;
-    let jitter_enabled = config.max_jitter_ns > config.min_jitter_ns;
+    let padding_spec = config.padding_spec();
+    let (min_jitter_ns, max_jitter_ns) = config.jitter_range_ns();
+    let jitter_enabled = max_jitter_ns > 0;
     let mut rng = StdRng::from_entropy();
     let mut pending = FuturesUnordered::<BoxFuture<'static, Bytes>>::new();
     let mut input_open = true;
@@ -119,12 +120,7 @@ where
     let encrypt_into = |packet: Bytes, buf: &mut BytesMut| -> Result<()> {
         let seq = sequence.fetch_add(1, Ordering::Relaxed);
         let total_len = packet.len() + 38;
-        let pad = calculate_padding_needed(total_len, padding_step);
-        let safe_pad = if total_len + (pad as usize) > PADDING_MTU {
-            0
-        } else {
-            pad
-        };
+        let safe_pad = padding_spec.calculate_bounded(total_len, PADDING_MTU);
 
         let encrypted = wrap_packet(&cipher, &nonce_prefix, seq, packet, safe_pad)?;
         frame_packet_into(buf, &encrypted);
@@ -144,7 +140,7 @@ where
         } else if pending.is_empty() {
             match rx.recv().await {
                 Some(packet) => {
-                    schedule_with_jitter(&mut pending, packet, &config, &mut rng);
+                    schedule_with_jitter(&mut pending, packet, min_jitter_ns, max_jitter_ns, &mut rng);
                     continue;
                 }
                 None => {
@@ -159,7 +155,7 @@ where
                 packet = rx.recv() => {
                     match packet {
                         Some(packet) => {
-                            schedule_with_jitter(&mut pending, packet, &config, &mut rng);
+                            schedule_with_jitter(&mut pending, packet, min_jitter_ns, max_jitter_ns, &mut rng);
                             continue;
                         }
                         None => {
@@ -214,10 +210,15 @@ where
 fn schedule_with_jitter(
     pending: &mut FuturesUnordered<BoxFuture<'static, Bytes>>,
     packet: Bytes,
-    config: &StealthConfig,
+    min_jitter_ns: u64,
+    max_jitter_ns: u64,
     rng: &mut StdRng,
 ) {
-    let delay = rng.gen_range(config.min_jitter_ns..=config.max_jitter_ns);
+    let delay = if min_jitter_ns >= max_jitter_ns {
+        max_jitter_ns
+    } else {
+        rng.gen_range(min_jitter_ns..=max_jitter_ns)
+    };
     pending.push(
         async move {
             if delay > 0 {

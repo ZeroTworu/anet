@@ -1,6 +1,6 @@
 use crate::consts::{NONCE_LEN, NONCE_PREFIX_LEN, PADDING_MTU, TRANSPORT_ENVELOPE_OVERHEAD};
 use crate::encryption::{Cipher, EncryptionError};
-use crate::padding_utils::calculate_padding_needed;
+use crate::padding_utils::PaddingSpec;
 use anyhow::{Result, anyhow};
 use bytes::{BufMut, Bytes, BytesMut};
 
@@ -106,23 +106,20 @@ pub fn wrap_packet_slice_with_headroom(
     Ok(final_packet)
 }
 
-/// Applies the configured transport padding and encrypts an owned packet.
+/// Applies the configured transport padding (`PaddingSpec` or legacy `u16` step) and encrypts an owned packet.
 #[inline]
 pub fn wrap_packet_padded(
     cipher: &Cipher,
     nonce_prefix: &[u8; NONCE_PREFIX_LEN],
     sequence: u64,
     payload: Bytes,
-    padding_step: u16,
+    padding: impl Into<PaddingSpec>,
 ) -> Result<Bytes, EncryptionError> {
     let wire_len_without_padding = payload.len() + TRANSPORT_ENVELOPE_OVERHEAD;
-    let requested_padding = calculate_padding_needed(wire_len_without_padding, padding_step);
-    let padding = if wire_len_without_padding + usize::from(requested_padding) <= PADDING_MTU {
-        requested_padding
-    } else {
-        0
-    };
-    wrap_packet_slice(cipher, nonce_prefix, sequence, &payload, padding)
+    let pad = padding
+        .into()
+        .calculate_bounded(wire_len_without_padding, PADDING_MTU);
+    wrap_packet_slice(cipher, nonce_prefix, sequence, &payload, pad)
 }
 
 /// Расшифровывает пакет, полученный от удаленной стороны, и возвращает `(sequence, payload)`.

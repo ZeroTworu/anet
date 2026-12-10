@@ -757,7 +757,7 @@ impl ClientTransport for AHttpTransport {
         ));
         let downlink_sink_abort = downlink_sink_task.abort_handle();
 
-        let padding_step = self.config.stealth.padding_step;
+        let padding_step = self.config.stealth.padding_spec();
         let config_ahttp = self.config.ahttp.clone();
 
         let reauth_ctx = Arc::new(AhttpReauthContext {

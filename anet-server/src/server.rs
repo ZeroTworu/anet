@@ -79,7 +79,7 @@ impl ANetServer {
             .min(u16::MAX as usize) as u16;
         let ac = ServerAuthHandler::new(
             reg.clone(), dh.clone(), a_prov, sign_key,
-            cfg_ref.crypto.quic_cert.clone(), cfg_ref.stealth.padding_step,
+            cfg_ref.crypto.quic_cert.clone(), cfg_ref.stealth.padding_spec(),
         )
         .with_wrtc_mtu_cap(wrtc_mtu_cap)
         .with_resume_allow_fresh_fallback(cfg_ref.websocket.resume_allow_fresh_fallback);

@@ -157,7 +157,7 @@ impl AsyncUdpSocket for MultiKeyAnetUdpSocket {
             let safe_padding = compute_obfuscated_padding(
                 mask,
                 transmit.contents.len(),
-                self.stealth_config.padding_step,
+                self.stealth_config.padding_spec(),
             );
             let ssrc = info.active_ssrc();
 

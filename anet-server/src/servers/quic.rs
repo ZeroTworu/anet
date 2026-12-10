@@ -45,7 +45,8 @@ fn build_quinn_config(cfg: &Config) -> Result<QuinnServerConfig> {
     let mut s_cfg = QuinnServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(
         server_crypto,
     )?));
-    let t_cfg = build_transport_config(&cfg.quic_transport, cfg.network.mtu)?;
+    let pad_headroom = cfg.stealth.padding_spec().mtu_headroom();
+    let t_cfg = build_transport_config(&cfg.quic_transport, cfg.network.mtu, pad_headroom)?;
     s_cfg.transport_config(Arc::new(t_cfg));
     Ok(s_cfg)
 }

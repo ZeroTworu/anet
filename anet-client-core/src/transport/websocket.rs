@@ -614,7 +614,7 @@ async fn run_client_socket(
     downlink_tx: mpsc::Sender<(u64, Vec<(u64, Bytes)>)>,
     mut global_stop_rx: watch::Receiver<bool>,
     ws_cfg: ClientWsConfig,
-    padding_step: u16,
+    padding_step: anet_common::padding_utils::PaddingSpec,
     rotation_dur: Duration,
     slot_idx: usize,
 ) -> SocketExit {
@@ -1202,7 +1202,7 @@ async fn run_slot_worker(
             downlink_tx.clone(),
             global_stop_rx.clone(),
             ws_cfg.clone(),
-            config.stealth.padding_step,
+            config.stealth.padding_spec(),
             rotation_dur,
             slot_idx,
         )

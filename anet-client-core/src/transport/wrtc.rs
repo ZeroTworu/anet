@@ -1009,7 +1009,7 @@ impl ClientTransport for WrtcTransport {
         let target_srv_tx = target_server_id.clone();
         let cipher_tx = cipher.clone();
         let sequence_tx = sequence.clone();
-        let padding_step = self.config.stealth.padding_step;
+        let padding_step = self.config.stealth.padding_spec();
         let p2p_uplink = p2p_session_opt.clone();
         let first_client_rx_tx = first_client_rx.clone();
         let last_video_rx_secs = Arc::new(AtomicU64::new(0));

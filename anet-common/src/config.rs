@@ -6,6 +6,7 @@ use crate::consts::{
     WRTC_UDP_ICE_SOCKET_COUNT, WRTC_UPLINK_BURST_MAX_PACKETS, WRTC_UPLINK_PACING_NS_PER_BYTE,
     WRTC_VIDEO_BATCH_MAX_PACKETS, WRTC_VIDEO_MTU_OVERHEAD,
 };
+use crate::padding_utils::PaddingSpec;
 use serde::{Deserialize, Deserializer, Serialize};
 
 fn default_tls_verify_peer() -> bool {
@@ -17,6 +18,10 @@ fn default_tls_frag_length() -> String {
 }
 
 fn default_tls_frag_delay_ms() -> String {
+    "0".to_string()
+}
+
+fn default_padding_step() -> String {
     "0".to_string()
 }
 
@@ -110,12 +115,28 @@ where
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct StealthConfig {
-    /// Минимальная задержка джиттера (наносекунды)
+    /// Диапазон задержки джиттера в наносекундах в формате `"X..Y"` или `"N"` (`"0"` — отключён).
+    /// Поддерживает алиас `jitter`. Если задан — имеет приоритет над `min_jitter_ns` / `max_jitter_ns`.
+    #[serde(
+        default,
+        alias = "jitter",
+        deserialize_with = "deserialize_opt_range_string"
+    )]
+    pub jitter_ns: Option<String>,
+    /// [Legacy] Минимальная задержка джиттера (наносекунды). Используйте `jitter_ns = "X..Y"`.
     pub min_jitter_ns: u64,
-    /// Максимальная задержка джиттера (наносекунды)
+    /// [Legacy] Максимальная задержка джиттера (наносекунды). Используйте `jitter_ns = "X..Y"`.
     pub max_jitter_ns: u64,
-    /// Шаг выравнивания паддинга (байты)
-    pub padding_step: u16,
+    /// Паддинг пакетов в байтах (поддерживает алиас `padding`):
+    /// - `"0"` / `0` — отключён;
+    /// - `"X..Y"` (напр. `"0..96"`, `"16..64"`) — случайный анти-фингерпринт паддинг в диапазоне `[X..=Y]` Б;
+    /// - `"N"` / `N` (напр. `"64"` / `64`) — классическое выравнивание длины до кратного `N` Б.
+    #[serde(
+        default = "default_padding_step",
+        alias = "padding",
+        deserialize_with = "deserialize_range_string"
+    )]
+    pub padding_step: String,
 
     /// Старая ASTP-фрагментация первого пакета рукопожатия (уровень L4 поверх UDP/TCP для QUIC и VNC).
     /// НЕ влияет на TLS ClientHello — для разрезки TLS рукопожатия используйте `tls_frag_enabled`.
@@ -165,9 +186,10 @@ pub struct StealthConfig {
 impl Default for StealthConfig {
     fn default() -> Self {
         Self {
+            jitter_ns: None,
             min_jitter_ns: 0,
             max_jitter_ns: 0,
-            padding_step: 0,
+            padding_step: default_padding_step(),
             frag_enabled: false,
             frag_min_chunks: 2,
             frag_max_chunks: 3,
@@ -184,6 +206,32 @@ impl Default for StealthConfig {
 }
 
 impl StealthConfig {
+    /// Возвращает эффективный диапазон джиттера `(min_ns, max_ns)`.
+    /// Приоритет: `jitter_ns` (`"X..Y"` / `"N"`) -> устаревшие `min_jitter_ns` / `max_jitter_ns`.
+    pub fn jitter_range_ns(&self) -> (u64, u64) {
+        if let Some(ref raw) = self.jitter_ns {
+            return parse_range_pair(raw, 0, 0, 0);
+        }
+        if self.max_jitter_ns > self.min_jitter_ns {
+            (self.min_jitter_ns, self.max_jitter_ns)
+        } else if self.max_jitter_ns > 0 {
+            (self.max_jitter_ns, self.max_jitter_ns)
+        } else {
+            (0, 0)
+        }
+    }
+
+    #[inline]
+    pub fn is_jitter_enabled(&self) -> bool {
+        self.jitter_range_ns().1 > 0
+    }
+
+    /// Возвращает разобранную спецификацию паддинга (`Disabled` | `Step(N)` | `Range { min, max }`).
+    #[inline]
+    pub fn padding_spec(&self) -> PaddingSpec {
+        PaddingSpec::parse(&self.padding_step)
+    }
+
     pub fn to_tls_frag_config(&self) -> TlsFragConfig {
         let (min_len, max_len) = parse_range_pair(&self.tls_frag_length, 10, 20, 1);
         let (min_delay_ms, max_delay_ms) = parse_range_pair(&self.tls_frag_delay_ms, 0, 0, 0);
@@ -558,5 +606,59 @@ mod tests {
         assert_eq!(tls_frag.max_len, 24);
         assert_eq!(tls_frag.min_delay_ms, 1);
         assert_eq!(tls_frag.max_delay_ms, 3);
+    }
+
+    #[test]
+    fn stealth_config_supports_modern_and_legacy_jitter_and_padding() {
+        let modern: StealthConfig = toml::from_str(
+            r#"
+                jitter_ns = "1000000..5000000"
+                padding_step = "0..96"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(modern.jitter_range_ns(), (1_000_000, 5_000_000));
+        assert!(modern.is_jitter_enabled());
+        assert_eq!(
+            modern.padding_spec(),
+            PaddingSpec::Range { min: 0, max: 96 }
+        );
+
+        let aliases: StealthConfig = toml::from_str(
+            r#"
+                jitter = "0"
+                padding = "16..64"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(aliases.jitter_range_ns(), (0, 0));
+        assert!(!aliases.is_jitter_enabled());
+        assert_eq!(
+            aliases.padding_spec(),
+            PaddingSpec::Range { min: 16, max: 64 }
+        );
+
+        let legacy: StealthConfig = toml::from_str(
+            r#"
+                min_jitter_ns = 500000
+                max_jitter_ns = 2500000
+                padding_step = 64
+            "#,
+        )
+        .unwrap();
+        assert_eq!(legacy.jitter_range_ns(), (500_000, 2_500_000));
+        assert_eq!(legacy.padding_spec(), PaddingSpec::Step(64));
+
+        let disabled: StealthConfig = toml::from_str(
+            r#"
+                min_jitter_ns = 0
+                max_jitter_ns = 0
+                padding_step = 0
+            "#,
+        )
+        .unwrap();
+        assert_eq!(disabled.jitter_range_ns(), (0, 0));
+        assert!(!disabled.is_jitter_enabled());
+        assert_eq!(disabled.padding_spec(), PaddingSpec::Disabled);
     }
 }

@@ -662,11 +662,11 @@ fn encode_downlink_batch(
     raw_bytes_accum: usize,
     cipher: &anet_common::encryption::Cipher,
     nonce_prefix: &[u8; 4],
-    padding_step: u16,
+    padding_step: anet_common::padding_utils::PaddingSpec,
     out_buf: &mut BytesMut,
 ) {
     out_buf.clear();
-    out_buf.reserve(raw_bytes_accum + packets.len() * (padding_step as usize + 32));
+    out_buf.reserve(raw_bytes_accum + packets.len() * (padding_step.max_padding() + 32));
     for (idx, packet) in packets.into_iter().enumerate() {
         let seq = base_seq + idx as u64;
         if let Ok(encrypted) = wrap_packet_padded(cipher, nonce_prefix, seq, packet, padding_step) {
@@ -688,7 +688,7 @@ async fn serve_streaming_downlink(
     close_requested: bool,
 ) -> Result<bool> {
     let write_timeout = config.ahttp.write_timeout();
-    let padding_step = config.stealth.padding_step;
+    let padding_step = config.stealth.padding_spec();
     let coalesce_budget = config.ahttp.coalesce_budget_bytes.max(4096);
     let max_duration = config.ahttp.effective_stream_max_duration();
     let keepalive_opt = config.ahttp.effective_stream_keepalive();
@@ -825,7 +825,7 @@ async fn serve_poll_downlink(
     close_requested: bool,
 ) -> Result<bool> {
     let write_timeout = config.ahttp.write_timeout();
-    let padding_step = config.stealth.padding_step;
+    let padding_step = config.stealth.padding_spec();
     let coalesce_budget = config.ahttp.coalesce_budget_bytes.max(4096);
     let poll_timeout = config.ahttp.effective_idle_poll_timeout();
 
