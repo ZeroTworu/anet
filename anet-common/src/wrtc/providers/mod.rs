@@ -3,7 +3,7 @@ pub mod ktalk;
 
 use crate::config::WrtcConfig;
 use crate::http_help::BrowserProfile;
-use crate::wrtc::colibri::VideoConstraintsFormat;
+use crate::wrtc::colibri::{VideoConstraintsFormat, WrtcBweMode};
 use crate::wrtc::jingle::JingleFeedbackPolicy;
 use crate::wrtc::xmpp_xml::XmppIceServer;
 
@@ -25,14 +25,18 @@ impl ProviderKind {
         }
     }
 
-    /// Возвращает политику согласования RTCP-фидбека и RTP header extensions для данного провайдера.
-    /// Оба провайдера (современный JVB Контур.Толка и стандартный Jitsi) зеркалируют предложенный
-    /// Jicofo `transport-cc` + `<rtp-hdrext>` TWCC с автоматическим откатом на `goog-remb`, если TWCC не предложен.
-    pub const fn jingle_feedback_policy(self) -> JingleFeedbackPolicy {
-        match self {
-            ProviderKind::KonturTalk | ProviderKind::StandardJitsi => {
-                JingleFeedbackPolicy::NegotiateOfferedTwcc
-            }
+    /// Возвращает политику согласования RTCP-фидбека и RTP header extensions
+    /// с учётом выбранного режима `WrtcBweMode`.
+    /// В режимах `Off` и `RtcpOnly` используется `LegacyRembOnly` (без `transport-cc`),
+    /// а в `Twcc` зеркалируется предложенный Jicofo `transport-cc` + `<rtp-hdrext>` TWCC.
+    pub const fn jingle_feedback_policy(self, bwe_mode: WrtcBweMode) -> JingleFeedbackPolicy {
+        match bwe_mode {
+            WrtcBweMode::Twcc => match self {
+                ProviderKind::KonturTalk | ProviderKind::StandardJitsi => {
+                    JingleFeedbackPolicy::NegotiateOfferedTwcc
+                }
+            },
+            WrtcBweMode::Off | WrtcBweMode::RtcpOnly => JingleFeedbackPolicy::LegacyRembOnly,
         }
     }
 }

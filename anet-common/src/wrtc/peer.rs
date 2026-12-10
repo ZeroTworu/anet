@@ -17,7 +17,8 @@ use crate::consts::{
 use crate::http_help::BrowserProfile;
 use crate::transport_trait::VpnStream;
 use crate::wrtc::colibri::{
-    is_valid_vp8_frame_header, ColibriMessage, ReceiverVideoConstraints, WrtcMessage, WrtcMode,
+    is_valid_vp8_frame_header, ColibriMessage, ReceiverVideoConstraints, WrtcBweMode, WrtcMessage,
+    WrtcMode,
 };
 use crate::wrtc::jingle::{
     append_remote_audio_ssrc_to_sdp, append_remote_ssrcs_with_rtx_to_sdp,
@@ -488,6 +489,7 @@ struct PeerEvents {
     is_failed: Arc<AtomicBool>,
     has_ws: Arc<AtomicBool>,
     mode: WrtcMode,
+    ws_only_no_sctp: bool,
     disconnected_at_ms: Arc<AtomicU64>,
     start_instant: Instant,
     failed_notify: Arc<Notify>,
@@ -531,7 +533,7 @@ impl PeerConnectionEventHandler for PeerEvents {
                 self.failed_notify.notify_waiters();
                 self.failed_notify.notify_one();
             } else if state == RTCPeerConnectionState::Failed {
-                if self.has_ws.load(Ordering::SeqCst) || self.mode == WrtcMode::Ws {
+                if self.has_ws.load(Ordering::SeqCst) || self.ws_only_no_sctp {
                     warn!(
                         "[WRTC Media] UDP PeerConnection entered Failed state, but WebSocket transport is active (mode={:?}, has_ws={}). Continuing without tearing session.",
                         self.mode,
@@ -629,7 +631,7 @@ impl PeerConnectionEventHandler for PeerEvents {
     }
 
     async fn on_data_channel(&self, data_channel: Arc<dyn DataChannel>) {
-        if self.mode == WrtcMode::Ws {
+        if self.ws_only_no_sctp {
             return;
         }
         let label = data_channel.label().await.unwrap_or_default();
@@ -1329,6 +1331,7 @@ pub struct WrtcPeer {
     pub video_incoming_rx: Mutex<mpsc::Receiver<Bytes>>,
     pub provider_kind: ProviderKind,
     pub mode: WrtcMode,
+    pub ws_fallback_to_sctp: bool,
     pub dc_is_open: Arc<AtomicBool>,
     pub has_ws: Arc<AtomicBool>,
     pub p2p_alive: Arc<AtomicBool>,
@@ -1399,8 +1402,23 @@ impl WrtcPeer {
             .unwrap_or(ProviderKind::KonturTalk);
         let constraints_format = provider_kind.video_constraints_format();
         let video_assumed_bandwidth_bps = wrtc_cfg.video_assumed_bandwidth_bps;
-        let feedback_policy = provider_kind.jingle_feedback_policy();
-        let use_sctp_dc = !matches!(mode, WrtcMode::Ws);
+        let has_colibri_ws = session_opt
+            .and_then(|s| s.transport.colibri_ws_url.as_ref())
+            .is_some();
+        let ws_fallback_to_sctp = matches!(mode, WrtcMode::Ws) && !has_colibri_ws;
+        if ws_fallback_to_sctp {
+            warn!(
+                "[WRTC] Requested mode 'ws', but provider did not offer Colibri-WS URL; enabling SCTP DataChannel fallback."
+            );
+        }
+        let use_sctp_dc = !matches!(mode, WrtcMode::Ws) || ws_fallback_to_sctp;
+        let ws_only_no_sctp = matches!(mode, WrtcMode::Ws) && !use_sctp_dc;
+        let effective_bwe_mode = if ws_only_no_sctp {
+            WrtcBweMode::Off
+        } else {
+            wrtc_cfg.bwe_mode
+        };
+        let feedback_policy = provider_kind.jingle_feedback_policy(effective_bwe_mode);
         let video_seq = Arc::new(AtomicU16::new(0));
         let video_ts = Arc::new(AtomicU32::new(0));
         let expected_peer_video_ssrc = Arc::new(AtomicU32::new(0));
@@ -1913,7 +1931,10 @@ impl WrtcPeer {
         if let (Some(session), Some(xmpp)) = (session_opt, xmpp_opt) {
             xmpp.set_colibri_sink_with_tracker(incoming_tx.clone(), xmpp_endpoints.clone());
             let xmpp_json_sender = xmpp.muc_json_sender();
-            info!("[WRTC Media] Initializing WebRTC PeerConnection with Audio (Opus) and Video (VP8)...");
+            info!(
+                "[WRTC Media] Initializing WebRTC PeerConnection with Audio (Opus) and Video (VP8) (mode={:?}, bwe={:?}, feedback={:?}, use_sctp_dc={})...",
+                mode, effective_bwe_mode, feedback_policy, use_sctp_dc
+            );
 
             let audio_codec = RTCRtpCodecParameters {
                 rtp_codec: RTCRtpCodec {
@@ -1950,7 +1971,7 @@ impl WrtcPeer {
                 }
             }
             let allow_turn =
-                mode != WrtcMode::Ws && (wrtc_cfg.jvb_use_turn || wrtc_cfg.turns_proxy_priority);
+                !ws_only_no_sctp && (wrtc_cfg.jvb_use_turn || wrtc_cfg.turns_proxy_priority);
             let (tiers, built_proxies) = build_ice_server_tiers(
                 &discovered_ice,
                 wrtc_cfg,
@@ -2097,20 +2118,22 @@ impl WrtcPeer {
                     let _ = media_engine.register_codec(fallback_vcodec2, RtpCodecKind::Video);
                 }
 
-                // В медиа-режимах включаем RTCP SR/RR и двусторонний TWCC (TwccSender + TwccReceiver)
-                // без NACK-буферов ретрансляции: исходящие VP8 RTP-пакеты получают transport-wide seqnum
-                // для JVB BWE, а входящий поток формирует TransportLayerCC feedback обратно на JVB.
-                // В чистом WS-режиме RTP-медиа не используется, поэтому реестр интерсепторов пустой.
-                let registry = if mode == WrtcMode::Ws {
-                    Registry::new()
-                } else {
-                    let registry = configure_rtcp_reports(Registry::new());
-                    configure_twcc_sender_only(registry, &mut media_engine)?.with(
-                        Slot::TwccReceiver,
-                        TwccReceiverBuilder::new()
-                            .with_interval(Duration::from_millis(WRTC_TWCC_RECEIVER_INTERVAL_MS))
-                            .build(),
-                    )
+                // Настраиваем RTCP/BWE-интерсепторы согласно политике `effective_bwe_mode`:
+                // - Off: пустой Registry (без RTCP и TWCC — максимальная пропускная способность);
+                // - RtcpOnly: стандартные RTCP SR/RR без transport-cc (повышенная совместимость в нестабильных сетях);
+                // - Twcc: RTCP SR/RR + двусторонний TWCC (TwccSender + TwccReceiver с интервалом 20 мс).
+                let registry = match effective_bwe_mode {
+                    WrtcBweMode::Off => Registry::new(),
+                    WrtcBweMode::RtcpOnly => configure_rtcp_reports(Registry::new()),
+                    WrtcBweMode::Twcc => {
+                        let registry = configure_rtcp_reports(Registry::new());
+                        configure_twcc_sender_only(registry, &mut media_engine)?.with(
+                            Slot::TwccReceiver,
+                            TwccReceiverBuilder::new()
+                                .with_interval(Duration::from_millis(WRTC_TWCC_RECEIVER_INTERVAL_MS))
+                                .build(),
+                        )
+                    }
                 };
 
                 let tier_servers_clone = tier.servers.clone();
@@ -2139,6 +2162,7 @@ impl WrtcPeer {
                     is_failed: is_failed.clone(),
                     has_ws: has_ws.clone(),
                     mode,
+                    ws_only_no_sctp,
                     disconnected_at_ms: disconnected_at_ms.clone(),
                     start_instant,
                     failed_notify: failed_notify.clone(),
@@ -2167,7 +2191,7 @@ impl WrtcPeer {
                     }))
                     .with_udp_addrs(allocate_distinct_udp_bind_addrs(
                         &bind_addr,
-                        if mode == WrtcMode::Ws {
+                        if ws_only_no_sctp {
                             1
                         } else {
                             wrtc_cfg.udp_ice_socket_count.clamp(1, 16)
@@ -2281,9 +2305,12 @@ impl WrtcPeer {
                                                 .send_text(r#"{"colibriClass":"ClientHello"}"#)
                                                 .await;
                                             if has_video_flag {
-                                                if !local_ep_for_dc.is_empty() {
+                                                let send_source_video_type = effective_bwe_mode
+                                                    == WrtcBweMode::Twcc
+                                                    || provider_kind == ProviderKind::StandardJitsi;
+                                                if send_source_video_type && !local_ep_for_dc.is_empty() {
                                                     let vtype_msg = format!(
-                                                        r#"{{"colibriClass":"SourceVideoTypeMessage","sourceName":"{}-v0","videoType":"camera"}}"#,
+                                                        r#"{{"colibriClass":"SourceVideoTypeMessage","sourceName":"{}-v0","videoType":"desktop"}}"#,
                                                         local_ep_for_dc
                                                     );
                                                     let _ = dc_in.send_text(&vtype_msg).await;
@@ -2368,7 +2395,7 @@ impl WrtcPeer {
                             let _ = pc.set_local_description(answer.clone()).await;
 
                             let mut final_sdp = answer.sdp.clone();
-                            let gather_attempts = if mode == WrtcMode::Ws {
+                            let gather_attempts = if ws_only_no_sctp {
                                 2
                             } else {
                                 WRTC_ICE_GATHER_POLL_ATTEMPTS
@@ -2457,6 +2484,7 @@ impl WrtcPeer {
                 let active_constraints_out = active_video_constraints.clone();
 
                 let has_colibri_ws_cfg = session.transport.colibri_ws_url.is_some();
+                let delayed_constraints_pending = Arc::new(AtomicBool::new(false));
                 let sender_task = tokio::spawn(async move {
                     if use_sctp_dc && dc_opt_out.is_some() && !dc_is_open_out.load(Ordering::SeqCst) {
                         let _ = timeout(
@@ -2702,11 +2730,17 @@ impl WrtcPeer {
                             let _ = xmpp_json_sender.try_send_json(msg_to_opt.as_deref(), &json_str);
                         }
 
-                        if !sent && is_constraints {
+                        if !sent
+                            && is_constraints
+                            && delayed_constraints_pending
+                                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                                .is_ok()
+                        {
                             // Критично: отправка отложенных ограничений выполняется в фоне,
                             // чтобы не блокировать основной цикл отправки сообщений (discover, ping, auth)!
-                            // На каждой попытке берём актуальное значение из `active_video_constraints`,
-                            // чтобы запоздавший начальный `new_all` не перезаписал свежий `for_endpoint`.
+                            // Дедупликация через `delayed_constraints_pending` гарантирует не более одной
+                            // фоновой задачи повтора; на каждой попытке берётся актуальное значение из
+                            // `active_video_constraints`.
                             let dc_is_open_bg = dc_is_open_out.clone();
                             let is_connected_bg = is_connected_out.clone();
                             let dc_opt_bg = dc_opt_out.clone();
@@ -2715,6 +2749,7 @@ impl WrtcPeer {
                             let ws_ctrl_tx_bg = ws_ctrl_tx_out.clone();
                             let active_constraints_bg = active_constraints_out.clone();
                             let fallback_json_bg = constraints_copy.unwrap_or_default();
+                            let pending_flag_bg = delayed_constraints_pending.clone();
                             tokio::spawn(async move {
                                 for _ in 0..WRTC_CONSTRAINTS_RETRY_ATTEMPTS {
                                     sleep(Duration::from_millis(
@@ -2748,6 +2783,7 @@ impl WrtcPeer {
                                         }
                                     }
                                 }
+                                pending_flag_bg.store(false, Ordering::SeqCst);
                             });
                         }
                     }
@@ -2756,10 +2792,10 @@ impl WrtcPeer {
                     g.push(sender_task.abort_handle());
                 }
 
-                // В режиме WrtcMode::Ws НЕ запускаем генераторы UDP RTP (Opus / VP8 keepalive),
-                // чтобы случайный пробившийся UDP-пакет под мобильными БС не переключил JVB с живого
-                // TCP/TLS Colibri-WS на полуживой UDP-транспорт.
-                if mode != WrtcMode::Ws {
+                // В чистом режиме Colibri-WS (без фолбека на SCTP DataChannel) НЕ запускаем генераторы
+                // UDP RTP (Opus / VP8 keepalive), чтобы случайный UDP-пакет в нестабильных сетях
+                // не переключил медиасервер с живого TCP/TLS Colibri-WS на нестабильный UDP-транспорт.
+                if !ws_only_no_sctp {
                     let track_keepalive = Arc::clone(&audio_track);
                     let seq_c = Arc::new(AtomicU16::new(0));
                     let ts_c = Arc::new(AtomicU32::new(0));
@@ -2969,6 +3005,7 @@ impl WrtcPeer {
             video_incoming_rx: Mutex::new(video_incoming_rx),
             provider_kind,
             mode,
+            ws_fallback_to_sctp,
             dc_is_open,
             has_ws,
             p2p_alive,
@@ -3057,7 +3094,15 @@ impl WrtcPeer {
     pub fn effective_mode(&self, p2p_open: bool) -> &'static str {
         match self.mode {
             WrtcMode::MediaVideo => "VIDEO",
-            WrtcMode::Ws => "WS",
+            WrtcMode::Ws => {
+                if self.ws_fallback_to_sctp
+                    || (!self.has_ws.load(Ordering::SeqCst) && self.dc_is_open.load(Ordering::SeqCst))
+                {
+                    "JVB_DC"
+                } else {
+                    "WS"
+                }
+            }
             WrtcMode::JvbDatachannel => "JVB_DC",
             WrtcMode::P2pDirect => "P2P",
             WrtcMode::Auto => {

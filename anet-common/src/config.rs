@@ -7,6 +7,7 @@ use crate::consts::{
     WRTC_VIDEO_BATCH_MAX_PACKETS, WRTC_VIDEO_MTU_OVERHEAD,
 };
 use crate::padding_utils::PaddingSpec;
+use crate::wrtc::colibri::WrtcBweMode;
 use serde::{Deserialize, Deserializer, Serialize};
 
 fn default_tls_verify_peer() -> bool {
@@ -325,8 +326,13 @@ pub struct WrtcConfig {
     pub ws_batcher_max_delay_ms: u64,
     /// Интервал отправки фоновых пустых ключевых кадров VP8 во время простоя туннеля (в миллисекундах).
     pub video_keepalive_interval_ms: u64,
+    /// Глобальная политика RTCP / BWE для WebRTC (`"off" | "rtcp_only" | "twcc"`).
+    /// По умолчанию `"off"` (максимальная пропускная способность без ограничений BWE).
+    /// Может переопределяться индивидуально для каждого узла через `wrtc_bwe`.
+    pub bwe_mode: WrtcBweMode,
     /// Явное значение `assumedBandwidthBps` в `ReceiverVideoConstraints` (бит/с).
-    /// По умолчанию `None` — поле не отправляется, позволяя JVB опираться на динамический TWCC BWE.
+    /// По умолчанию `None` — поле не отправляется (имеет смысл при `bwe_mode = "twcc"`
+    /// и только если медиасервер поддерживает `assumed-bandwidth-limit`).
     pub video_assumed_bandwidth_bps: Option<i64>,
     /// Пейсинг EDT micro-pacer на Downlink сервером (нc/байт; `18` ≈ 444 Мбит/с, `0` — отключить pacing).
     pub downlink_pacing_ns_per_byte: u64,
@@ -382,6 +388,7 @@ impl Default for WrtcConfig {
             ws_batcher_max_bytes: WRTC_BATCHER_MAX_BYTES,
             ws_batcher_max_delay_ms: WRTC_BATCHER_MAX_DELAY_MS,
             video_keepalive_interval_ms: 1000,
+            bwe_mode: WrtcBweMode::Off,
             video_assumed_bandwidth_bps: None,
             downlink_pacing_ns_per_byte: WRTC_DOWNLINK_PACING_NS_PER_BYTE,
             uplink_pacing_ns_per_byte: WRTC_UPLINK_PACING_NS_PER_BYTE,

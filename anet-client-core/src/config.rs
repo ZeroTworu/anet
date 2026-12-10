@@ -345,6 +345,11 @@ pub struct ServerConfig {
     /// WebRTC Data Transport mode: "auto" | "p2p_direct" | "jvb_datachannel" | "ws" | "media_video"
     #[serde(default)]
     pub wrtc_mode: Option<String>,
+    /// Политика RTCP/BWE для данного WRTC-узла (`"off" | "rtcp_only" | "twcc"`).
+    /// Если не задана — используется глобальное значение `[wrtc].bwe_mode` (по умолчанию `"off"`).
+    /// Также поддерживается query-параметр `?bwe=...` в `dsn`.
+    #[serde(default)]
+    pub wrtc_bwe: Option<String>,
 
     /// Принудительное включение/отключение TURN релея в WebRTC
     #[serde(default)]
@@ -424,6 +429,7 @@ impl Default for ServerConfig {
             wrtc_fallback_jvb_ip: None,
             wrtc_fallback_jvb_port: None,
             wrtc_mode: None,
+            wrtc_bwe: None,
             wrtc_use_turn: None,
             wrtc_turns_priority: None,
             tls_fingerprint: None,
@@ -472,6 +478,30 @@ impl ServerConfig {
             Some(s) => s.parse().unwrap_or_default(),
             None => anet_common::wrtc::colibri::WrtcMode::Auto,
         }
+    }
+
+    /// Возвращает эффективную политику RTCP/BWE для WRTC-узла с приоритетом:
+    /// query-параметр `dsn` (`?bwe=...`) > `[[servers]].wrtc_bwe` > `[wrtc].bwe_mode`.
+    pub fn effective_wrtc_bwe(
+        &self,
+        wrtc: &anet_common::config::WrtcConfig,
+    ) -> anet_common::wrtc::colibri::WrtcBweMode {
+        let mut mode = wrtc.bwe_mode;
+        if let Some(ref raw) = self.wrtc_bwe {
+            if let Ok(parsed) = raw.parse() {
+                mode = parsed;
+            }
+        }
+        if let Ok(parsed_url) = reqwest::Url::parse(&self.dsn) {
+            for (k, v) in parsed_url.query_pairs() {
+                if matches!(k.as_ref(), "bwe" | "wrtc_bwe") {
+                    if let Ok(parsed) = v.parse() {
+                        mode = parsed;
+                    }
+                }
+            }
+        }
+        mode
     }
 
     /// Возвращает результирующую TLS-конфигурацию для данного сервера

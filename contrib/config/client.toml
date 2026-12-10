@@ -475,12 +475,43 @@ timeout_secs = 8
 # dsn = "https://example.com/api/v2/telemetry?fp=chrome&pool=2"
 # timeout_secs = 10
 
-# 6. WebRTC (Ktalk SFU): скрытный транспорт поверх корпоративной ВКС Контур.Толк
+# 6. WebRTC (Ktalk / Jitsi SFU): транспорт поверх комнат ВКС (Контур.Толк или стандартный Jitsi Meet).
+# Сервер в одной комнате с `wrtc_mode = "media_video"` и `wrtc_bwe = "off"` одновременно обслуживает
+# клиентов в разных режимах: можно завести несколько профилей [[servers]] на одну и ту же комнату
+# (быстрый основной, адаптивный для нестабильных сетей и резервный TCP/WS) без перезапуска сервера.
+#
+# Доступные режимы `wrtc_mode`:
+#   - "media_video"     — основной скоростной режим: передача данных внутри видеопотока VP8 (DTLS-SRTP / UDP)
+#                         через медиасервер JVB. Максимальная пропускная способность и минимальные задержки.
+#   - "ws"              — резервный режим поверх защищённого TCP/TLS канала Colibri-WS (порт 443).
+#                         Предназначен для нестабильных и ограниченных сетей с потерей или недоступностью UDP
+#                         (умеренная, но максимально стабильная скорость). Если провайдер ВКС не предлагает
+#                         Colibri-WS, клиент автоматически переключается на SCTP DataChannel.
+#   - "jvb_datachannel" — передача данных через SCTP DataChannel (DTLS/UDP) поверх медиасервера JVB без
+#                         видеопотока. Умеренная пропускная способность, полезен для диагностики или серверов
+#                         без Colibri-WS.
+#   - "p2p_direct"      — попытка прямого SCTP DataChannel соединения «клиент ↔ сервер» напрямую без промежуточной ретрансляции
+#                         данных через JVB (требует прямой взаимной UDP/STUN-доступности между узлами).
+#   - "auto"            — автоматический выбор: при наличии видеопотока используется "media_video", при
+#                         отсутствии — DataChannel или Colibri-WS.
+#
+# Доступные политики телеметрии `wrtc_bwe` (можно также передавать в DSN: `?bwe=off|rtcp_only|twcc`):
+#   - "off"       — (по умолчанию) отключает TWCC и RTCP-интерсепторы. Медиасервер не ограничивает
+#                   пропускную способность однослойного видеопотока — рекомендуется для максимальной скорости.
+#   - "rtcp_only" — отправляет стандартные браузерные RTCP SR/RR-отчёты без согласования transport-cc (TWCC).
+#                   Сбалансированный вариант для работы в нестабильных и мобильных сетях: повышает
+#                   совместимость с сетевым оборудованием операторов без включения жёсткого троттлинга BWE.
+#   - "twcc"      — полная эмуляция браузерного видеозвонка с двусторонним transport-cc (TWCC, интервал 20 мс),
+#                   RTCP SR/RR и типом потока `desktop` (allow-oversend-onstage). Максимальная совместимость
+#                   в сложных и сильно ограниченных сетях, однако медиасервер может динамически снижать битрейт.
+#
+# Пример 1 — основной скоростной профиль (обычные каналы связи):
 # [[servers]]
-# name = "Ktalk Node [WRTC]"
+# name = "Ktalk Fast [WRTC]"
 # dsn = "wrtc://example.ktalk.ru/example-room-id"
-# wrtc_mode = "media_video"              # Режим транспорта: "media_video" (Fake Video Track over DTLS-SRTP / JVB) | "p2p_direct" | "jvb_datachannel" | "ws" | "auto"
-# wrtc_turns_priority = false            # Точечно включить приоритет TURNS TCP:443 для режима "БС" (белые списки / блокировка UDP)
+# wrtc_mode = "media_video"
+# wrtc_bwe = "off"
+# wrtc_turns_priority = false            # Приоритет TURNS TCP:443 для сетей с ограничениями UDP
 # timeout_secs = 15
 # server_pub_key = "<BASE64_ED25519_PUBLIC_KEY>"
 # wrtc_media_keepalive_interval_ms = 20  # Эмуляция Opus тишины (мс) для удержания медиа-порта на JVB
@@ -488,6 +519,24 @@ timeout_secs = 8
 # # wrtc_ping_interval_secs = 10         # для CF WARP (частый пинг XMPP/Colibri-WS не дает NAT WARP и Prosody закрыть сессию под нагрузкой)
 # wrtc_fallback_jvb_ip = "89.169.16.6"   # Fallback IP медиасервера JVB
 # wrtc_fallback_jvb_port = 10002         # Fallback UDP порт JVB
+#
+# Пример 2 — адаптивный профиль на ту же комнату (для нестабильных / мобильных сетей):
+# [[servers]]
+# name = "Ktalk Mobile [WRTC]"
+# dsn = "wrtc://example.ktalk.ru/example-room-id"
+# wrtc_mode = "media_video"
+# wrtc_bwe = "rtcp_only"                 # или "twcc" при повышенных требованиях сети к телеметрии звонка
+# wrtc_turns_priority = true             # При необходимости задействовать TURNS TCP:443
+# timeout_secs = 15
+# server_pub_key = "<BASE64_ED25519_PUBLIC_KEY>"
+#
+# Пример 3 — резервный TCP/TLS профиль на ту же комнату (при полной недоступности UDP):
+# [[servers]]
+# name = "Ktalk Reserve [WRTC-WS]"
+# dsn = "wrtc://example.ktalk.ru/example-room-id"
+# wrtc_mode = "ws"
+# timeout_secs = 15
+# server_pub_key = "<BASE64_ED25519_PUBLIC_KEY>"
 
 # 6. IMAP (Mail.ru / VK Cloud): скрытный транспорт поверх почтовых папок Drafts / Notes (порт 993/TLS)
 # Поддерживает пул аккаунтов через ?acc=user1:pass1&acc=user2:pass2 для бесшовного Failover без смены туннельного IP.
@@ -999,8 +1048,15 @@ ws_batcher_max_delay_ms = 2
 video_keepalive_interval_ms = 1000
 # video_keepalive_interval_ms = 500 # для CF WARP (более частый прогрев медиа-потока и NAT-таблиц Cloudflare WARP)
 
+# Глобальная политика RTCP / BWE для WebRTC по умолчанию (переопределяется полем `wrtc_bwe` в [[servers]]):
+#   - "off"       — (по умолчанию) без TWCC и RTCP-интерсепторов; максимальная пропускная способность.
+#   - "rtcp_only" — стандартные RTCP SR/RR-отчёты без transport-cc; работа в нестабильных сетях без троттлинга BWE.
+#   - "twcc"      — полный двусторонний transport-cc (TWCC) и RTCP SR/RR; максимальная совместимость в сложных сетях.
+bwe_mode = "off"
+
 # Необязательное переопределение assumedBandwidthBps в ReceiverVideoConstraints (бит/с).
-# Если закомментировано (по умолчанию None), поле не отправляется и JVB оценивает полосу по TWCC BWE.
+# Если закомментировано (по умолчанию None), поле не отправляется. Актуально только при `bwe_mode = "twcc"`
+# и если целевой медиасервер JVB поддерживает параметр `assumed-bandwidth-limit`.
 # video_assumed_bandwidth_bps = 100000000
 
 # --- Сторожевые таймеры (watchdog) и проверка живого тракта (в секундах) ---

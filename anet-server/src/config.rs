@@ -140,6 +140,9 @@ pub struct ServerCoreConfig {
     pub wrtc_fallback_jvb_ip: String,
     pub wrtc_fallback_jvb_port: u16,
     pub wrtc_mode: Option<String>,
+    /// Политика RTCP/BWE для WRTC-сервера (`"off" | "rtcp_only" | "twcc"`).
+    /// Если не задана — используется значение `[wrtc].bwe_mode` (по умолчанию `"off"`).
+    pub wrtc_bwe: Option<String>,
     pub imap_dsn: Option<String>,
 }
 
@@ -164,6 +167,7 @@ impl Default for ServerCoreConfig {
             wrtc_fallback_jvb_ip: "89.169.16.6".to_string(),
             wrtc_fallback_jvb_port: 10002,
             wrtc_mode: None,
+            wrtc_bwe: None,
             imap_dsn: None,
         }
     }
@@ -174,6 +178,18 @@ impl ServerCoreConfig {
         match self.wrtc_mode.as_deref() {
             Some(s) => s.parse().unwrap_or_default(),
             None => anet_common::wrtc::colibri::WrtcMode::Auto,
+        }
+    }
+
+    /// Возвращает эффективную политику RTCP/BWE для WRTC-сервера
+    /// (`[server].wrtc_bwe` > `[wrtc].bwe_mode`, по умолчанию `"off"`).
+    pub fn effective_wrtc_bwe(
+        &self,
+        wrtc: &anet_common::config::WrtcConfig,
+    ) -> anet_common::wrtc::colibri::WrtcBweMode {
+        match self.wrtc_bwe.as_deref() {
+            Some(s) => s.parse().unwrap_or(wrtc.bwe_mode),
+            None => wrtc.bwe_mode,
         }
     }
 }

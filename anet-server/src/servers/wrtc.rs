@@ -270,6 +270,12 @@ pub async fn run_wrtc_server(
         }
 
         let server_mode = config.server.wrtc_transport_mode();
+        let mut server_wrtc_cfg = config.wrtc.clone();
+        server_wrtc_cfg.bwe_mode = config.server.effective_wrtc_bwe(&server_wrtc_cfg);
+        info!(
+            "[WRTC Server] WebRTC transport mode: {:?} (bwe={:?})",
+            server_mode, server_wrtc_cfg.bwe_mode
+        );
         let audio_keepalive_ms = config.server.wrtc_media_keepalive_interval_ms;
         let peer = match WrtcPeer::create(
             Some(&session),
@@ -278,7 +284,7 @@ pub async fn run_wrtc_server(
             fallback_port,
             audio_keepalive_ms,
             server_mode,
-            &config.wrtc,
+            &server_wrtc_cfg,
         )
         .await
         {

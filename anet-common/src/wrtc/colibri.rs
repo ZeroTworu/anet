@@ -237,6 +237,53 @@ impl FromStr for WrtcMode {
     }
 }
 
+/// Политика телеметрии RTCP и оценки пропускной способности (BWE / TWCC)
+/// для WebRTC PeerConnection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WrtcBweMode {
+    /// Без TWCC и RTCP-интерсепторов (`LegacyRembOnly` + пустой `Registry`).
+    /// Максимальная пропускная способность без ограничений BWE на стороне медиасервера.
+    #[serde(alias = "auto", alias = "none", alias = "disabled")]
+    Off,
+    /// Стандартные RTCP SR/RR-отчёты без согласования `transport-cc` (TWCC).
+    /// Повышает совместимость в нестабильных сетях без активации троттлинга BWE.
+    #[serde(alias = "rtcp", alias = "sr_rr")]
+    RtcpOnly,
+    /// Полное двустороннее согласование `transport-cc` (TWCC) и RTCP SR/RR
+    /// с маркировкой видеопотока как `desktop` (`allow-oversend-onstage`).
+    #[serde(alias = "full", alias = "bwe", alias = "cc")]
+    Twcc,
+}
+
+impl Default for WrtcBweMode {
+    fn default() -> Self {
+        WrtcBweMode::Off
+    }
+}
+
+impl WrtcBweMode {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            WrtcBweMode::Off => "off",
+            WrtcBweMode::RtcpOnly => "rtcp_only",
+            WrtcBweMode::Twcc => "twcc",
+        }
+    }
+}
+
+impl FromStr for WrtcBweMode {
+    type Err = Infallible;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(match s.trim().to_lowercase().as_str() {
+            "rtcp_only" | "rtcp" | "sr_rr" => WrtcBweMode::RtcpOnly,
+            "twcc" | "full" | "bwe" | "cc" => WrtcBweMode::Twcc,
+            _ => WrtcBweMode::Off,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum WrtcMessage {

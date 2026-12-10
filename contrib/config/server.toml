@@ -53,9 +53,30 @@ ssh_host_key = "/opt/anet/anet_ssh_host_key"
 # ssh_exec_command = ""                 # Опциональное переопределение команды exec (пусто -> "anet-vpn"; должно совпадать с клиентом)
 # vnc_password = ""                     # Опциональный пароль для VNC Authentication SecurityType=2 (пусто -> SHA256(server_pub_key)[0..8])
 
-# Маскированный транспорт WebRTC поверх Контур.Толк (Ktalk / Jitsi SFU)
+# Транспорт WebRTC поверх комнат ВКС (Контур.Толк / стандартный Jitsi SFU).
+# В режиме "media_video" (или "auto") сервер одновременно держит активными VP8-видеопоток,
+# Colibri-WS и SCTP DataChannel, автоматически подстраиваясь под режим каждого подключённого клиента
+# в одной и той же комнате без перезапуска.
+#
+# Режимы `wrtc_mode`:
+#   - "media_video"     — (рекомендуется) основной скоростной видеопоток VP8 + автоматическое обслуживание
+#                         клиентов в режимах "ws" и "jvb_datachannel" в той же комнате.
+#   - "ws"              — только Colibri-WS поверх TCP/TLS (при отсутствии Colibri-WS у провайдера —
+#                         автоматический фолбек на SCTP DataChannel).
+#   - "jvb_datachannel" — только SCTP DataChannel (DTLS/UDP) через медиасервер JVB без видеопотока.
+#   - "p2p_direct"      — прямой SCTP DataChannel с клиентом при взаимной UDP/STUN-доступности.
+#   - "auto"            — автоматический выбор между видеопотоком, DataChannel и Colibri-WS.
+#
+# Политика телеметрии `wrtc_bwe` для серверного плеча `Сервер ↔ JVB`:
+#   - "off"       — (рекомендуется по умолчанию) без TWCC и RTCP-интерсепторов. Медиасервер не режет
+#                   входящий и исходящий битрейт сервера; при этом клиенты в нестабильных сетях могут
+#                   независимо использовать `wrtc_bwe = "rtcp_only"`, `"twcc"` или `wrtc_mode = "ws"`
+#                   в этой же комнате.
+#   - "rtcp_only" — стандартные RTCP SR/RR-отчёты без transport-cc (TWCC).
+#   - "twcc"      — полное двустороннее согласование transport-cc (TWCC) и RTCP SR/RR.
 # wrtc_room_url = "wrtc://example.ktalk.ru/example-room-id"
-# wrtc_mode = "media_video"              # Режим транспорта: "media_video" (Fake Video Track over DTLS-SRTP / JVB) | "p2p_direct" | "jvb_datachannel" | "ws" | "auto"
+# wrtc_mode = "media_video"
+# wrtc_bwe = "off"
 wrtc_media_keepalive_interval_ms = 20  # Эмуляция Opus тишины (мс) для предотвращения таймаута JVB
 wrtc_ping_interval_secs = 25           # Двойной пинг WebSocket и XMPP (сек) — для чистого коннекта
 # wrtc_ping_interval_secs = 10         # для CF WARP (частый пинг XMPP/Colibri-WS не дает NAT Cloudflare WARP и Prosody закрыть сигнальный сокет во время нагрузок)
@@ -636,8 +657,15 @@ ws_batcher_max_delay_ms = 2
 video_keepalive_interval_ms = 1000
 # video_keepalive_interval_ms = 500 # для CF WARP (частый прогрев UDP-сессии на JVB и в таблице NAT Cloudflare WARP)
 
+# Глобальная политика RTCP / BWE для WebRTC по умолчанию (переопределяется полем `wrtc_bwe` в [server]):
+#   - "off"       — (по умолчанию) без TWCC и RTCP-интерсепторов; максимальная пропускная способность.
+#   - "rtcp_only" — стандартные RTCP SR/RR-отчёты без transport-cc; работа в нестабильных сетях без троттлинга BWE.
+#   - "twcc"      — полный двусторонний transport-cc (TWCC) и RTCP SR/RR; максимальная совместимость в сложных сетях.
+bwe_mode = "off"
+
 # Необязательное переопределение assumedBandwidthBps в ReceiverVideoConstraints (бит/с).
-# Если закомментировано (по умолчанию None), поле не отправляется и JVB оценивает полосу по TWCC BWE.
+# Если закомментировано (по умолчанию None), поле не отправляется. Актуально только при `bwe_mode = "twcc"`
+# и если целевой медиасервер JVB поддерживает параметр `assumed-bandwidth-limit`.
 # video_assumed_bandwidth_bps = 100000000
 
 # --- Сторожевые таймеры (watchdog) и ротация комнат (в секундах) ---

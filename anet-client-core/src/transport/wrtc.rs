@@ -122,6 +122,7 @@ impl ClientTransport for WrtcTransport {
         if let Some(turns_prio) = self.server.wrtc_turns_priority {
             wrtc_cfg.turns_proxy_priority = turns_prio;
         }
+        wrtc_cfg.bwe_mode = self.server.effective_wrtc_bwe(&wrtc_cfg);
 
         let provider_kind = WrtcProviderRegistry::detect(&domain);
         info!(
@@ -345,8 +346,15 @@ impl ClientTransport for WrtcTransport {
         status(format!("[WRTC] Discovered media bypass IPs: {:?}", bypass_ips));
 
         let wrtc_mode = self.server.wrtc_transport_mode();
-        info!("[WRTC] Selected WebRTC transport mode: {:?}", wrtc_mode);
-        status(format!("[WRTC] Selected transport mode: {:?}", wrtc_mode));
+        info!(
+            "[WRTC] Selected WebRTC transport mode: {:?} (bwe={:?})",
+            wrtc_mode, wrtc_cfg.bwe_mode
+        );
+        status(format!(
+            "[WRTC] Selected transport mode: {:?} (bwe={})",
+            wrtc_mode,
+            wrtc_cfg.bwe_mode.as_str()
+        ));
 
         let audio_keepalive_ms = self.server.wrtc_media_keepalive_interval_ms.unwrap_or(20);
         let peer = match WrtcPeer::create(
