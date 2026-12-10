@@ -1387,9 +1387,7 @@ impl CoreConfig {
         }
 
         anet_common::boring_tls::set_default_tls_config(self.stealth.to_tls_client_config());
-        if !self.browser_profiles.is_empty() {
-            anet_common::boring_tls::set_browser_profiles(self.browser_profiles.clone());
-        }
+        anet_common::boring_tls::set_browser_profiles(self.browser_profiles.clone());
 
         Ok(())
     }

@@ -148,6 +148,8 @@ pub(crate) struct Config {
     pub alpn_protocols: Vec<Vec<u8>>,
     pub enable_sni: bool,
     pub verify_hostname: bool,
+    pub enable_ech_grease: bool,
+    pub enable_alps_h2: bool,
     pub tls_frag: Option<TlsHelloFragConfig>,
     #[cfg(feature = "http3")]
     pub enable_early_data: bool,
@@ -180,6 +182,8 @@ impl Config {
             alpn_protocols: Vec::new(),
             enable_sni: settings.sni,
             verify_hostname: settings.verify_hostname && settings.verify_certs,
+            enable_ech_grease: false,
+            enable_alps_h2: false,
             tls_frag: None,
             #[cfg(feature = "http3")]
             enable_early_data: false,
@@ -196,6 +200,8 @@ impl Config {
             alpn_protocols: Vec::new(),
             enable_sni: true,
             verify_hostname: true,
+            enable_ech_grease: false,
+            enable_alps_h2: false,
             tls_frag: None,
             #[cfg(feature = "http3")]
             enable_early_data: false,
@@ -226,6 +232,8 @@ impl Config {
             alpn_protocols: Vec::new(),
             enable_sni: true,
             verify_hostname: true,
+            enable_ech_grease: false,
+            enable_alps_h2: false,
             tls_frag: None,
             #[cfg(feature = "http3")]
             enable_early_data: false,
@@ -249,6 +257,24 @@ impl Config {
         }
         if !alpn.is_empty() {
             config.set_alpn_protos(&alpn)?;
+        }
+        if self.enable_ech_grease {
+            config.set_enable_ech_grease(true);
+        }
+        let allows_h2 = self.alpn_protocols.is_empty()
+            || self.alpn_protocols.iter().any(|p| p.as_slice() == b"h2");
+        if self.enable_alps_h2 && allows_h2 {
+            let ssl_ref: &boring::ssl::SslRef = &config;
+            // SAFETY: ssl_ref points to a valid BoringSSL SSL instance prior to handshake.
+            unsafe {
+                boring_sys::SSL_add_application_settings(
+                    foreign_types::ForeignTypeRef::as_ptr(ssl_ref),
+                    b"h2".as_ptr(),
+                    2,
+                    b"".as_ptr(),
+                    0,
+                );
+            }
         }
         let key = (host.to_owned(), port, alpn);
         if let Ok(cache) = self.sessions.lock() {

@@ -1,6 +1,7 @@
 use crate::boring_tls::{
-    build_ssl_connector_with_config, connect_ws_tls_with_config, get_browser_profile_override,
-    get_default_tls_config, TlsClientConfig, TlsFingerprint,
+    build_ssl_connector_with_config, connect_h2_ws_tls_with_config, connect_ws_tls_with_config,
+    effective_tls_profile_extensions, get_browser_profile_override, get_default_tls_config,
+    TlsClientConfig, TlsFingerprint,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Request};
 use rand::seq::SliceRandom;
@@ -46,8 +47,8 @@ struct StaticBrowserTemplate {
 const CHROME_TEMPLATES: &[StaticBrowserTemplate] = &[
     StaticBrowserTemplate {
         family: TlsFingerprint::Chrome,
-        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
-        sec_ch_ua: Some("\"Google Chrome\";v=\"135\", \"Not-A.Brand\";v=\"8\", \"Chromium\";v=\"135\""),
+        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
+        sec_ch_ua: Some("\"Google Chrome\";v=\"159\", \"Chromium\";v=\"159\", \"Not:A-Brand\";v=\"99\""),
         sec_ch_ua_mobile: "?0",
         sec_ch_ua_platform: "\"Windows\"",
         accept_language: "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
@@ -55,8 +56,8 @@ const CHROME_TEMPLATES: &[StaticBrowserTemplate] = &[
     },
     StaticBrowserTemplate {
         family: TlsFingerprint::Chrome,
-        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36 Edg/136.0.0.0",
-        sec_ch_ua: Some("\"Microsoft Edge\";v=\"136\", \"Chromium\";v=\"136\", \"Not_A Brand\";v=\"24\""),
+        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0",
+        sec_ch_ua: Some("\"Microsoft Edge\";v=\"159\", \"Chromium\";v=\"159\", \"Not:A-Brand\";v=\"99\""),
         sec_ch_ua_mobile: "?0",
         sec_ch_ua_platform: "\"Windows\"",
         accept_language: "ru,en;q=0.9,en-GB;q=0.8,en-US;q=0.7",
@@ -64,8 +65,8 @@ const CHROME_TEMPLATES: &[StaticBrowserTemplate] = &[
     },
     StaticBrowserTemplate {
         family: TlsFingerprint::Chrome,
-        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 YaBrowser/25.2.0.0 Safari/537.36",
-        sec_ch_ua: Some("\"Chromium\";v=\"134\", \"Not:A-Brand\";v=\"24\", \"YaBrowser\";v=\"25.2\""),
+        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 YaBrowser/26.10.0.0 Safari/537.36",
+        sec_ch_ua: Some("\"Chromium\";v=\"158\", \"Not:A-Brand\";v=\"24\", \"YaBrowser\";v=\"26.10\""),
         sec_ch_ua_mobile: "?0",
         sec_ch_ua_platform: "\"Windows\"",
         accept_language: "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
@@ -77,7 +78,7 @@ const CHROME_TEMPLATES: &[StaticBrowserTemplate] = &[
 const FIREFOX_TEMPLATES: &[StaticBrowserTemplate] = &[
     StaticBrowserTemplate {
         family: TlsFingerprint::Firefox,
-        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:136.0) Gecko/20100101 Firefox/136.0",
+        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:162.0) Gecko/20100101 Firefox/162.0",
         sec_ch_ua: None,
         sec_ch_ua_mobile: "?0",
         sec_ch_ua_platform: "\"Windows\"",
@@ -86,7 +87,7 @@ const FIREFOX_TEMPLATES: &[StaticBrowserTemplate] = &[
     },
     StaticBrowserTemplate {
         family: TlsFingerprint::Firefox,
-        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:135.0) Gecko/20100101 Firefox/135.0",
+        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:161.0) Gecko/20100101 Firefox/161.0",
         sec_ch_ua: None,
         sec_ch_ua_mobile: "?0",
         sec_ch_ua_platform: "\"Windows\"",
@@ -99,8 +100,8 @@ const FIREFOX_TEMPLATES: &[StaticBrowserTemplate] = &[
 const CHROME_TEMPLATES: &[StaticBrowserTemplate] = &[
     StaticBrowserTemplate {
         family: TlsFingerprint::Chrome,
-        user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
-        sec_ch_ua: Some("\"Google Chrome\";v=\"135\", \"Not-A.Brand\";v=\"8\", \"Chromium\";v=\"135\""),
+        user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
+        sec_ch_ua: Some("\"Google Chrome\";v=\"159\", \"Chromium\";v=\"159\", \"Not:A-Brand\";v=\"99\""),
         sec_ch_ua_mobile: "?0",
         sec_ch_ua_platform: "\"macOS\"",
         accept_language: "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
@@ -108,8 +109,8 @@ const CHROME_TEMPLATES: &[StaticBrowserTemplate] = &[
     },
     StaticBrowserTemplate {
         family: TlsFingerprint::Chrome,
-        user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
-        sec_ch_ua: Some("\"Chromium\";v=\"136\", \"Google Chrome\";v=\"136\", \"Not_A Brand\";v=\"24\""),
+        user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+        sec_ch_ua: Some("\"Chromium\";v=\"158\", \"Google Chrome\";v=\"158\", \"Not_A Brand\";v=\"24\""),
         sec_ch_ua_mobile: "?0",
         sec_ch_ua_platform: "\"macOS\"",
         accept_language: "ru-RU,ru;q=0.9,en;q=0.8",
@@ -121,7 +122,7 @@ const CHROME_TEMPLATES: &[StaticBrowserTemplate] = &[
 const FIREFOX_TEMPLATES: &[StaticBrowserTemplate] = &[
     StaticBrowserTemplate {
         family: TlsFingerprint::Firefox,
-        user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 14.7; rv:136.0) Gecko/20100101 Firefox/136.0",
+        user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:162.0) Gecko/20100101 Firefox/162.0",
         sec_ch_ua: None,
         sec_ch_ua_mobile: "?0",
         sec_ch_ua_platform: "\"macOS\"",
@@ -134,8 +135,8 @@ const FIREFOX_TEMPLATES: &[StaticBrowserTemplate] = &[
 const CHROME_TEMPLATES: &[StaticBrowserTemplate] = &[
     StaticBrowserTemplate {
         family: TlsFingerprint::Chrome,
-        user_agent: "Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Mobile Safari/537.36",
-        sec_ch_ua: Some("\"Google Chrome\";v=\"135\", \"Not-A.Brand\";v=\"8\", \"Chromium\";v=\"135\""),
+        user_agent: "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36",
+        sec_ch_ua: Some("\"Google Chrome\";v=\"159\", \"Chromium\";v=\"159\", \"Not:A-Brand\";v=\"99\""),
         sec_ch_ua_mobile: "?1",
         sec_ch_ua_platform: "\"Android\"",
         accept_language: "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
@@ -143,8 +144,8 @@ const CHROME_TEMPLATES: &[StaticBrowserTemplate] = &[
     },
     StaticBrowserTemplate {
         family: TlsFingerprint::Chrome,
-        user_agent: "Mozilla/5.0 (Linux; Android 14; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Mobile Safari/537.36",
-        sec_ch_ua: Some("\"Chromium\";v=\"136\", \"Google Chrome\";v=\"136\", \"Not_A Brand\";v=\"24\""),
+        user_agent: "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36",
+        sec_ch_ua: Some("\"Chromium\";v=\"158\", \"Google Chrome\";v=\"158\", \"Not_A Brand\";v=\"24\""),
         sec_ch_ua_mobile: "?1",
         sec_ch_ua_platform: "\"Android\"",
         accept_language: "ru-RU,ru;q=0.9,en;q=0.8",
@@ -156,7 +157,7 @@ const CHROME_TEMPLATES: &[StaticBrowserTemplate] = &[
 const FIREFOX_TEMPLATES: &[StaticBrowserTemplate] = &[
     StaticBrowserTemplate {
         family: TlsFingerprint::Firefox,
-        user_agent: "Mozilla/5.0 (Android 14; Mobile; rv:136.0) Gecko/136.0 Firefox/136.0",
+        user_agent: "Mozilla/5.0 (Android 16; Mobile; rv:162.0) Gecko/162.0 Firefox/162.0",
         sec_ch_ua: None,
         sec_ch_ua_mobile: "?1",
         sec_ch_ua_platform: "\"Android\"",
@@ -169,7 +170,7 @@ const FIREFOX_TEMPLATES: &[StaticBrowserTemplate] = &[
 const CHROME_TEMPLATES: &[StaticBrowserTemplate] = &[
     StaticBrowserTemplate {
         family: TlsFingerprint::Safari,
-        user_agent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/135.0.7049.53 Mobile/15E148 Safari/604.1",
+        user_agent: "Mozilla/5.0 (iPhone; CPU iPhone OS 27_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/159.0.0.0 Mobile/15E148 Safari/604.1",
         sec_ch_ua: None,
         sec_ch_ua_mobile: "?1",
         sec_ch_ua_platform: "\"iOS\"",
@@ -182,7 +183,7 @@ const CHROME_TEMPLATES: &[StaticBrowserTemplate] = &[
 const FIREFOX_TEMPLATES: &[StaticBrowserTemplate] = &[
     StaticBrowserTemplate {
         family: TlsFingerprint::Safari,
-        user_agent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/136.0 Mobile/15E148 Safari/605.1.15",
+        user_agent: "Mozilla/5.0 (iPhone; CPU iPhone OS 27_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/162.0 Mobile/15E148 Safari/605.1.15",
         sec_ch_ua: None,
         sec_ch_ua_mobile: "?1",
         sec_ch_ua_platform: "\"iOS\"",
@@ -200,8 +201,8 @@ const FIREFOX_TEMPLATES: &[StaticBrowserTemplate] = &[
 const CHROME_TEMPLATES: &[StaticBrowserTemplate] = &[
     StaticBrowserTemplate {
         family: TlsFingerprint::Chrome,
-        user_agent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
-        sec_ch_ua: Some("\"Google Chrome\";v=\"135\", \"Not-A.Brand\";v=\"8\", \"Chromium\";v=\"135\""),
+        user_agent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
+        sec_ch_ua: Some("\"Google Chrome\";v=\"159\", \"Chromium\";v=\"159\", \"Not:A-Brand\";v=\"99\""),
         sec_ch_ua_mobile: "?0",
         sec_ch_ua_platform: "\"Linux\"",
         accept_language: "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
@@ -209,8 +210,8 @@ const CHROME_TEMPLATES: &[StaticBrowserTemplate] = &[
     },
     StaticBrowserTemplate {
         family: TlsFingerprint::Chrome,
-        user_agent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
-        sec_ch_ua: Some("\"Chromium\";v=\"136\", \"Google Chrome\";v=\"136\", \"Not_A Brand\";v=\"24\""),
+        user_agent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+        sec_ch_ua: Some("\"Chromium\";v=\"158\", \"Google Chrome\";v=\"158\", \"Not_A Brand\";v=\"24\""),
         sec_ch_ua_mobile: "?0",
         sec_ch_ua_platform: "\"Linux\"",
         accept_language: "ru,en-US;q=0.9,en;q=0.8",
@@ -227,7 +228,7 @@ const CHROME_TEMPLATES: &[StaticBrowserTemplate] = &[
 const FIREFOX_TEMPLATES: &[StaticBrowserTemplate] = &[
     StaticBrowserTemplate {
         family: TlsFingerprint::Firefox,
-        user_agent: "Mozilla/5.0 (X11; Linux x86_64; rv:136.0) Gecko/20100101 Firefox/136.0",
+        user_agent: "Mozilla/5.0 (X11; Linux x86_64; rv:162.0) Gecko/20100101 Firefox/162.0",
         sec_ch_ua: None,
         sec_ch_ua_mobile: "?0",
         sec_ch_ua_platform: "\"Linux\"",
@@ -236,7 +237,7 @@ const FIREFOX_TEMPLATES: &[StaticBrowserTemplate] = &[
     },
     StaticBrowserTemplate {
         family: TlsFingerprint::Firefox,
-        user_agent: "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:135.0) Gecko/20100101 Firefox/135.0",
+        user_agent: "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:161.0) Gecko/20100101 Firefox/161.0",
         sec_ch_ua: None,
         sec_ch_ua_mobile: "?0",
         sec_ch_ua_platform: "\"Linux\"",
@@ -249,7 +250,7 @@ const SAFARI_TEMPLATES: &[StaticBrowserTemplate] = &[
     #[cfg(target_os = "ios")]
     StaticBrowserTemplate {
         family: TlsFingerprint::Safari,
-        user_agent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1",
+        user_agent: "Mozilla/5.0 (iPhone; CPU iPhone OS 27_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Mobile/15E148 Safari/604.1",
         sec_ch_ua: None,
         sec_ch_ua_mobile: "?1",
         sec_ch_ua_platform: "\"iOS\"",
@@ -259,7 +260,7 @@ const SAFARI_TEMPLATES: &[StaticBrowserTemplate] = &[
     #[cfg(not(target_os = "ios"))]
     StaticBrowserTemplate {
         family: TlsFingerprint::Safari,
-        user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15",
+        user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.2 Safari/605.1.15",
         sec_ch_ua: None,
         sec_ch_ua_mobile: "?0",
         sec_ch_ua_platform: "\"macOS\"",
@@ -400,6 +401,11 @@ impl BrowserProfile {
             default_h2_windows(template.family);
 
         if let Some(ov) = get_browser_profile_override(template.family) {
+            let mut ua_overridden = false;
+            let mut explicit_ch_ua = false;
+            let mut explicit_ch_mobile = false;
+            let mut explicit_ch_platform = false;
+
             let valid_uas: Vec<&str> = ov
                 .user_agents
                 .iter()
@@ -409,6 +415,7 @@ impl BrowserProfile {
                 .collect();
             if let Some(&chosen_ua) = valid_uas.choose(&mut rng) {
                 user_agent = chosen_ua.to_string();
+                ua_overridden = true;
             }
 
             for raw_hdr in &ov.headers {
@@ -419,13 +426,45 @@ impl BrowserProfile {
                         continue;
                     }
                     match name.to_ascii_lowercase().as_str() {
-                        "sec-ch-ua" => sec_ch_ua = Some(val.to_string()),
-                        "sec-ch-ua-mobile" => sec_ch_ua_mobile = val.to_string(),
-                        "sec-ch-ua-platform" => sec_ch_ua_platform = val.to_string(),
+                        "sec-ch-ua" => {
+                            sec_ch_ua = Some(val.to_string());
+                            explicit_ch_ua = true;
+                        }
+                        "sec-ch-ua-mobile" => {
+                            sec_ch_ua_mobile = val.to_string();
+                            explicit_ch_mobile = true;
+                        }
+                        "sec-ch-ua-platform" => {
+                            sec_ch_ua_platform = val.to_string();
+                            explicit_ch_platform = true;
+                        }
                         "accept-language" => accept_language = val.to_string(),
                         "accept-encoding" => accept_encoding = val.to_string(),
-                        "user-agent" => user_agent = val.to_string(),
+                        "user-agent" => {
+                            user_agent = val.to_string();
+                            ua_overridden = true;
+                        }
                         _ => custom_headers.push((name.to_string(), val.to_string())),
+                    }
+                }
+            }
+
+            if ua_overridden && template.family == TlsFingerprint::Chrome {
+                let (derived_ch_ua, derived_mobile, derived_platform) =
+                    derive_client_hints_from_ua(&user_agent);
+                if !explicit_ch_ua {
+                    if let Some(ch_ua) = derived_ch_ua {
+                        sec_ch_ua = Some(ch_ua);
+                    }
+                }
+                if !explicit_ch_mobile {
+                    if let Some(mob) = derived_mobile {
+                        sec_ch_ua_mobile = mob.to_string();
+                    }
+                }
+                if !explicit_ch_platform {
+                    if let Some(plat) = derived_platform {
+                        sec_ch_ua_platform = plat.to_string();
                     }
                 }
             }
@@ -484,6 +523,7 @@ impl BrowserProfile {
         cookie_jar: Arc<reqwest::cookie::Jar>,
     ) -> anyhow::Result<reqwest::ClientBuilder> {
         let ssl_builder = build_ssl_connector_with_config(&self.tls_config)?;
+        let tls_ext = effective_tls_profile_extensions(&self.tls_config);
         let verify_hostname = self.tls_config.verify_peer
             && self
                 .tls_config
@@ -492,6 +532,8 @@ impl BrowserProfile {
                 .is_none_or(|p| p.trim().is_empty());
         let mut builder = reqwest::Client::builder()
             .use_preconfigured_tls(ssl_builder)
+            .tls_ech_grease(tls_ext.ech_grease)
+            .tls_alps_h2(tls_ext.alps_h2)
             .tls_danger_accept_invalid_certs(!self.tls_config.verify_peer)
             .tls_danger_accept_invalid_hostnames(!verify_hostname)
             .user_agent(&self.user_agent)
@@ -523,6 +565,38 @@ impl BrowserProfile {
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
         connect_ws_tls_with_config(domain, stream, &self.tls_config).await
+    }
+
+    /// Выполняет асинхронный клиентский TLS-хендшейк для WebSocket поверх HTTP/2 (`ALPN: h2, http/1.1`, RFC 8441),
+    /// используя профиль TLS (`ech_grease`, `alps_h2`, `cert_compression`) и политику защиты от спуфинга данного `BrowserProfile`.
+    pub async fn connect_h2_ws_tls<S>(
+        &self,
+        domain: &str,
+        stream: S,
+    ) -> anyhow::Result<crate::boring_tls::AnetTlsStream<S>>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        connect_h2_ws_tls_with_config(domain, stream, &self.tls_config).await
+    }
+
+    /// Сохраняет заголовки `Set-Cookie` из HTTP/1.1 или HTTP/2 ответа в общий `self.cookie_jar`,
+    /// чтобы последующие WebSocket/HTTP запросы подставляли `Cookie` строго в правильном месте `ws_headers_order`.
+    pub fn store_response_cookies(&self, url: &str, headers: &HeaderMap) {
+        let http_cookie_url = if let Some(rest) = url.strip_prefix("wss://") {
+            format!("https://{rest}")
+        } else if let Some(rest) = url.strip_prefix("ws://") {
+            format!("http://{rest}")
+        } else {
+            url.to_string()
+        };
+        if let Ok(parsed_url) = reqwest::Url::parse(&http_cookie_url) {
+            for cookie_header in headers.get_all(http::header::SET_COOKIE) {
+                if let Ok(cookie_str) = cookie_header.to_str() {
+                    self.cookie_jar.add_cookie_str(cookie_str, &parsed_url);
+                }
+            }
+        }
     }
 
     /// Накладывает браузерные заголовки на HTTP-запрос `reqwest::RequestBuilder`.
@@ -618,6 +692,11 @@ impl BrowserProfile {
             }
         }
 
+        headers.insert(
+            "Sec-WebSocket-Extensions",
+            HeaderValue::from_static("permessage-deflate; client_max_window_bits"),
+        );
+
         for (k, v) in &self.custom_headers {
             if let (Ok(name), Ok(val)) = (HeaderName::from_str(k), HeaderValue::from_str(v)) {
                 headers.insert(name, val);
@@ -663,6 +742,177 @@ impl BrowserProfile {
 
         Ok(req)
     }
+
+    /// Строит RFC 8441 Extended CONNECT запрос для WebSocket поверх HTTP/2
+    /// (`:method = CONNECT`, `:scheme = https`, `:authority`, `:path`, `sec-websocket-version: 13`,
+    /// `sec-websocket-extensions`, `origin`, браузерные заголовки и `cookie` из `self.cookie_jar`).
+    /// Вызывающий код должен прикрепить `h2::ext::Protocol::from_static("websocket")` в `req.extensions_mut()`.
+    pub fn build_h2_ws_request(
+        &self,
+        url: &str,
+        origin: Option<&str>,
+    ) -> anyhow::Result<Request<()>> {
+        let http_url = if let Some(rest) = url.strip_prefix("wss://") {
+            format!("https://{rest}")
+        } else if let Some(rest) = url.strip_prefix("ws://") {
+            format!("http://{rest}")
+        } else {
+            url.to_string()
+        };
+
+        let uri: http::Uri = http_url.parse()?;
+        let target_host = uri.host();
+
+        let effective_origin = origin.map(|s| s.to_string()).unwrap_or_else(|| {
+            let scheme = match uri.scheme_str() {
+                Some(s) if s.eq_ignore_ascii_case("http") => "http",
+                _ => "https",
+            };
+            match uri.port_u16() {
+                Some(p) if p != 80 && p != 443 => {
+                    format!("{scheme}://{}:{p}", target_host.unwrap_or("localhost"))
+                }
+                _ => format!("{scheme}://{}", target_host.unwrap_or("localhost")),
+            }
+        });
+
+        let sec_fetch_site = compute_sec_fetch_site(target_host, &effective_origin);
+        let mut req = Request::builder()
+            .method(http::Method::CONNECT)
+            .uri(uri)
+            .body(())?;
+
+        let headers = req.headers_mut();
+        headers.insert("sec-websocket-version", HeaderValue::from_static("13"));
+        headers.insert(
+            "sec-websocket-extensions",
+            HeaderValue::from_static("permessage-deflate; client_max_window_bits"),
+        );
+        if let Ok(val) = HeaderValue::from_str(&effective_origin) {
+            headers.insert("origin", val);
+        }
+        if let Ok(val) = HeaderValue::from_str(&self.user_agent) {
+            headers.insert("user-agent", val);
+        }
+        if let Ok(val) = HeaderValue::from_str(&self.accept_language) {
+            headers.insert("accept-language", val);
+        }
+        if let Ok(val) = HeaderValue::from_str(&self.accept_encoding) {
+            headers.insert("accept-encoding", val);
+        }
+        headers.insert("cache-control", HeaderValue::from_static("no-cache"));
+        headers.insert("pragma", HeaderValue::from_static("no-cache"));
+        headers.insert("sec-fetch-dest", HeaderValue::from_static("websocket"));
+        headers.insert("sec-fetch-mode", HeaderValue::from_static("websocket"));
+        headers.insert("sec-fetch-site", HeaderValue::from_static(sec_fetch_site));
+
+        if let Some(ref ch_ua) = self.sec_ch_ua {
+            if let Ok(val) = HeaderValue::from_str(ch_ua) {
+                headers.insert("sec-ch-ua", val);
+            }
+            if let Ok(val) = HeaderValue::from_str(&self.sec_ch_ua_mobile) {
+                headers.insert("sec-ch-ua-mobile", val);
+            }
+            if let Ok(val) = HeaderValue::from_str(&self.sec_ch_ua_platform) {
+                headers.insert("sec-ch-ua-platform", val);
+            }
+        }
+
+        for (k, v) in &self.custom_headers {
+            let lower = k.to_ascii_lowercase();
+            // Запрещённые в HTTP/2 connection-specific заголовки и HTTP/1.1 Upgrade-поля пропускаем
+            if matches!(
+                lower.as_str(),
+                "connection"
+                    | "upgrade"
+                    | "keep-alive"
+                    | "proxy-connection"
+                    | "transfer-encoding"
+                    | "host"
+                    | "sec-websocket-key"
+            ) {
+                continue;
+            }
+            if let (Ok(name), Ok(val)) = (HeaderName::from_str(k), HeaderValue::from_str(v)) {
+                headers.insert(name, val);
+            }
+        }
+
+        if !headers.contains_key(http::header::COOKIE) {
+            if let Ok(parsed_url) = reqwest::Url::parse(&http_url) {
+                if let Some(cookie_val) = self.cookie_jar.cookies(&parsed_url) {
+                    headers.insert(http::header::COOKIE, cookie_val);
+                }
+            }
+        }
+
+        Ok(req)
+    }
+}
+
+fn extract_ua_token_major<'a>(ua: &'a str, marker: &str) -> Option<&'a str> {
+    let idx = ua.find(marker)?;
+    let rest = &ua[idx + marker.len()..];
+    let major = rest.split(['.', ' ', ';', ')']).next()?;
+    if !major.is_empty() && major.bytes().all(|b| b.is_ascii_digit()) {
+        Some(major)
+    } else {
+        None
+    }
+}
+
+fn extract_ua_token_major_minor(ua: &str, marker: &str) -> Option<String> {
+    let idx = ua.find(marker)?;
+    let rest = &ua[idx + marker.len()..];
+    let mut parts = rest.split(['.', ' ', ';', ')']);
+    let maj = parts.next()?;
+    let min = parts.next()?;
+    if !maj.is_empty()
+        && !min.is_empty()
+        && maj.bytes().all(|b| b.is_ascii_digit())
+        && min.bytes().all(|b| b.is_ascii_digit())
+    {
+        Some(format!("{maj}.{min}"))
+    } else {
+        None
+    }
+}
+
+/// Автоматически синхронизирует Client Hints (`sec-ch-ua`, `sec-ch-ua-mobile`, `sec-ch-ua-platform`)
+/// с переопределённым в `[[browser_profiles]]` `User-Agent`, чтобы смена версии браузера в `.toml`
+/// не приводила к рассинхрону между `User-Agent` и `sec-ch-ua`.
+fn derive_client_hints_from_ua(
+    ua: &str,
+) -> (Option<String>, Option<&'static str>, Option<&'static str>) {
+    let ch_ua = extract_ua_token_major(ua, "Chrome/").map(|chrome_maj| {
+        if let Some(edg_maj) = extract_ua_token_major(ua, "Edg/") {
+            format!(
+                "\"Microsoft Edge\";v=\"{edg_maj}\", \"Chromium\";v=\"{chrome_maj}\", \"Not:A-Brand\";v=\"99\""
+            )
+        } else if let Some(ya_ver) = extract_ua_token_major_minor(ua, "YaBrowser/") {
+            format!(
+                "\"Chromium\";v=\"{chrome_maj}\", \"Not:A-Brand\";v=\"24\", \"YaBrowser\";v=\"{ya_ver}\""
+            )
+        } else {
+            format!(
+                "\"Google Chrome\";v=\"{chrome_maj}\", \"Chromium\";v=\"{chrome_maj}\", \"Not:A-Brand\";v=\"99\""
+            )
+        }
+    });
+
+    let (mobile, platform) = if ua.contains("Android") {
+        (Some("?1"), Some("\"Android\""))
+    } else if ua.contains("Windows NT") {
+        (Some("?0"), Some("\"Windows\""))
+    } else if ua.contains("Macintosh") || ua.contains("Mac OS X") {
+        (Some("?0"), Some("\"macOS\""))
+    } else if ua.contains("Linux") {
+        (Some("?0"), Some("\"Linux\""))
+    } else {
+        (None, None)
+    };
+
+    (ch_ua, mobile, platform)
 }
 
 /// Вычисляет корректное значение `Sec-Fetch-Site` (`same-origin`, `same-site` или `cross-site`)
@@ -826,6 +1076,9 @@ mod tests {
 
     #[test]
     fn test_custom_browser_profiles_override_and_ws_header_order() {
+        let _guard = crate::boring_tls::BROWSER_PROFILE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use crate::boring_tls::set_browser_profiles;
         use crate::config::BrowserProfileConfig;
 
@@ -870,6 +1123,71 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("1")
         );
+
+        assert_eq!(
+            ws_req
+                .headers()
+                .get("sec-websocket-extensions")
+                .and_then(|v| v.to_str().ok()),
+            Some("permessage-deflate; client_max_window_bits")
+        );
+
+        // Проверяем синхронизацию sec-ch-ua и sec-ch-ua-platform при смене User-Agent в [[browser_profiles]]
+        set_browser_profiles(vec![BrowserProfileConfig {
+            name: "Chrome".to_string(),
+            user_agents: vec![
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/165.0.0.0 Safari/537.36 Edg/165.0.0.0".to_string()
+            ],
+            ..Default::default()
+        }]);
+        let synced = BrowserProfile::for_fingerprint(TlsFingerprint::Chrome);
+        assert_eq!(
+            synced.sec_ch_ua.as_deref(),
+            Some("\"Microsoft Edge\";v=\"165\", \"Chromium\";v=\"165\", \"Not:A-Brand\";v=\"99\"")
+        );
+        assert_eq!(synced.sec_ch_ua_platform, "\"Windows\"");
+        assert_eq!(synced.sec_ch_ua_mobile, "?0");
+
+        // Проверяем store_response_cookies -> Cookie вставляется в позицию из ws_headers_order и в H2 CONNECT
+        let mut resp_headers = HeaderMap::new();
+        resp_headers.insert(
+            http::header::SET_COOKIE,
+            HeaderValue::from_static("__cf_bm=abc123; Path=/; HttpOnly"),
+        );
+        synced.store_response_cookies("wss://vpn.example.com/socket", &resp_headers);
+        let ws_with_cookie = synced
+            .build_ws_request("wss://vpn.example.com/socket", None)
+            .unwrap();
+        let keys_c: Vec<&str> = ws_with_cookie.headers().keys().map(|k| k.as_str()).collect();
+        let pos_cookie = keys_c.iter().position(|&k| k == "cookie").unwrap();
+        let pos_ws_key = keys_c.iter().position(|&k| k == "sec-websocket-key").unwrap();
+        assert!(
+            pos_cookie < pos_ws_key,
+            "Cookie header must be ordered according to ws_headers_order (before Sec-WebSocket-Key)"
+        );
+
+        let h2_req = synced
+            .build_h2_ws_request("wss://vpn.example.com/socket", None)
+            .unwrap();
+        assert_eq!(h2_req.method(), http::Method::CONNECT);
+        assert_eq!(h2_req.uri().scheme_str(), Some("https"));
+        assert_eq!(
+            h2_req
+                .headers()
+                .get("sec-websocket-version")
+                .and_then(|v| v.to_str().ok()),
+            Some("13")
+        );
+        assert_eq!(
+            h2_req
+                .headers()
+                .get("sec-websocket-extensions")
+                .and_then(|v| v.to_str().ok()),
+            Some("permessage-deflate; client_max_window_bits")
+        );
+        assert!(h2_req.headers().contains_key(http::header::COOKIE));
+        assert!(!h2_req.headers().contains_key("upgrade"));
+        assert!(!h2_req.headers().contains_key("connection"));
 
         // Очищаем глобальный реестр после теста
         set_browser_profiles(Vec::new());

@@ -573,9 +573,7 @@ pub async fn load() -> anyhow::Result<Config> {
         Ok(toml_str) => {
             let cfg: Config = toml::from_str(&toml_str)?;
             anet_common::boring_tls::set_default_tls_config(cfg.stealth.to_tls_client_config());
-            if !cfg.browser_profiles.is_empty() {
-                anet_common::boring_tls::set_browser_profiles(cfg.browser_profiles.clone());
-            }
+            anet_common::boring_tls::set_browser_profiles(cfg.browser_profiles.clone());
             Ok(cfg)
         }
         Err(_) => {

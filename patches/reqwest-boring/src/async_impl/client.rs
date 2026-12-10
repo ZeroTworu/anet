@@ -171,6 +171,10 @@ struct Config {
     tls_sslkeylogfile: bool,
     #[cfg(feature = "__rustls")]
     tls_hello_frag: Option<crate::boring_tls::TlsHelloFragConfig>,
+    #[cfg(feature = "__rustls")]
+    tls_ech_grease: bool,
+    #[cfg(feature = "__rustls")]
+    tls_alps_h2: bool,
     connect_timeout: Option<Duration>,
     connection_verbose: bool,
     pool_idle_timeout: Option<Duration>,
@@ -398,6 +402,10 @@ impl ClientBuilder {
                 windows_named_pipe: None,
                 #[cfg(feature = "__rustls")]
                 tls_hello_frag: None,
+                #[cfg(feature = "__rustls")]
+                tls_ech_grease: false,
+                #[cfg(feature = "__rustls")]
+                tls_alps_h2: false,
             },
         }
     }
@@ -646,6 +654,8 @@ impl ClientBuilder {
                     let mut conn = crate::boring_tls::Config::preconfigured(conn);
                     conn.verify_hostname = config.hostname_verification && config.certs_verification;
                     conn.enable_sni = config.tls_sni;
+                    conn.enable_ech_grease = config.tls_ech_grease;
+                    conn.enable_alps_h2 = config.tls_alps_h2;
                     conn.tls_frag = config.tls_hello_frag;
                     #[cfg(feature = "http3")]
                     {
@@ -695,6 +705,8 @@ impl ClientBuilder {
                     let mut conn = crate::boring_tls::Config::preconfigured_builder(builder)?;
                     conn.verify_hostname = config.hostname_verification && config.certs_verification;
                     conn.enable_sni = config.tls_sni;
+                    conn.enable_ech_grease = config.tls_ech_grease;
+                    conn.enable_alps_h2 = config.tls_alps_h2;
                     conn.tls_frag = config.tls_hello_frag;
                     #[cfg(feature = "http3")]
                     {
@@ -753,6 +765,8 @@ impl ClientBuilder {
                         max: config.max_tls_version,
                         keylog: config.tls_sslkeylogfile,
                     })?;
+                    tls.enable_ech_grease = config.tls_ech_grease;
+                    tls.enable_alps_h2 = config.tls_alps_h2;
                     tls.tls_frag = config.tls_hello_frag;
 
                     // ALPN protocol
@@ -2221,6 +2235,20 @@ impl ClientBuilder {
         self
     }
 
+    /// Enable TLS ECH GREASE (`0xfe0d`) extension on BoringSSL connections.
+    #[cfg(feature = "__rustls")]
+    pub fn tls_ech_grease(mut self, enabled: bool) -> ClientBuilder {
+        self.config.tls_ech_grease = enabled;
+        self
+    }
+
+    /// Enable TLS ALPS (`application_settings`) for HTTP/2 (`h2`) on BoringSSL connections.
+    #[cfg(feature = "__rustls")]
+    pub fn tls_alps_h2(mut self, enabled: bool) -> ClientBuilder {
+        self.config.tls_alps_h2 = enabled;
+        self
+    }
+
     /// Restrict the Client to be used with HTTPS only requests.
     ///
     /// Defaults to false.
@@ -2859,6 +2887,8 @@ impl Config {
             if let Some(ref frag) = self.tls_hello_frag {
                 f.field("tls_hello_frag", frag);
             }
+            f.field("tls_ech_grease", &self.tls_ech_grease);
+            f.field("tls_alps_h2", &self.tls_alps_h2);
         }
 
         #[cfg(all(feature = "default-tls", feature = "__rustls"))]

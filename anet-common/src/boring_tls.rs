@@ -1,5 +1,9 @@
 use base64::prelude::*;
-use boring::ssl::{SslConnector, SslConnectorBuilder, SslMethod, SslVerifyMode, SslVersion};
+use boring::ssl::{
+    CertificateCompressionAlgorithm, CertificateCompressor, ConnectConfiguration, SslConnector,
+    SslConnectorBuilder, SslMethod, SslRef, SslVerifyMode, SslVersion,
+};
+use foreign_types::ForeignTypeRef;
 use boring::x509::store::X509StoreBuilder;
 use boring::x509::X509;
 use rand::Rng;
@@ -25,13 +29,13 @@ pub enum TlsFingerprint {
     /// GREASE включен, перестановка расширений (permute_extensions = true),
     /// кривые X25519MLKEM768/X25519:P-256:P-384, OCSP Stapling + SCT, шифры AES-128 -> AES-256 -> ChaCha20.
     Chrome,
-    /// Mozilla Firefox (NSS v135+):
+    /// Mozilla Firefox (NSS v162+):
     /// GREASE выключен, фиксированный порядок расширений (permute_extensions = false),
-    /// кривые X25519:P-256:P-384:P-521, OCSP Stapling без SCT, шифры AES-128 -> ChaCha20 -> AES-256.
+    /// кривые X25519MLKEM768:X25519:P-256:P-384:P-521, OCSP Stapling без SCT, ECH GREASE, cert_compression [zlib, brotli, zstd].
     Firefox,
-    /// Apple Safari / WebKit (macOS / iOS 17.4+):
+    /// Apple Safari / WebKit (macOS / iOS 27.2+):
     /// GREASE включен, фиксированный порядок расширений (permute_extensions = false),
-    /// кривые X25519:P-256:P-384:P-521, OCSP Stapling + SCT, шифры AES-256 -> AES-128 -> ChaCha20.
+    /// кривые X25519MLKEM768:X25519:P-256:P-384:P-521, OCSP Stapling + SCT, cert_compression [zlib].
     Safari,
     /// Полиморфный браузерный отпечаток:
     /// Генерирует валидный браузерный ClientHello со случайной комбинацией GREASE,
@@ -365,6 +369,10 @@ pub fn get_default_tls_config() -> TlsClientConfig {
         .unwrap_or_default()
 }
 
+/// Сериализация unit-тестов, модифицирующих глобальный реестр `CUSTOM_BROWSER_PROFILES`.
+#[cfg(test)]
+pub(crate) static BROWSER_PROFILE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Глобальный реестр пользовательских переопределений профилей браузеров (`[[browser_profiles]]`).
 static CUSTOM_BROWSER_PROFILES: LazyLock<RwLock<Vec<crate::config::BrowserProfileConfig>>> =
     LazyLock::new(|| RwLock::new(Vec::new()));
@@ -633,14 +641,226 @@ const SAFARI_SIGALGS: &str = "\
     rsa_pkcs1_sha384:rsa_pkcs1_sha512:\
     ecdsa_sha1:rsa_pkcs1_sha1";
 
-fn set_chrome_curves(builder: &mut SslConnectorBuilder) -> anyhow::Result<()> {
-    if builder
-        .set_curves_list("X25519MLKEM768:X25519:P-256:P-384")
-        .is_err()
+const CERT_COMPRESSION_ZSTD_ID: u16 = 3;
+
+struct BrotliCertDecompressor;
+
+impl CertificateCompressor for BrotliCertDecompressor {
+    const ALGORITHM: CertificateCompressionAlgorithm = CertificateCompressionAlgorithm::BROTLI;
+    const CAN_COMPRESS: bool = false;
+    const CAN_DECOMPRESS: bool = true;
+
+    fn decompress<W>(&self, input: &[u8], output: &mut W) -> std::io::Result<()>
+    where
+        W: std::io::Write,
     {
-        builder.set_curves_list("X25519:P-256:P-384")?;
+        brotli::BrotliDecompress(&mut std::io::Cursor::new(input), output)
+    }
+}
+
+struct ZlibCertDecompressor;
+
+impl CertificateCompressor for ZlibCertDecompressor {
+    const ALGORITHM: CertificateCompressionAlgorithm = CertificateCompressionAlgorithm::ZLIB;
+    const CAN_COMPRESS: bool = false;
+    const CAN_DECOMPRESS: bool = true;
+
+    fn decompress<W>(&self, input: &[u8], output: &mut W) -> std::io::Result<()>
+    where
+        W: std::io::Write,
+    {
+        let mut decoder = flate2::read::ZlibDecoder::new(input);
+        std::io::copy(&mut decoder, output)?;
+        Ok(())
+    }
+}
+
+unsafe extern "C" fn zstd_cert_decompress(
+    _ssl: *mut boring_sys::SSL,
+    out: *mut *mut boring_sys::CRYPTO_BUFFER,
+    uncompressed_len: usize,
+    input: *const u8,
+    input_len: usize,
+) -> std::os::raw::c_int {
+    if out.is_null() {
+        return 0;
+    }
+    let input_slice = if input.is_null() || input_len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(input, input_len) }
+    };
+    let mut data: *mut u8 = std::ptr::null_mut();
+    let buffer = unsafe { boring_sys::CRYPTO_BUFFER_alloc(&mut data, uncompressed_len) };
+    if buffer.is_null() {
+        return 0;
+    }
+    let out_slice = if uncompressed_len == 0 {
+        &mut []
+    } else {
+        unsafe { std::slice::from_raw_parts_mut(data, uncompressed_len) }
+    };
+    let mut cursor = std::io::Cursor::new(out_slice);
+    let ok = zstd::stream::copy_decode(std::io::Cursor::new(input_slice), &mut cursor).is_ok()
+        && cursor.position() as usize == uncompressed_len;
+    if !ok {
+        unsafe { boring_sys::CRYPTO_BUFFER_free(buffer) };
+        return 0;
+    }
+    unsafe { *out = buffer };
+    1
+}
+
+fn register_zstd_cert_decompressor(builder: &mut SslConnectorBuilder) {
+    // SAFETY: builder owns a valid SSL_CTX; callback obeys BoringSSL cert decompression contract.
+    let rc = unsafe {
+        boring_sys::SSL_CTX_add_cert_compression_alg(
+            builder.as_ptr(),
+            CERT_COMPRESSION_ZSTD_ID,
+            None,
+            Some(zstd_cert_decompress),
+        )
+    };
+    if rc != 1 {
+        log::debug!("[TLS] Failed to register zstd certificate decompression algorithm");
+    }
+}
+
+fn apply_cert_compression(
+    builder: &mut SslConnectorBuilder,
+    configured: &[String],
+    defaults: &[&str],
+) {
+    let active: Vec<&str> = if configured.is_empty() {
+        defaults.to_vec()
+    } else {
+        configured
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+
+    if active.iter().any(|a| {
+        a.eq_ignore_ascii_case("none")
+            || a.eq_ignore_ascii_case("off")
+            || a.eq_ignore_ascii_case("disabled")
+    }) {
+        return;
+    }
+
+    let mut seen_zlib = false;
+    let mut seen_brotli = false;
+    let mut seen_zstd = false;
+
+    for algo in active {
+        match algo.to_ascii_lowercase().as_str() {
+            "zlib" | "deflate" => {
+                if !seen_zlib {
+                    seen_zlib = true;
+                    if let Err(e) = builder.add_certificate_compression_algorithm(ZlibCertDecompressor) {
+                        log::debug!("[TLS] Failed to register zlib cert compression: {e}");
+                    }
+                }
+            }
+            "brotli" | "br" => {
+                if !seen_brotli {
+                    seen_brotli = true;
+                    if let Err(e) = builder.add_certificate_compression_algorithm(BrotliCertDecompressor) {
+                        log::debug!("[TLS] Failed to register brotli cert compression: {e}");
+                    }
+                }
+            }
+            "zstd" => {
+                if !seen_zstd {
+                    seen_zstd = true;
+                    register_zstd_cert_decompressor(builder);
+                }
+            }
+            other => {
+                log::debug!("[TLS] Ignoring unknown cert_compression algorithm '{other}'");
+            }
+        }
+    }
+}
+
+fn set_curves_with_pqc_fallback(
+    builder: &mut SslConnectorBuilder,
+    curves: &str,
+) -> anyhow::Result<()> {
+    if builder.set_curves_list(curves).is_err() && curves.contains("X25519MLKEM768:") {
+        let fallback = curves.replace("X25519MLKEM768:", "");
+        builder.set_curves_list(&fallback)?;
     }
     Ok(())
+}
+
+/// Разрешённые per-connection TLS-расширения (`ech_grease`, `alps_h2`) из профиля браузера и `[[browser_profiles]]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffectiveTlsProfileExtensions {
+    pub ech_grease: bool,
+    pub alps_h2: bool,
+}
+
+fn effective_base_family(cfg: &TlsClientConfig) -> TlsFingerprint {
+    match cfg.fingerprint.resolve_for_os(cfg.random_seed) {
+        TlsFingerprint::Randomized => {
+            if (cfg.random_seed & 1) == 0 {
+                TlsFingerprint::Chrome
+            } else {
+                TlsFingerprint::Firefox
+            }
+        }
+        TlsFingerprint::Auto => TlsFingerprint::Chrome,
+        other => other,
+    }
+}
+
+/// Возвращает итоговые значения `ech_grease` и `alps_h2` для заданного `TlsClientConfig`
+/// с учётом переопределений `[[browser_profiles]]`.
+pub fn effective_tls_profile_extensions(cfg: &TlsClientConfig) -> EffectiveTlsProfileExtensions {
+    let base_family = effective_base_family(cfg);
+    let ov = get_browser_profile_override(base_family);
+    let (default_ech, default_alps) = match base_family {
+        TlsFingerprint::Chrome | TlsFingerprint::Auto => (true, true),
+        TlsFingerprint::Firefox => (true, false),
+        TlsFingerprint::Safari => (false, false),
+        TlsFingerprint::Randomized => (true, false),
+    };
+    EffectiveTlsProfileExtensions {
+        ech_grease: ov.as_ref().and_then(|o| o.ech_grease).unwrap_or(default_ech),
+        alps_h2: ov.as_ref().and_then(|o| o.alps_h2).unwrap_or(default_alps),
+    }
+}
+
+/// Применяет per-connection TLS-расширения (`ech_grease` `0xfe0d` и `alps_h2` `0x44cd`)
+/// к объекту `ConnectConfiguration` перед выполнением хендшейка BoringSSL.
+pub fn apply_ssl_profile_extensions(
+    ssl_config: &mut ConnectConfiguration,
+    cfg: &TlsClientConfig,
+    include_h2_alpn: bool,
+) {
+    let ext = effective_tls_profile_extensions(cfg);
+    if ext.ech_grease {
+        ssl_config.set_enable_ech_grease(true);
+    }
+    if ext.alps_h2 && include_h2_alpn {
+        let ssl_ref: &SslRef = &*ssl_config;
+        // SAFETY: ssl_ref points to a valid BoringSSL SSL instance prior to handshake.
+        let rc = unsafe {
+            boring_sys::SSL_add_application_settings(
+                ssl_ref.as_ptr(),
+                b"h2".as_ptr(),
+                2,
+                b"".as_ptr(),
+                0,
+            )
+        };
+        if rc != 1 {
+            log::debug!("[TLS] Failed to enable ALPS for h2");
+        }
+    }
 }
 
 /// Создает базовый `SslConnectorBuilder` по заданной конфигурации профиля и защиты от активного спуфинга.
@@ -665,19 +885,13 @@ pub fn build_ssl_connector_base_with_config(
             if ov.as_ref().and_then(|o| o.session_ticket) == Some(false) {
                 builder.set_options(boring::ssl::SslOptions::NO_TICKET);
             }
-            if let Some(curves) = ov
+            let curves = ov
                 .as_ref()
                 .and_then(|o| o.curves.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-            {
-                if builder.set_curves_list(curves).is_err() && curves.contains("X25519MLKEM768:") {
-                    let fallback = curves.replace("X25519MLKEM768:", "");
-                    builder.set_curves_list(&fallback)?;
-                }
-            } else {
-                set_chrome_curves(&mut builder)?;
-            }
+                .unwrap_or("X25519MLKEM768:X25519:P-256:P-384");
+            set_curves_with_pqc_fallback(&mut builder, curves)?;
             if ov.as_ref().and_then(|o| o.ocsp_stapling).unwrap_or(true) {
                 builder.enable_ocsp_stapling();
             }
@@ -688,6 +902,11 @@ pub fn build_ssl_connector_base_with_config(
             {
                 builder.enable_signed_cert_timestamps();
             }
+            apply_cert_compression(
+                &mut builder,
+                ov.as_ref().map(|o| o.cert_compression.as_slice()).unwrap_or(&[]),
+                &["brotli"],
+            );
             let ciphers = ov
                 .as_ref()
                 .and_then(|o| o.cipher_list.as_deref())
@@ -714,19 +933,13 @@ pub fn build_ssl_connector_base_with_config(
             if ov.as_ref().and_then(|o| o.session_ticket) == Some(false) {
                 builder.set_options(boring::ssl::SslOptions::NO_TICKET);
             }
-            if let Some(curves) = ov
+            let curves = ov
                 .as_ref()
                 .and_then(|o| o.curves.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-            {
-                if builder.set_curves_list(curves).is_err() && curves.contains("X25519MLKEM768:") {
-                    let fallback = curves.replace("X25519MLKEM768:", "");
-                    builder.set_curves_list(&fallback)?;
-                }
-            } else {
-                builder.set_curves_list("X25519:P-256:P-384:P-521")?;
-            }
+                .unwrap_or("X25519MLKEM768:X25519:P-256:P-384:P-521");
+            set_curves_with_pqc_fallback(&mut builder, curves)?;
             if ov.as_ref().and_then(|o| o.ocsp_stapling).unwrap_or(true) {
                 builder.enable_ocsp_stapling();
             }
@@ -737,6 +950,11 @@ pub fn build_ssl_connector_base_with_config(
             {
                 builder.enable_signed_cert_timestamps();
             }
+            apply_cert_compression(
+                &mut builder,
+                ov.as_ref().map(|o| o.cert_compression.as_slice()).unwrap_or(&[]),
+                &["zlib", "brotli", "zstd"],
+            );
             let ciphers = ov
                 .as_ref()
                 .and_then(|o| o.cipher_list.as_deref())
@@ -763,19 +981,13 @@ pub fn build_ssl_connector_base_with_config(
             if !ov.as_ref().and_then(|o| o.session_ticket).unwrap_or(false) {
                 builder.set_options(boring::ssl::SslOptions::NO_TICKET);
             }
-            if let Some(curves) = ov
+            let curves = ov
                 .as_ref()
                 .and_then(|o| o.curves.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-            {
-                if builder.set_curves_list(curves).is_err() && curves.contains("X25519MLKEM768:") {
-                    let fallback = curves.replace("X25519MLKEM768:", "");
-                    builder.set_curves_list(&fallback)?;
-                }
-            } else {
-                builder.set_curves_list("X25519:P-256:P-384:P-521")?;
-            }
+                .unwrap_or("X25519MLKEM768:X25519:P-256:P-384:P-521");
+            set_curves_with_pqc_fallback(&mut builder, curves)?;
             if ov.as_ref().and_then(|o| o.ocsp_stapling).unwrap_or(true) {
                 builder.enable_ocsp_stapling();
             }
@@ -786,6 +998,11 @@ pub fn build_ssl_connector_base_with_config(
             {
                 builder.enable_signed_cert_timestamps();
             }
+            apply_cert_compression(
+                &mut builder,
+                ov.as_ref().map(|o| o.cert_compression.as_slice()).unwrap_or(&[]),
+                &["zlib"],
+            );
             let ciphers = ov
                 .as_ref()
                 .and_then(|o| o.cipher_list.as_deref())
@@ -802,21 +1019,44 @@ pub fn build_ssl_connector_base_with_config(
             let _ = builder.set_sigalgs_list(sigalgs);
         }
         TlsFingerprint::Randomized => {
+            let base_family = effective_base_family(cfg);
+            let ov = get_browser_profile_override(base_family);
             let h1 = splitmix64(cfg.random_seed);
             let h2 = splitmix64(h1);
 
             let enable_sct = ((h1 >> 3) & 1) == 1;
 
-            builder.set_grease_enabled(true);
-            builder.set_permute_extensions(true);
+            builder.set_grease_enabled(ov.as_ref().and_then(|o| o.grease).unwrap_or(true));
+            builder.set_permute_extensions(
+                ov.as_ref()
+                    .and_then(|o| o.permute_extensions)
+                    .unwrap_or(true),
+            );
             builder.enable_ocsp_stapling();
             if enable_sct {
                 builder.enable_signed_cert_timestamps();
             }
 
+            let default_cc: &[&str] = match base_family {
+                TlsFingerprint::Firefox => &["zlib", "brotli", "zstd"],
+                TlsFingerprint::Safari => &["zlib"],
+                _ => &["brotli"],
+            };
+            apply_cert_compression(
+                &mut builder,
+                ov.as_ref().map(|o| o.cert_compression.as_slice()).unwrap_or(&[]),
+                default_cc,
+            );
+
             match (h1 >> 4) % 4 {
-                0 | 1 => set_chrome_curves(&mut builder)?,
-                2 => builder.set_curves_list("X25519:P-256:P-384:P-521")?,
+                0 | 1 => set_curves_with_pqc_fallback(
+                    &mut builder,
+                    "X25519MLKEM768:X25519:P-256:P-384",
+                )?,
+                2 => set_curves_with_pqc_fallback(
+                    &mut builder,
+                    "X25519MLKEM768:X25519:P-256:P-384:P-521",
+                )?,
                 _ => builder.set_curves_list("X25519:P-256:P-384")?,
             }
 
@@ -971,10 +1211,39 @@ where
         && cfg.verify_peer
         && cfg.pin_sha256.as_ref().is_none_or(|p| p.trim().is_empty());
     ssl_config.set_verify_hostname(verify_hostname);
+    apply_ssl_profile_extensions(&mut ssl_config, cfg, false);
     let wrapped = TlsHelloFragStream::new(stream, cfg.tls_frag);
     tokio_boring::connect(ssl_config, domain, wrapped)
         .await
         .map_err(|e| anyhow::anyhow!("BoringSSL TLS handshake failed: {e}"))
+}
+
+/// Выполняет асинхронный клиентский TLS-хендшейк через `tokio-boring` (`ALPN: h2, http/1.1`)
+/// для WebSocket поверх HTTP/2 (RFC 8441 Extended CONNECT) с автоматическим применением
+/// расширений профиля (`ech_grease`, `alps_h2`, `cert_compression`).
+pub async fn connect_h2_ws_tls_with_config<S>(
+    domain: &str,
+    stream: S,
+    cfg: &TlsClientConfig,
+) -> anyhow::Result<AnetTlsStream<S>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let ssl_connector = build_ssl_connector_with_config(cfg)?.build();
+    let mut ssl_config = ssl_connector.configure()?;
+    let is_ip = domain.parse::<std::net::IpAddr>().is_ok();
+    if is_ip {
+        ssl_config.set_use_server_name_indication(false);
+    }
+    let verify_hostname = !is_ip
+        && cfg.verify_peer
+        && cfg.pin_sha256.as_ref().is_none_or(|p| p.trim().is_empty());
+    ssl_config.set_verify_hostname(verify_hostname);
+    apply_ssl_profile_extensions(&mut ssl_config, cfg, true);
+    let wrapped = TlsHelloFragStream::new(stream, cfg.tls_frag);
+    tokio_boring::connect(ssl_config, domain, wrapped)
+        .await
+        .map_err(|e| anyhow::anyhow!("BoringSSL H2/WS TLS handshake failed: {e}"))
 }
 
 /// Выполняет асинхронный клиентский TLS-хендшейк через `tokio-boring` (`ALPN: http/1.1`)
@@ -1018,6 +1287,7 @@ where
         && cfg.verify_peer
         && cfg.pin_sha256.as_ref().is_none_or(|p| p.trim().is_empty());
     ssl_config.set_verify_hostname(verify_hostname);
+    apply_ssl_profile_extensions(&mut ssl_config, cfg, false);
     let wrapped = TlsHelloFragStream::new(stream, cfg.tls_frag);
     tokio_boring::connect(ssl_config, domain, wrapped)
         .await
@@ -1731,6 +2001,139 @@ mod tests {
                 baseline_groups = Some(ch.supported_groups);
             }
         }
+    }
+
+    async fn capture_client_hello_from_config(
+        ssl_cfg: ConnectConfiguration,
+        sni_domain: &str,
+    ) -> ParsedClientHello {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            buf.truncate(n);
+            buf
+        });
+
+        let domain = sni_domain.to_string();
+        let _ = tokio::spawn(async move {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let _ = tokio_boring::connect(ssl_cfg, &domain, tcp).await;
+        })
+        .await;
+
+        let raw_bytes = server_task.await.unwrap();
+        parse_client_hello_record(&raw_bytes).expect("Failed to parse captured ClientHello")
+    }
+
+    #[tokio::test]
+    async fn test_browser_profile_ech_alps_cert_compression_wire_format() {
+        let chrome_cfg = TlsClientConfig {
+            fingerprint: TlsFingerprint::Chrome,
+            random_seed: 101,
+            verify_peer: false,
+            pin_sha256: None,
+            ca_cert: None,
+            tls_frag: TlsFragConfig::default(),
+        };
+        let ff_cfg = TlsClientConfig {
+            fingerprint: TlsFingerprint::Firefox,
+            random_seed: 202,
+            verify_peer: false,
+            pin_sha256: None,
+            ca_cert: None,
+            tls_frag: TlsFragConfig::default(),
+        };
+
+        // Собираем ConnectConfiguration под синхронным мьютексом, чтобы не держать MutexGuard через .await
+        let (ssl_chrome, ssl_overridden, ssl_ff) = {
+            let _guard = BROWSER_PROFILE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            set_browser_profiles(Vec::new());
+
+            let mut ssl_chrome = build_ssl_connector_with_config(&chrome_cfg)
+                .unwrap()
+                .build()
+                .configure()
+                .unwrap();
+            apply_ssl_profile_extensions(&mut ssl_chrome, &chrome_cfg, true);
+
+            set_browser_profiles(vec![crate::config::BrowserProfileConfig {
+                name: "Chrome".to_string(),
+                ech_grease: Some(false),
+                alps_h2: Some(false),
+                cert_compression: vec!["none".to_string()],
+                ..Default::default()
+            }]);
+            let mut ssl_overridden = build_ssl_connector_with_config(&chrome_cfg)
+                .unwrap()
+                .build()
+                .configure()
+                .unwrap();
+            apply_ssl_profile_extensions(&mut ssl_overridden, &chrome_cfg, true);
+
+            set_browser_profiles(Vec::new());
+            let mut ssl_ff = build_ssl_connector_with_config(&ff_cfg)
+                .unwrap()
+                .build()
+                .configure()
+                .unwrap();
+            apply_ssl_profile_extensions(&mut ssl_ff, &ff_cfg, true);
+
+            (ssl_chrome, ssl_overridden, ssl_ff)
+        };
+
+        // 1. Chrome (ALPN h2+http/1.1): ECH GREASE (0xfe0d), ALPS (0x44cd/0x4469), compress_certificate (0x001b)
+        let ch_chrome =
+            capture_client_hello_from_config(ssl_chrome, "chrome-ext.example.com").await;
+        assert!(
+            ch_chrome.extensions.contains(&0xfe0d),
+            "Chrome profile must include ECH GREASE (0xfe0d)"
+        );
+        assert!(
+            ch_chrome.extensions.contains(&0x44cd) || ch_chrome.extensions.contains(&0x4469),
+            "Chrome H2 profile must include ALPS extension (0x44cd or 0x4469)"
+        );
+        assert!(
+            ch_chrome.extensions.contains(&0x001b),
+            "Chrome profile must include compress_certificate (0x001b)"
+        );
+
+        // 2. Override via [[browser_profiles]]: disable ech_grease, alps_h2, cert_compression=["none"]
+        let ch_overridden =
+            capture_client_hello_from_config(ssl_overridden, "chrome-override.example.com").await;
+        assert!(
+            !ch_overridden.extensions.contains(&0xfe0d),
+            "Overridden ech_grease=false must suppress ECH GREASE (0xfe0d)"
+        );
+        assert!(
+            !ch_overridden.extensions.contains(&0x44cd)
+                && !ch_overridden.extensions.contains(&0x4469),
+            "Overridden alps_h2=false must suppress ALPS"
+        );
+        assert!(
+            !ch_overridden.extensions.contains(&0x001b),
+            "Overridden cert_compression=['none'] must suppress compress_certificate (0x001b)"
+        );
+
+        // 3. Firefox default: ECH GREASE present, ALPS absent, compress_certificate present, X25519MLKEM768 supported
+        let ch_ff = capture_client_hello_from_config(ssl_ff, "ff-ext.example.com").await;
+        assert!(
+            ch_ff.extensions.contains(&0xfe0d),
+            "Firefox profile must include ECH GREASE (0xfe0d)"
+        );
+        assert!(
+            !ch_ff.extensions.contains(&0x44cd) && !ch_ff.extensions.contains(&0x4469),
+            "Firefox profile must NOT include ALPS"
+        );
+        assert!(
+            ch_ff.extensions.contains(&0x001b),
+            "Firefox profile must include compress_certificate (0x001b)"
+        );
     }
 
     #[tokio::test]

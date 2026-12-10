@@ -46,6 +46,11 @@ tokio-boring = {workspace = true}
 rustls-native-certs = { workspace = true }
 webpki-root-certs = "1.0.4"
 boring = {workspace = true}
+boring-sys = { workspace = true }
+foreign-types = { workspace = true }
+brotli = { workspace = true }
+flate2 = { workspace = true }
+zstd = { workspace = true }
 [build-dependencies]
 prost-build = "0.14.1"
 

@@ -42,7 +42,13 @@ http = "1.3.1"
 windows-sys = { version = "0.61.2" }
 dashmap = { version = "7.0.0-rc2" }
 boring = "5.6.1"
+boring-sys = "5.6.1"
+foreign-types = "0.5"
 tokio-boring = "5.6.1"
+brotli = "9"
+flate2 = "1"
+zstd = "0.13"
+h2 = "0.4"
 reqwest = { package = "reqwest-boring", version = "0.13.5", default-features = false, features = ["json", "boring", "http2", "cookies", "query", "gzip", "brotli", "deflate", "zstd"] }
 webrtc = "0.21.3"
 rtc = "0.21.3"

@@ -17,18 +17,21 @@ use bytes::{BufMut, Bytes, BytesMut};
 use futures::{Sink, SinkExt, StreamExt};
 use log::{debug, info, warn};
 use rand::Rng;
-use std::collections::HashMap;
+use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex as StdMutex};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::AbortHandle;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+use tokio_tungstenite::tungstenite::protocol::{
+    CloseFrame, Role, WebSocketConfig, frame::coding::CloseCode,
+};
 use tokio_tungstenite::{WebSocketStream, client_async_with_config};
 
 type ClientSocket = WebSocketStream<Box<dyn VpnStream>>;
@@ -59,9 +62,106 @@ struct WebSocketAuthChannel {
     write_timeout: Duration,
 }
 
-/// Глобальное хранилище Cookie для WebSocket транспорта с разделением по хостам
-static WS_COOKIE_JAR: LazyLock<StdMutex<HashMap<String, HashMap<String, String>>>> =
-    LazyLock::new(|| StdMutex::new(HashMap::new()));
+const H2_WS_UNKNOWN: u8 = 0;
+const H2_WS_SUPPORTED: u8 = 1;
+const H2_WS_UNSUPPORTED: u8 = 2;
+
+/// Адаптер HTTP/2 Extended CONNECT (RFC 8441) потока (`SendStream` + `RecvStream`)
+/// в `AsyncRead + AsyncWrite + Unpin + Send + Sync` (`VpnStream`) для `tokio-tungstenite`.
+struct H2WsStream {
+    send: h2::SendStream<Bytes>,
+    recv: h2::RecvStream,
+    read_buf: Bytes,
+}
+
+impl H2WsStream {
+    fn new(send: h2::SendStream<Bytes>, recv: h2::RecvStream) -> Self {
+        Self {
+            send,
+            recv,
+            read_buf: Bytes::new(),
+        }
+    }
+}
+
+impl AsyncRead for H2WsStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        loop {
+            if !this.read_buf.is_empty() {
+                let to_copy = this.read_buf.len().min(buf.remaining());
+                buf.put_slice(&this.read_buf.split_to(to_copy));
+                return Poll::Ready(Ok(()));
+            }
+            match this.recv.poll_data(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Ready(Some(Err(e))) => {
+                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e)));
+                }
+                Poll::Ready(Some(Ok(chunk))) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    let _ = this.recv.flow_control().release_capacity(chunk.len());
+                    this.read_buf = chunk;
+                }
+            }
+        }
+    }
+}
+
+impl AsyncWrite for H2WsStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let this = &mut *self;
+        let max_chunk = buf.len().min(65_536);
+        let mut cap = this.send.capacity();
+        if cap == 0 {
+            this.send.reserve_capacity(max_chunk);
+            cap = this.send.capacity();
+            if cap == 0 {
+                match this.send.poll_capacity(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(None) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "HTTP/2 WebSocket send stream closed",
+                        )));
+                    }
+                    Poll::Ready(Some(Err(e))) => {
+                        return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, e)));
+                    }
+                    Poll::Ready(Some(Ok(granted))) => cap = granted,
+                }
+            }
+        }
+        let to_send = max_chunk.min(cap);
+        this.send
+            .send_data(Bytes::copy_from_slice(&buf[..to_send]), false)
+            .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e))?;
+        Poll::Ready(Ok(to_send))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        let _ = self.send.send_data(Bytes::new(), true);
+        Poll::Ready(Ok(()))
+    }
+}
 
 #[async_trait]
 impl AuthChannel for WebSocketAuthChannel {
@@ -177,6 +277,7 @@ struct PinnedTargets {
     endpoint_label: String,
     addrs: Vec<SocketAddr>,
     cursor: AtomicUsize,
+    h2_ws_state: AtomicU8,
 }
 
 impl PinnedTargets {
@@ -223,6 +324,7 @@ impl PinnedTargets {
             endpoint_label,
             addrs,
             cursor: AtomicUsize::new(0),
+            h2_ws_state: AtomicU8::new(H2_WS_UNKNOWN),
         }))
     }
 
@@ -299,6 +401,89 @@ impl PinnedTargets {
     }
 }
 
+fn make_ws_config(ws_cfg: &ClientWsConfig) -> WebSocketConfig {
+    let max_msg_size = ws_cfg.effective_max_message_size();
+    WebSocketConfig::default()
+        .read_buffer_size(ws_cfg.effective_read_buffer_size())
+        .write_buffer_size(ws_cfg.effective_write_buffer_size())
+        .max_write_buffer_size(ws_cfg.effective_max_write_buffer_size())
+        .max_message_size(Some(max_msg_size))
+        .max_frame_size(Some(max_msg_size))
+}
+
+async fn try_open_h2_ws_socket<S>(
+    tls_stream: S,
+    url: &str,
+    profile: &BrowserProfile,
+    ws_config: WebSocketConfig,
+) -> Result<Option<ClientSocket>>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let mut h2_builder = h2::client::Builder::new();
+    h2_builder
+        .initial_window_size(profile.h2_initial_stream_window_size)
+        .initial_connection_window_size(profile.h2_initial_connection_window_size)
+        .max_header_list_size(profile.h2_max_header_list_size)
+        .enable_push(false);
+
+    let (send_req, mut conn) = h2_builder
+        .handshake::<_, Bytes>(tls_stream)
+        .await
+        .context("HTTP/2 handshake failed")?;
+
+    let mut ping_pong = conn
+        .ping_pong()
+        .ok_or_else(|| anyhow::anyhow!("HTTP/2 connection missing ping_pong handle"))?;
+
+    tokio::spawn(async move {
+        if let Err(e) = conn.await {
+            debug!("[WS/H2] HTTP/2 connection driver exited: {e}");
+        }
+    });
+
+    // Ждём завершения первого серверного кадра SETTINGS (RFC 9113 §3.4: сервер обязан отправить SETTINGS до ответа на PING).
+    ping_pong
+        .ping(h2::Ping::opaque())
+        .await
+        .context("HTTP/2 initial SETTINGS sync failed")?;
+
+    if !send_req.is_extended_connect_protocol_enabled() {
+        return Ok(None);
+    }
+
+    let mut req = profile.build_h2_ws_request(url, None)?;
+    req.extensions_mut()
+        .insert(h2::ext::Protocol::from_static("websocket"));
+
+    let mut ready_req = send_req
+        .ready()
+        .await
+        .context("HTTP/2 SendRequest not ready")?;
+    let (resp_fut, send_stream) = ready_req
+        .send_request(req, false)
+        .context("HTTP/2 Extended CONNECT send_request failed")?;
+    // Освобождаем handle SendRequest, чтобы драйвер h2 корректно завершился при закрытии последнего потока.
+    drop(ready_req);
+
+    let resp = resp_fut
+        .await
+        .context("HTTP/2 Extended CONNECT response failed")?;
+    if resp.status() != http::StatusCode::OK {
+        debug!(
+            "[WS/H2] Server rejected RFC 8441 Extended CONNECT with status {}",
+            resp.status()
+        );
+        return Ok(None);
+    }
+
+    profile.store_response_cookies(url, resp.headers());
+    let recv_stream = resp.into_body();
+    let h2_stream: Box<dyn VpnStream> = Box::new(H2WsStream::new(send_stream, recv_stream));
+    let socket = WebSocketStream::from_raw_socket(h2_stream, Role::Client, Some(ws_config)).await;
+    Ok(Some(socket))
+}
+
 async fn open_ws_socket(
     server: &ServerConfig,
     targets: &PinnedTargets,
@@ -308,36 +493,7 @@ async fn open_ws_socket(
     let handshake_timeout = ws_cfg.handshake_timeout();
     tokio::time::timeout(handshake_timeout, async {
         let url = server.websocket_url()?;
-        let mut request = profile.build_ws_request(&url, None)?;
         let target_host = url.parse::<http::Uri>()?.host().unwrap_or("").to_string();
-
-        // 1. Подставляем сохраненные Cookie для данного хоста
-        {
-            let jar = WS_COOKIE_JAR.lock().unwrap();
-            if let Some(host_cookies) = jar.get(&target_host) {
-                if !host_cookies.is_empty() {
-                    let cookie_str = host_cookies
-                        .iter()
-                        .map(|(k, v)| format!("{}={}", k, v))
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    if let Ok(val) = http::HeaderValue::from_str(&cookie_str) {
-                        request.headers_mut().insert(http::header::COOKIE, val);
-                    }
-                }
-            }
-        }
-
-        let max_msg_size = ws_cfg.effective_max_message_size();
-        let ws_config = WebSocketConfig::default()
-            .read_buffer_size(ws_cfg.effective_read_buffer_size())
-            .write_buffer_size(ws_cfg.effective_write_buffer_size())
-            .max_write_buffer_size(ws_cfg.effective_max_write_buffer_size())
-            .max_message_size(Some(max_msg_size))
-            .max_frame_size(Some(max_msg_size));
-
-        let (tcp_stream, peer_ip) = targets.connect_tcp(handshake_timeout).await?;
-        tcp_stream.set_nodelay(true)?;
 
         let scheme = server
             .dsn
@@ -345,10 +501,74 @@ async fn open_ws_socket(
             .scheme_str()
             .unwrap_or_default()
             .to_ascii_lowercase();
+        let is_tls = scheme == "wss" || scheme == "https";
 
-        let stream: Box<dyn VpnStream> = if scheme == "wss" || scheme == "https" {
+        // 1. Для WSS пробуем RFC 8441 (WebSocket поверх HTTP/2 через Extended CONNECT :protocol=websocket)
+        // с браузерным ALPN ["h2", "http/1.1"] + ECH GREASE + ALPS.
+        // Если сервер выбирает http/1.1 — переиспользуем тот же TLS-поток без лишнего RTT.
+        // Если сервер выбирает h2 без SETTINGS_ENABLE_CONNECT_PROTOCOL (например Nginx) —
+        // запоминаем фоллбэк на сессию и переподключаемся по HTTP/1.1 Upgrade.
+        if is_tls && targets.h2_ws_state.load(Ordering::Acquire) != H2_WS_UNSUPPORTED {
+            let (tcp_stream, peer_ip) = targets.connect_tcp(handshake_timeout).await?;
+            tcp_stream.set_nodelay(true)?;
             info!(
-                "[WS] CONNECTING TO: {} (pinned IP: {}), HOST: {}",
+                "[WS] CONNECTING TO: {} (pinned IP: {}), HOST: {} (ALPN: h2, http/1.1)",
+                targets.endpoint_label, peer_ip, &target_host
+            );
+            let tls_stream = profile
+                .connect_h2_ws_tls(&target_host, tcp_stream)
+                .await
+                .context("BoringSSL H2/WS TLS handshake failed")?;
+
+            if tls_stream.ssl().selected_alpn_protocol() == Some(b"h2".as_slice()) {
+                match try_open_h2_ws_socket(tls_stream, &url, profile, make_ws_config(ws_cfg)).await
+                {
+                    Ok(Some(socket)) => {
+                        let prev = targets.h2_ws_state.swap(H2_WS_SUPPORTED, Ordering::AcqRel);
+                        if prev != H2_WS_SUPPORTED {
+                            info!(
+                                "[WS] Connected via HTTP/2 Extended CONNECT (RFC 8441) to {}",
+                                targets.endpoint_label
+                            );
+                        }
+                        return Ok((socket, Some(peer_ip)));
+                    }
+                    Ok(None) => {
+                        targets.h2_ws_state.store(H2_WS_UNSUPPORTED, Ordering::Release);
+                        info!(
+                            "[WS] {} negotiated HTTP/2 without RFC 8441 Extended CONNECT; falling back to HTTP/1.1 Upgrade",
+                            targets.endpoint_label
+                        );
+                    }
+                    Err(e) => {
+                        targets.h2_ws_state.store(H2_WS_UNSUPPORTED, Ordering::Release);
+                        warn!(
+                            "[WS] HTTP/2 Extended CONNECT probe failed ({e:#}); falling back to HTTP/1.1 Upgrade"
+                        );
+                    }
+                }
+            } else {
+                // Сервер сам выбрал http/1.1 при клиентском ALPN ["h2", "http/1.1"]:
+                // сразу делаем HTTP/1.1 Upgrade по уже открытому TLS-соединению (0 лишних RTT).
+                let request = profile.build_ws_request(&url, None)?;
+                let stream: Box<dyn VpnStream> = Box::new(tls_stream);
+                let (socket, response) =
+                    client_async_with_config(request, stream, Some(make_ws_config(ws_cfg))).await?;
+                profile.store_response_cookies(&url, response.headers());
+                return Ok((socket, Some(peer_ip)));
+            }
+        }
+
+        // 2. Классический HTTP/1.1 Upgrade (ws:// или авто-фоллбэк после сервера без RFC 8441).
+        // Cookie подставляются внутри `profile.build_ws_request` из `profile.cookie_jar`
+        // ДО сортировки по `ws_headers_order`.
+        let request = profile.build_ws_request(&url, None)?;
+        let (tcp_stream, peer_ip) = targets.connect_tcp(handshake_timeout).await?;
+        tcp_stream.set_nodelay(true)?;
+
+        let stream: Box<dyn VpnStream> = if is_tls {
+            info!(
+                "[WS] CONNECTING TO: {} (pinned IP: {}), HOST: {} (HTTP/1.1 Upgrade)",
                 targets.endpoint_label, peer_ip, &target_host
             );
             let tls_stream = profile
@@ -360,22 +580,9 @@ async fn open_ws_socket(
             Box::new(tcp_stream)
         };
 
-        let (socket, response) = client_async_with_config(request, stream, Some(ws_config)).await?;
-
-        // 2. Перехватываем Set-Cookie из ответа сервера
-        {
-            let mut jar = WS_COOKIE_JAR.lock().unwrap();
-            let host_cookies = jar.entry(target_host).or_default();
-            for cookie_header in response.headers().get_all(http::header::SET_COOKIE) {
-                if let Ok(cookie_str) = cookie_header.to_str() {
-                    if let Some(key_val) = cookie_str.split(';').next() {
-                        if let Some((key, val)) = key_val.split_once('=') {
-                            host_cookies.insert(key.trim().to_string(), val.trim().to_string());
-                        }
-                    }
-                }
-            }
-        }
+        let (socket, response) =
+            client_async_with_config(request, stream, Some(make_ws_config(ws_cfg))).await?;
+        profile.store_response_cookies(&url, response.headers());
 
         Ok((socket, Some(peer_ip)))
     })
@@ -718,7 +925,6 @@ async fn run_client_socket(
     let single_budget = ws_cfg.effective_single_coalesce_budget();
     let mut gen_cancel_rx = pool_gen.cancel_tx.subscribe();
     let mut rotation = Box::pin(tokio::time::sleep(rotation_dur));
-    let mut ping_timer = Box::pin(tokio::time::sleep(ws_cfg.random_ping_interval()));
     let mut raw_batch: Vec<Bytes> = Vec::with_capacity(64);
     let mut batch_buf = BytesMut::with_capacity(single_budget + 2048);
 
@@ -793,18 +999,6 @@ async fn run_client_socket(
                 }
                 continue;
             }
-            _ = &mut ping_timer => {
-                let ping_payload = rand::rngs::OsRng.r#gen::<u32>().to_be_bytes().to_vec();
-                if send_ws_with_timeout(&mut ws_sink, Message::Ping(ping_payload.into()), write_timeout)
-                    .await
-                    .is_err()
-                {
-                    exit_reason = SocketExit::Disconnected;
-                    break 'writer;
-                }
-                ping_timer.as_mut().reset(tokio::time::Instant::now() + ws_cfg.random_ping_interval());
-                continue;
-            }
             guard = shared_tx_rx.lock() => guard,
         };
 
@@ -853,19 +1047,6 @@ async fn run_client_socket(
                         break 'writer;
                     }
                 }
-                continue;
-            }
-            _ = &mut ping_timer => {
-                drop(rx_guard);
-                let ping_payload = rand::rngs::OsRng.r#gen::<u32>().to_be_bytes().to_vec();
-                if send_ws_with_timeout(&mut ws_sink, Message::Ping(ping_payload.into()), write_timeout)
-                    .await
-                    .is_err()
-                {
-                    exit_reason = SocketExit::Disconnected;
-                    break 'writer;
-                }
-                ping_timer.as_mut().reset(tokio::time::Instant::now() + ws_cfg.random_ping_interval());
                 continue;
             }
             pkt = rx_guard.recv() => pkt,
