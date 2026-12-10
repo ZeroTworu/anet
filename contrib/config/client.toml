@@ -475,7 +475,7 @@ timeout_secs = 8
 # dsn = "https://example.com/api/v2/telemetry?fp=chrome&pool=2"
 # timeout_secs = 10
 
-# 6. WebRTC (Ktalk / Jitsi SFU): транспорт поверх комнат ВКС (Контур.Толк или стандартный Jitsi Meet).
+# 6. WebRTC (Jitsi SFU): транспорт поверх комнат ВКС на базе Jitsi Meet / совместимых SFU.
 # Сервер в одной комнате с `wrtc_mode = "media_video"` и `wrtc_bwe = "off"` одновременно обслуживает
 # клиентов в разных режимах: можно завести несколько профилей [[servers]] на одну и ту же комнату
 # (быстрый основной, адаптивный для нестабильных сетей и резервный TCP/WS) без перезапуска сервера.
@@ -507,8 +507,8 @@ timeout_secs = 8
 #
 # Пример 1 — основной скоростной профиль (обычные каналы связи):
 # [[servers]]
-# name = "Ktalk Fast [WRTC]"
-# dsn = "wrtc://example.ktalk.ru/example-room-id"
+# name = "VCS Fast [WRTC]"
+# dsn = "wrtc://meet.example.com/example-room-id"
 # wrtc_mode = "media_video"
 # wrtc_bwe = "off"
 # wrtc_turns_priority = false            # Приоритет TURNS TCP:443 для сетей с ограничениями UDP
@@ -522,8 +522,8 @@ timeout_secs = 8
 #
 # Пример 2 — адаптивный профиль на ту же комнату (для нестабильных / мобильных сетей):
 # [[servers]]
-# name = "Ktalk Mobile [WRTC]"
-# dsn = "wrtc://example.ktalk.ru/example-room-id"
+# name = "VCS Mobile [WRTC]"
+# dsn = "wrtc://meet.example.com/example-room-id"
 # wrtc_mode = "media_video"
 # wrtc_bwe = "rtcp_only"                 # или "twcc" при повышенных требованиях сети к телеметрии звонка
 # wrtc_turns_priority = true             # При необходимости задействовать TURNS TCP:443
@@ -532,8 +532,8 @@ timeout_secs = 8
 #
 # Пример 3 — резервный TCP/TLS профиль на ту же комнату (при полной недоступности UDP):
 # [[servers]]
-# name = "Ktalk Reserve [WRTC-WS]"
-# dsn = "wrtc://example.ktalk.ru/example-room-id"
+# name = "VCS Reserve [WRTC-WS]"
+# dsn = "wrtc://meet.example.com/example-room-id"
 # wrtc_mode = "ws"
 # timeout_secs = 15
 # server_pub_key = "<BASE64_ED25519_PUBLIC_KEY>"
@@ -883,27 +883,26 @@ port_hop_ports = ""
 # =========================================================================
 # Тонкая настройка транспорта WebRTC / Jitsi (секция [wrtc])
 # =========================================================================
-# Эти параметры управляют тайм-аутами сигнализации KTalk/XMPP, буферами
+# Эти параметры управляют тайм-аутами сигнализации HTTP/XMPP, буферами
 # сокетов UDP/SCTP, использованием TURN до медиасервера JVB, лимитами MTU
 # и микро-батчинга для видео-потока VP8 (`media_video`), а также сторожевыми
 # таймерами (watchdog).
 #
 # Секция содержит два профиля значений (по аналогии с секцией [ahttp]):
-#   1. Активные значения по умолчанию — оптимизированы для ЧИСТОГО (прямого)
-#      коннекта сервера и клиента к инфраструктуре Контур.Толк (стандартный MTU 1500/1400).
+#   1. Активные значения по умолчанию — оптимизированы для прямого
+#      подключения сервера и клиента к инфраструктуре ВКС (стандартный MTU 1500/1400).
 #   2. Закомментированные значения рядом (`# ... # для CF WARP`) — предназначены
-#      для сценария, когда забаненный ТСПУ зарубежный сервер пробивается к серверам
-#      Контур.Толк в РФ через WireGuard-туннель Cloudflare WARP (`wgcf-profile`
-#      с узким MTU = 1280 и жестким UDP/TCP NAT).
+#      для маршрутизации через дополнительный WireGuard-туннель Cloudflare WARP
+#      (`wgcf-profile` с узким MTU = 1280 и двойным NAT).
 [wrtc]
 
-# --- Тайм-ауты сигнализации KTalk HTTP API и XMPP/Colibri WebSocket (в секундах) ---
+# --- Тайм-ауты сигнализации HTTP API и XMPP/Colibri WebSocket (в секундах) ---
 
-# Тайм-аут TCP/TLS-подключения к HTTP API KTalk при получении гостевого токена (сек).
+# Тайм-аут TCP/TLS-подключения к HTTP API ВКС при инициализации сессии (сек).
 http_connect_timeout_secs = 10
 # http_connect_timeout_secs = 15 # для CF WARP (запас времени на установку TCP/TLS через дополнительный хоп туннеля wgcf-profile)
 
-# Общий тайм-аут выполнения HTTP-запросов к API KTalk (сек).
+# Общий тайм-аут выполнения HTTP-запросов к API ВКС (сек).
 http_request_timeout_secs = 15
 # http_request_timeout_secs = 20 # для CF WARP (защита от сбоя авторизации комнаты при задержках на выходном узле WARP)
 
@@ -974,19 +973,19 @@ turn_refresh_interval_secs = 90
 #     переключится на TURN/TURNS (поверх UDP или TCP:443) и сохранит работоспособность туннеля.
 #   - При работе через CF WARP (`false`): прямой UDP до JVB уже гарантированно проходит внутри зашифрованного
 #     WireGuard-туннеля `wgcf-profile`. Если оставить `true`, ICE собирает `relay`-кандидаты через локальный
-#     TCP-TURN прокси (`turns_proxy -> *:443`). Из-за того, что TURN-сервер Контура находится в одном ДЦ с JVB,
+#     TCP-TURN прокси (`turns_proxy -> *:443`). Если TURN-сервер находится в одном ДЦ с JVB,
 #     ICE может выбрать TCP-TURN маршрут вместо прямого UDP, что приводит к:
 #       1) Падению скорости скачивания (Download) в 5–7 раз из-за TCP-over-TCP Head-of-Line blocking;
 #       2) Обрыву сессии через ~90–115 секунд по ошибке `TURN transaction timed out` при обновлении аллокации.
 jvb_use_turn = false
-# jvb_use_turn = true # включать ТОЛЬКО если провайдер полностью блокирует прямой UDP до JVB (10000-10010/udp)
+# jvb_use_turn = true # включать ТОЛЬКО если прямой UDP до JVB (10000-10010/udp) недоступен в сети
 
 # Приоритет локального TLS-прокси `turns_proxy` (TCP:443) при сборе ICE-кандидатов в JVB-режимах (`media_video`, `jvb_datachannel`).
-# Включать для режима «БС» (белые списки / жёсткая блокировка UDP), когда прямой UDP и UDP-TURN до Контур.Толк режутся,
-# а пробивается только HTTPS/TURNS на TCP:443 (автоматически разрешает использование TURN даже при jvb_use_turn = false).
+# Полезно для нестабильных и ограниченных сетей, где прямой UDP и UDP-TURN до медиасервера недоступны,
+# а проходит только HTTPS/TURNS на TCP:443 (автоматически разрешает использование TURN даже при jvb_use_turn = false).
 # В режиме `p2p_direct` TURNS TCP:443 приоритизируется всегда автоматически.
 turns_proxy_priority = false
-# turns_proxy_priority = true # для режима «БС» (выводит TURNS TCP:443 в приоритетный Tier 1 перед UDP TURN)
+# turns_proxy_priority = true # для сетей с ограничениями UDP (выводит TURNS TCP:443 в приоритетный Tier 1 перед UDP TURN)
 
 # --- Параметры буферов, MTU и микро-батчинга VP8 (`media_video`) ---
 
