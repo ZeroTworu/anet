@@ -845,16 +845,18 @@ pub async fn run_wrtc_server(
                                     shared_peer.start_instant.elapsed().as_millis() as u64;
                                 if !client_dl_video_stalled.contains_key(&c_tag) {
                                     warn!(
-                                        "[WRTC Server] Client {} ({from_endpoint}) reported downlink VP8 stall; falling back downlink to Colibri-WS/DC",
-                                        client_info.assigned_ip
+                                        "[WRTC Server] Client {} ({from_endpoint}) reported downlink VP8 stall; falling back downlink to Colibri-WS/DC | {}",
+                                        client_info.assigned_ip,
+                                        shared_peer.video_diag_summary()
                                     );
                                 }
                                 client_dl_video_stalled.insert(c_tag, now_ms);
                             } else {
                                 if client_dl_video_stalled.remove(&c_tag).is_some() {
                                     info!(
-                                        "[WRTC Server] Client {} ({from_endpoint}) cleared downlink VP8 stall",
-                                        client_info.assigned_ip
+                                        "[WRTC Server] Client {} ({from_endpoint}) cleared downlink VP8 stall | {}",
+                                        client_info.assigned_ip,
+                                        shared_peer.video_diag_summary()
                                     );
                                 }
                                 shared_peer.force_next_keyframe();
@@ -1088,6 +1090,7 @@ pub async fn run_wrtc_server(
                                                 let mut batch_buf = BytesMut::with_capacity(MAX_PACKET_SIZE);
                                                 let mut pending_packet: Option<Bytes> = None;
                                                 let mut dl_pacing_next_at = Instant::now();
+                                                let mut uplink_video_stalled = false;
 
                                                 if (srv_mode == WrtcMode::MediaVideo
                                                     || srv_mode == WrtcMode::Auto)
@@ -1449,11 +1452,33 @@ pub async fn run_wrtc_server(
                                                                     .get(&client_tag)
                                                                     .map(|t| now_ms.saturating_sub(*t) <= 12_000)
                                                                     .unwrap_or(false);
-                                                                let uplink_video_ok = client_video_warmed_dl.contains(&client_tag)
-                                                                    && client_last_video_rx_dl
-                                                                        .get(&client_tag)
-                                                                        .map(|t| now_ms.saturating_sub(*t) <= 10_000)
+                                                                let uplink_ever_warmed = client_video_warmed_dl.contains(&client_tag);
+                                                                let uplink_rx_age_ms = client_last_video_rx_dl
+                                                                    .get(&client_tag)
+                                                                    .map(|t| now_ms.saturating_sub(*t));
+                                                                let uplink_video_ok = uplink_ever_warmed
+                                                                    && uplink_rx_age_ms
+                                                                        .map(|age| age <= 10_000)
                                                                         .unwrap_or(false);
+                                                                if uplink_ever_warmed {
+                                                                    let next_ul_stalled = !uplink_video_ok;
+                                                                    if next_ul_stalled != uplink_video_stalled {
+                                                                        uplink_video_stalled = next_ul_stalled;
+                                                                        if uplink_video_stalled {
+                                                                            warn!(
+                                                                                "[WRTC Server] Uplink VP8 video stalled from client {} ({target_client_id}, age={uplink_rx_age_ms:?} ms) | {}",
+                                                                                c_info.assigned_ip,
+                                                                                peer_downlink.video_diag_summary()
+                                                                            );
+                                                                        } else {
+                                                                            info!(
+                                                                                "[WRTC Server] Uplink VP8 video recovered from client {} ({target_client_id}) | {}",
+                                                                                c_info.assigned_ip,
+                                                                                peer_downlink.video_diag_summary()
+                                                                            );
+                                                                        }
+                                                                    }
+                                                                }
                                                                 let is_warmed = !dl_stalled && uplink_video_ok;
                                                                 if !is_warmed {
                                                                     let video_eps: Vec<String> = client_video_ep_dl

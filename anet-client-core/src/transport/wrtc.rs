@@ -1122,14 +1122,20 @@ impl ClientTransport for WrtcTransport {
                                 if next_stalled != dl_video_stalled {
                                     dl_video_stalled = next_stalled;
                                     if dl_video_stalled {
-                                        warn!("[WRTC Client] Downlink VP8 video stalled (age={rx_age_ms:?} ms); reporting stall to fallback downlink to Colibri-WS/DC");
+                                        warn!(
+                                            "[WRTC Client] Downlink VP8 video stalled (age={rx_age_ms:?} ms); reporting stall to fallback downlink to Colibri-WS/DC | {}",
+                                            peer_tx.video_diag_summary()
+                                        );
                                         let constraints = ReceiverVideoConstraints::for_endpoint(
                                             &target_srv_tx,
                                             WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
                                         );
                                         let _ = peer_tx.send_video_constraints(&constraints).await;
                                     } else {
-                                        info!("[WRTC Client] Downlink VP8 video recovered; clearing stall state");
+                                        info!(
+                                            "[WRTC Client] Downlink VP8 video recovered; clearing stall state | {}",
+                                            peer_tx.video_diag_summary()
+                                        );
                                         peer_tx.force_next_keyframe();
                                     }
                                     let _ = peer_tx
@@ -1418,14 +1424,20 @@ impl ClientTransport for WrtcTransport {
                                 if next_stalled != dl_video_stalled {
                                     dl_video_stalled = next_stalled;
                                     if dl_video_stalled {
-                                        warn!("[WRTC Client] Downlink VP8 video stalled (age={rx_age_ms:?} ms); reporting stall to fallback downlink to Colibri-WS/DC");
+                                        warn!(
+                                            "[WRTC Client] Downlink VP8 video stalled (age={rx_age_ms:?} ms); reporting stall to fallback downlink to Colibri-WS/DC | {}",
+                                            peer_tx.video_diag_summary()
+                                        );
                                         let constraints = ReceiverVideoConstraints::for_endpoint(
                                             &target_srv_tx,
                                             WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
                                         );
                                         let _ = peer_tx.send_video_constraints(&constraints).await;
                                     } else {
-                                        info!("[WRTC Client] Downlink VP8 video recovered; clearing stall state");
+                                        info!(
+                                            "[WRTC Client] Downlink VP8 video recovered; clearing stall state | {}",
+                                            peer_tx.video_diag_summary()
+                                        );
                                         peer_tx.force_next_keyframe();
                                     }
                                     let _ = peer_tx

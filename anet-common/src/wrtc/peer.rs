@@ -485,6 +485,40 @@ fn allocate_distinct_udp_bind_addrs(bind_addr: &str, count: usize) -> Vec<String
     }
 }
 
+#[derive(Default)]
+pub struct VideoDiagCounters {
+    pub raw_video_rtp_rx: AtomicU64,
+    pub valid_video_rx: AtomicU64,
+    pub empty_keepalive_rx: AtomicU64,
+    pub drop_desc: AtomicU64,
+    pub drop_hdr: AtomicU64,
+    pub drop_ssrc: AtomicU64,
+    pub drop_chan_full: AtomicU64,
+    pub video_tx_frames: AtomicU64,
+    pub video_tx_errors: AtomicU64,
+    pub last_tx_err_log_ms: AtomicU64,
+    pub last_raw_video_rx_ms: AtomicU64,
+    pub last_video_rx_ssrc: AtomicU32,
+    pub audio_rtp_rx: AtomicU64,
+    pub last_audio_rx_ms: AtomicU64,
+}
+
+fn log_jvb_control_message(source: &str, text: &str) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.contains(""EndpointStats"") {
+        return;
+    }
+    if trimmed.len() <= 512 {
+        info!("[{source}]: {trimmed}");
+    } else {
+        let mut end = 512;
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        info!("[{source}]: {}...(truncated, {}B)", &trimmed[..end], trimmed.len());
+    }
+}
+
 struct PeerEvents {
     connected_tx: mpsc::Sender<()>,
     is_connected: Arc<AtomicBool>,
@@ -503,6 +537,7 @@ struct PeerEvents {
     expected_peer_video_ssrc: Arc<AtomicU32>,
     first_video_rx: Arc<AtomicBool>,
     last_video_rx_ms: Arc<AtomicU64>,
+    video_diag: Arc<VideoDiagCounters>,
     local_video_ssrc: u32,
     bg_tasks: Arc<StdMutex<Vec<AbortHandle>>>,
     xmpp_endpoints: Arc<StdMutex<HashSet<String>>>,
@@ -558,6 +593,7 @@ impl PeerConnectionEventHandler for PeerEvents {
             let expected_ssrc = self.expected_peer_video_ssrc.clone();
             let first_rx = self.first_video_rx.clone();
             let last_rx_ms = self.last_video_rx_ms.clone();
+            let diag = self.video_diag.clone();
             let start_inst = self.start_instant;
             let local_v_ssrc = self.local_video_ssrc;
             let t = tokio::spawn(async move {
@@ -568,19 +604,25 @@ impl PeerConnectionEventHandler for PeerEvents {
                                 continue;
                             }
 
+                            let now_ms = (start_inst.elapsed().as_millis() as u64).max(1);
+                            diag.raw_video_rtp_rx.fetch_add(1, Ordering::Relaxed);
+                            diag.last_raw_video_rx_ms.store(now_ms, Ordering::Relaxed);
+                            diag.last_video_rx_ssrc.store(pkt.header.ssrc, Ordering::Relaxed);
+
                             let raw_payload = pkt.payload;
 
                             if let Some(mut data) = strip_vp8_payload_descriptor(raw_payload) {
                                 if !is_valid_vp8_frame_header(&data) {
+                                    diag.drop_hdr.fetch_add(1, Ordering::Relaxed);
                                     continue;
                                 }
 
                                 data = data.slice(VP8_KEYFRAME_1080P_HEADER.len()..);
                                 if data.is_empty() {
+                                    diag.empty_keepalive_rx.fetch_add(1, Ordering::Relaxed);
                                     continue;
                                 }
 
-                                let now_ms = (start_inst.elapsed().as_millis() as u64).max(1);
                                 let exp = expected_ssrc.load(Ordering::Relaxed);
                                 if exp != 0 && pkt.header.ssrc != exp {
                                     let last = last_rx_ms.load(Ordering::Relaxed);
@@ -588,6 +630,7 @@ impl PeerConnectionEventHandler for PeerEvents {
                                         && now_ms.saturating_sub(last)
                                             < WRTC_VIDEO_SSRC_SWITCH_GRACE_MS
                                     {
+                                        diag.drop_ssrc.fetch_add(1, Ordering::Relaxed);
                                         continue;
                                     }
                                     expected_ssrc.store(pkt.header.ssrc, Ordering::Relaxed);
@@ -598,13 +641,18 @@ impl PeerConnectionEventHandler for PeerEvents {
                                 }
 
                                 last_rx_ms.store(now_ms, Ordering::Relaxed);
+                                diag.valid_video_rx.fetch_add(1, Ordering::Relaxed);
                                 if first_rx.swap(false, Ordering::Relaxed) {
                                     info!(
                                         "[WRTC Media Video IN] First video frame received (SSRC: {}, len: {} bytes)",
                                         pkt.header.ssrc, data.len()
                                     );
                                 }
-                                let _ = in_tx.try_send(data);
+                                if in_tx.try_send(data).is_err() {
+                                    diag.drop_chan_full.fetch_add(1, Ordering::Relaxed);
+                                }
+                            } else {
+                                diag.drop_desc.fetch_add(1, Ordering::Relaxed);
                             }
                         }
                         TrackRemoteEvent::OnEnded => {
@@ -619,10 +667,21 @@ impl PeerConnectionEventHandler for PeerEvents {
                 guard.push(t.abort_handle());
             }
         } else if kind == RtpCodecKind::Audio {
+            let diag = self.video_diag.clone();
+            let start_inst = self.start_instant;
             let t = tokio::spawn(async move {
                 while let Some(event) = track.poll().await {
-                    if matches!(event, TrackRemoteEvent::OnEnded) {
-                        break;
+                    match event {
+                        TrackRemoteEvent::OnRtpPacket(_) => {
+                            let now_ms = (start_inst.elapsed().as_millis() as u64).max(1);
+                            diag.audio_rtp_rx.fetch_add(1, Ordering::Relaxed);
+                            diag.last_audio_rx_ms.store(now_ms, Ordering::Relaxed);
+                        }
+                        TrackRemoteEvent::OnEnded => {
+                            info!("[WRTC Media] Remote audio track ended");
+                            break;
+                        }
+                        _ => {}
                     }
                 }
             });
@@ -678,6 +737,8 @@ impl PeerConnectionEventHandler for PeerEvents {
                                     }
                                 }
                                 let _ = in_tx.send(c_msg).await;
+                            } else {
+                                log_jvb_control_message("JVB DC IN", text);
                             }
                         }
                     }
@@ -1346,6 +1407,7 @@ pub struct WrtcPeer {
     pub start_instant: Instant,
     pub last_video_rx_ms: Arc<AtomicU64>,
     pub last_video_tx_ms: Arc<AtomicU64>,
+    pub video_diag: Arc<VideoDiagCounters>,
     pub force_keyframe_remaining: Arc<AtomicU32>,
     pub video_write_lock: Arc<Mutex<u32>>,
     pub remote_sdp: Mutex<String>,
@@ -1428,6 +1490,7 @@ impl WrtcPeer {
         let start_instant = Instant::now();
         let last_video_rx_ms = Arc::new(AtomicU64::new(0));
         let last_video_tx_ms = Arc::new(AtomicU64::new(0));
+        let video_diag = Arc::new(VideoDiagCounters::default());
         let force_keyframe_remaining = Arc::new(AtomicU32::new(WRTC_INITIAL_FORCE_KEYFRAMES));
         let video_write_lock = Arc::new(Mutex::new(0u32));
         let mut initial_remote_sdp = String::new();
@@ -1716,6 +1779,8 @@ impl WrtcPeer {
                                                         }
                                                     }
                                                     let _ = in_tx_ws.send(c_msg).await;
+                                                } else {
+                                                    log_jvb_control_message("JVB WS IN", &text);
                                                 }
                                             }
                                             Some(Ok(WsMessage::Binary(bin))) => {
@@ -1732,6 +1797,8 @@ impl WrtcPeer {
                                                         }
                                                     }
                                                     let _ = in_tx_ws.send(c_msg).await;
+                                                } else if let Ok(text) = from_utf8(&bin) {
+                                                    log_jvb_control_message("JVB WS IN", text);
                                                 }
                                             }
                                             Some(Ok(WsMessage::Ping(data))) => {
@@ -2180,6 +2247,7 @@ impl WrtcPeer {
                     expected_peer_video_ssrc: expected_peer_video_ssrc.clone(),
                     first_video_rx: first_video_rx.clone(),
                     last_video_rx_ms: last_video_rx_ms.clone(),
+                    video_diag: video_diag.clone(),
                     local_video_ssrc,
                     bg_tasks: bg_tasks.clone(),
                     xmpp_endpoints: xmpp_endpoints.clone(),
@@ -2367,6 +2435,8 @@ impl WrtcPeer {
                                                         }
                                                     }
                                                     let _ = in_tx.send(colibri_msg).await;
+                                                } else {
+                                                    log_jvb_control_message("JVB DC IN", text);
                                                 }
                                             }
                                         }
@@ -2877,6 +2947,7 @@ impl WrtcPeer {
                         let video_ts_c = Arc::clone(&video_ts);
                         let last_video_tx_c = Arc::clone(&last_video_tx_ms);
                         let video_write_lock_c = Arc::clone(&video_write_lock);
+                        let video_diag_ka = Arc::clone(&video_diag);
                         let start_instant_c = start_instant;
                         let v_pt = video_pt;
                         let v_ssrc = local_video_ssrc;
@@ -2963,7 +3034,17 @@ impl WrtcPeer {
                                     payload: keepalive_payload.freeze(),
                                 };
                                 if let Err(e) = video_track_keepalive.write_rtp(rtp_packet).await {
-                                    trace!("[WRTC Media] VP8 video keepalive transient error: {e}");
+                                    video_diag_ka.video_tx_errors.fetch_add(1, Ordering::Relaxed);
+                                    let now_ms = start_instant_c.elapsed().as_millis() as u64;
+                                    let prev = video_diag_ka.last_tx_err_log_ms.load(Ordering::Relaxed);
+                                    if now_ms.saturating_sub(prev) >= 5_000
+                                        && video_diag_ka
+                                            .last_tx_err_log_ms
+                                            .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                                            .is_ok()
+                                    {
+                                        warn!("[WRTC Media] VP8 video keepalive write_rtp error: {e}");
+                                    }
                                 }
                             }
                         });
@@ -3024,6 +3105,7 @@ impl WrtcPeer {
             start_instant,
             last_video_rx_ms,
             last_video_tx_ms,
+            video_diag,
             force_keyframe_remaining,
             video_write_lock,
             remote_sdp: Mutex::new(initial_remote_sdp),
@@ -3446,11 +3528,54 @@ impl WrtcPeer {
             payload: frozen.clone(),
         };
 
-        track
-            .write_rtp(rtp_packet)
-            .await
-            .map_err(|e| anyhow!("VP8 write_rtp error: {e}"))?;
+        if let Err(e) = track.write_rtp(rtp_packet).await {
+            self.video_diag.video_tx_errors.fetch_add(1, Ordering::Relaxed);
+            let prev = self.video_diag.last_tx_err_log_ms.load(Ordering::Relaxed);
+            if elapsed_ms.saturating_sub(prev) >= 5_000
+                && self
+                    .video_diag
+                    .last_tx_err_log_ms
+                    .compare_exchange(prev, elapsed_ms, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                warn!("[WRTC Media Video OUT] VP8 write_rtp error: {e}");
+            }
+            return Err(anyhow!("VP8 write_rtp error: {e}"));
+        }
+        self.video_diag.video_tx_frames.fetch_add(1, Ordering::Relaxed);
         Ok(frozen)
+    }
+
+    /// Возвращает компактную диагностическую сводку счётчиков RTP/VP8 и возрастов пакетов.
+    pub fn video_diag_summary(&self) -> String {
+        let now_ms = self.start_instant.elapsed().as_millis() as u64;
+        let age_fmt = |ts: u64| -> String {
+            if ts == 0 {
+                "none".to_string()
+            } else {
+                format!("{}ms", now_ms.saturating_sub(ts))
+            }
+        };
+        let d = &self.video_diag;
+        format!(
+            "raw_v_rx={} (age={}, ssrc={}, exp_ssrc={}), valid_v_rx={} (age={}), ka_v_rx={}, drop[desc={},hdr={},ssrc={},full={}], v_tx={} (age={}, err={}), a_rx={} (age={})",
+            d.raw_video_rtp_rx.load(Ordering::Relaxed),
+            age_fmt(d.last_raw_video_rx_ms.load(Ordering::Relaxed)),
+            d.last_video_rx_ssrc.load(Ordering::Relaxed),
+            self.expected_peer_video_ssrc.load(Ordering::Relaxed),
+            d.valid_video_rx.load(Ordering::Relaxed),
+            age_fmt(self.last_video_rx_ms.load(Ordering::Relaxed)),
+            d.empty_keepalive_rx.load(Ordering::Relaxed),
+            d.drop_desc.load(Ordering::Relaxed),
+            d.drop_hdr.load(Ordering::Relaxed),
+            d.drop_ssrc.load(Ordering::Relaxed),
+            d.drop_chan_full.load(Ordering::Relaxed),
+            d.video_tx_frames.load(Ordering::Relaxed),
+            age_fmt(self.last_video_tx_ms.load(Ordering::Relaxed)),
+            d.video_tx_errors.load(Ordering::Relaxed),
+            d.audio_rtp_rx.load(Ordering::Relaxed),
+            age_fmt(d.last_audio_rx_ms.load(Ordering::Relaxed)),
+        )
     }
 
     pub async fn send_video_constraints(&self, constraints: &ReceiverVideoConstraints) -> AnyhowResult<()> {
