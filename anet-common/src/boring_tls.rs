@@ -13,7 +13,9 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::str::FromStr;
-use std::sync::{LazyLock, RwLock};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -378,9 +380,20 @@ static CUSTOM_BROWSER_PROFILES: LazyLock<RwLock<Vec<crate::config::BrowserProfil
     LazyLock::new(|| RwLock::new(Vec::new()));
 
 /// Устанавливает пользовательские переопределения профилей браузеров из `client.toml` или `server.toml`.
+static BROWSER_PROFILES_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Монотонный счётчик обновлений `[[browser_profiles]]` для инвалидации кэша `SslConnector`.
+pub fn browser_profiles_generation() -> u64 {
+    BROWSER_PROFILES_GENERATION.load(Ordering::Acquire)
+}
+
 pub fn set_browser_profiles(profiles: Vec<crate::config::BrowserProfileConfig>) {
     if let Ok(mut guard) = CUSTOM_BROWSER_PROFILES.write() {
         *guard = profiles;
+    }
+    BROWSER_PROFILES_GENERATION.fetch_add(1, Ordering::AcqRel);
+    if let Ok(mut cache) = TLS_CONNECTOR_CACHE.write() {
+        cache.clear();
     }
 }
 
@@ -613,8 +626,7 @@ const SAFARI_CIPHERS: &str = "\
     ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-CHACHA20-POLY1305:\
     ECDHE-ECDSA-AES256-SHA:ECDHE-ECDSA-AES128-SHA:\
     ECDHE-RSA-AES256-SHA:ECDHE-RSA-AES128-SHA:\
-    AES256-GCM-SHA384:AES128-GCM-SHA256:AES256-SHA:AES128-SHA:\
-    ECDHE-ECDSA-DES-CBC3-SHA:ECDHE-RSA-DES-CBC3-SHA:DES-CBC3-SHA";
+    AES256-GCM-SHA384:AES128-GCM-SHA256:AES256-SHA:AES128-SHA";
 
 const CHACHA_FIRST_CIPHERS: &str = "\
     ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:\
@@ -631,8 +643,7 @@ const CHROME_SIGALGS: &str = "\
 const FIREFOX_SIGALGS: &str = "\
     ecdsa_secp256r1_sha256:ecdsa_secp384r1_sha384:ecdsa_secp521r1_sha512:\
     rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:\
-    rsa_pkcs1_sha256:rsa_pkcs1_sha384:rsa_pkcs1_sha512:\
-    ecdsa_sha1:rsa_pkcs1_sha1";
+    rsa_pkcs1_sha256:rsa_pkcs1_sha384:rsa_pkcs1_sha512";
 
 const SAFARI_SIGALGS: &str = "\
     ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:\
@@ -1191,8 +1202,158 @@ pub fn build_chrome_ws_ssl_connector() -> anyhow::Result<SslConnectorBuilder> {
     build_ws_ssl_connector_with_config(&cfg)
 }
 
+const ALPN_KIND_RAW: u8 = 0;
+const ALPN_KIND_HTTP1: u8 = 1;
+const ALPN_KIND_H2_HTTP1: u8 = 2;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TlsConnectorCacheKey {
+    fingerprint: u8,
+    random_seed: u64,
+    verify_peer: bool,
+    pin_sha256: Option<String>,
+    ca_cert: Option<String>,
+    alpn_kind: u8,
+    profile_gen: u64,
+}
+
+impl TlsConnectorCacheKey {
+    fn from_config(cfg: &TlsClientConfig, alpn_kind: u8) -> Self {
+        let fp_id = match cfg.fingerprint {
+            TlsFingerprint::Auto => 0,
+            TlsFingerprint::Chrome => 1,
+            TlsFingerprint::Firefox => 2,
+            TlsFingerprint::Safari => 3,
+            TlsFingerprint::Randomized => 4,
+        };
+        Self {
+            fingerprint: fp_id,
+            random_seed: cfg.random_seed,
+            verify_peer: cfg.verify_peer,
+            pin_sha256: cfg.pin_sha256.clone(),
+            ca_cert: cfg.ca_cert.clone(),
+            alpn_kind,
+            profile_gen: browser_profiles_generation(),
+        }
+    }
+}
+
+type DirectSessionKey = (String, u8);
+
+fn direct_tls_session_index(
+) -> Result<boring::ex_data::Index<boring::ssl::Ssl, DirectSessionKey>, boring::error::ErrorStack> {
+    static INDEX: LazyLock<
+        Result<boring::ex_data::Index<boring::ssl::Ssl, DirectSessionKey>, boring::error::ErrorStack>,
+    > = LazyLock::new(boring::ssl::Ssl::new_ex_index);
+    INDEX.clone()
+}
+
+struct CachedSslConnector {
+    connector: SslConnector,
+    sessions: Arc<Mutex<HashMap<DirectSessionKey, boring::ssl::SslSession>>>,
+    session_ticket_enabled: bool,
+}
+
+static TLS_CONNECTOR_CACHE: LazyLock<RwLock<HashMap<TlsConnectorCacheKey, Arc<CachedSslConnector>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+fn effective_session_ticket_enabled(cfg: &TlsClientConfig) -> bool {
+    let base_family = effective_base_family(cfg);
+    let ov = get_browser_profile_override(base_family);
+    let default_ticket = !matches!(base_family, TlsFingerprint::Safari);
+    ov.as_ref()
+        .and_then(|o| o.session_ticket)
+        .unwrap_or(default_ticket)
+}
+
+fn get_or_build_cached_connector(
+    cfg: &TlsClientConfig,
+    alpn_kind: u8,
+) -> anyhow::Result<Arc<CachedSslConnector>> {
+    let key = TlsConnectorCacheKey::from_config(cfg, alpn_kind);
+    if let Ok(cache) = TLS_CONNECTOR_CACHE.read() {
+        if let Some(existing) = cache.get(&key) {
+            return Ok(existing.clone());
+        }
+    }
+
+    let mut builder = match alpn_kind {
+        ALPN_KIND_H2_HTTP1 => build_ssl_connector_with_config(cfg)?,
+        ALPN_KIND_HTTP1 => build_ws_ssl_connector_with_config(cfg)?,
+        _ => build_raw_ssl_connector_with_config(cfg)?,
+    };
+
+    let session_ticket_enabled = effective_session_ticket_enabled(cfg);
+    let sessions: Arc<Mutex<HashMap<DirectSessionKey, boring::ssl::SslSession>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    if session_ticket_enabled {
+        if let Ok(index) = direct_tls_session_index() {
+            let cache_ref = sessions.clone();
+            builder.set_session_cache_mode(boring::ssl::SslSessionCacheMode::CLIENT);
+            builder.set_new_session_callback(move |ssl, session| {
+                if let Some(skey) = ssl.ex_data(index) {
+                    if let Ok(mut map) = cache_ref.lock() {
+                        if map.len() >= 64 {
+                            map.clear();
+                        }
+                        map.insert(skey.clone(), session);
+                    }
+                }
+            });
+        }
+    }
+
+    let entry = Arc::new(CachedSslConnector {
+        connector: builder.build(),
+        sessions,
+        session_ticket_enabled,
+    });
+
+    if let Ok(mut cache) = TLS_CONNECTOR_CACHE.write() {
+        if cache.len() >= 32 {
+            cache.clear();
+        }
+        cache.insert(key, entry.clone());
+    }
+    Ok(entry)
+}
+
+fn configure_cached_ssl_for_domain(
+    cached: &CachedSslConnector,
+    domain: &str,
+    cfg: &TlsClientConfig,
+    alpn_kind: u8,
+) -> anyhow::Result<ConnectConfiguration> {
+    let mut ssl_config = cached.connector.configure()?;
+    let is_ip = domain.parse::<std::net::IpAddr>().is_ok();
+    if is_ip {
+        ssl_config.set_use_server_name_indication(false);
+    }
+    let verify_hostname = !is_ip
+        && cfg.verify_peer
+        && cfg.pin_sha256.as_ref().is_none_or(|p| p.trim().is_empty());
+    ssl_config.set_verify_hostname(verify_hostname);
+    apply_ssl_profile_extensions(&mut ssl_config, cfg, alpn_kind == ALPN_KIND_H2_HTTP1);
+
+    if cached.session_ticket_enabled {
+        let skey = (domain.to_ascii_lowercase(), alpn_kind);
+        if let Ok(map) = cached.sessions.lock() {
+            if let Some(session) = map.get(&skey) {
+                // SAFETY: session belongs to the same cached SslConnector, domain and ALPN.
+                let _ = unsafe { ssl_config.set_session(session) };
+            }
+        }
+        if let Ok(index) = direct_tls_session_index() {
+            ssl_config.set_ex_data(index, skey);
+        }
+    }
+
+    Ok(ssl_config)
+}
+
 /// Выполняет асинхронный клиентский TLS-хендшейк через `tokio-boring` (`ALPN: http/1.1`)
-/// с явно заданной конфигурацией профиля и защиты от активного спуфинга.
+/// с кэшированным `SslConnector` (без повторной сборки X509Store на каждый сокет)
+/// и общим TLS 1.3 `SessionCache` для PSK resumption между слотами пула.
 pub async fn connect_ws_tls_with_config<S>(
     domain: &str,
     stream: S,
@@ -1201,17 +1362,8 @@ pub async fn connect_ws_tls_with_config<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let ssl_connector = build_ws_ssl_connector_with_config(cfg)?.build();
-    let mut ssl_config = ssl_connector.configure()?;
-    let is_ip = domain.parse::<std::net::IpAddr>().is_ok();
-    if is_ip {
-        ssl_config.set_use_server_name_indication(false);
-    }
-    let verify_hostname = !is_ip
-        && cfg.verify_peer
-        && cfg.pin_sha256.as_ref().is_none_or(|p| p.trim().is_empty());
-    ssl_config.set_verify_hostname(verify_hostname);
-    apply_ssl_profile_extensions(&mut ssl_config, cfg, false);
+    let cached = get_or_build_cached_connector(cfg, ALPN_KIND_HTTP1)?;
+    let ssl_config = configure_cached_ssl_for_domain(&cached, domain, cfg, ALPN_KIND_HTTP1)?;
     let wrapped = TlsHelloFragStream::new(stream, cfg.tls_frag);
     tokio_boring::connect(ssl_config, domain, wrapped)
         .await
@@ -1219,8 +1371,8 @@ where
 }
 
 /// Выполняет асинхронный клиентский TLS-хендшейк через `tokio-boring` (`ALPN: h2, http/1.1`)
-/// для WebSocket поверх HTTP/2 (RFC 8441 Extended CONNECT) с автоматическим применением
-/// расширений профиля (`ech_grease`, `alps_h2`, `cert_compression`).
+/// для WebSocket поверх HTTP/2 (RFC 8441 Extended CONNECT) с кэшированным `SslConnector`
+/// и общим TLS 1.3 `SessionCache`.
 pub async fn connect_h2_ws_tls_with_config<S>(
     domain: &str,
     stream: S,
@@ -1229,17 +1381,8 @@ pub async fn connect_h2_ws_tls_with_config<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let ssl_connector = build_ssl_connector_with_config(cfg)?.build();
-    let mut ssl_config = ssl_connector.configure()?;
-    let is_ip = domain.parse::<std::net::IpAddr>().is_ok();
-    if is_ip {
-        ssl_config.set_use_server_name_indication(false);
-    }
-    let verify_hostname = !is_ip
-        && cfg.verify_peer
-        && cfg.pin_sha256.as_ref().is_none_or(|p| p.trim().is_empty());
-    ssl_config.set_verify_hostname(verify_hostname);
-    apply_ssl_profile_extensions(&mut ssl_config, cfg, true);
+    let cached = get_or_build_cached_connector(cfg, ALPN_KIND_H2_HTTP1)?;
+    let ssl_config = configure_cached_ssl_for_domain(&cached, domain, cfg, ALPN_KIND_H2_HTTP1)?;
     let wrapped = TlsHelloFragStream::new(stream, cfg.tls_frag);
     tokio_boring::connect(ssl_config, domain, wrapped)
         .await
@@ -1277,17 +1420,8 @@ pub async fn connect_raw_tls_with_config<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let ssl_connector = build_raw_ssl_connector_with_config(cfg)?.build();
-    let mut ssl_config = ssl_connector.configure()?;
-    let is_ip = domain.parse::<std::net::IpAddr>().is_ok();
-    if is_ip {
-        ssl_config.set_use_server_name_indication(false);
-    }
-    let verify_hostname = !is_ip
-        && cfg.verify_peer
-        && cfg.pin_sha256.as_ref().is_none_or(|p| p.trim().is_empty());
-    ssl_config.set_verify_hostname(verify_hostname);
-    apply_ssl_profile_extensions(&mut ssl_config, cfg, false);
+    let cached = get_or_build_cached_connector(cfg, ALPN_KIND_RAW)?;
+    let ssl_config = configure_cached_ssl_for_domain(&cached, domain, cfg, ALPN_KIND_RAW)?;
     let wrapped = TlsHelloFragStream::new(stream, cfg.tls_frag);
     tokio_boring::connect(ssl_config, domain, wrapped)
         .await

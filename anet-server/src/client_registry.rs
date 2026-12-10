@@ -93,6 +93,12 @@ impl ClientTransportInfo {
     pub fn active_ssrc(&self) -> [u8; 4] {
         self.active_ssrc.load(Ordering::Relaxed).to_be_bytes()
     }
+
+    #[inline]
+    pub fn active_downlink_ssrc(&self) -> [u8; 4] {
+        let epoch = self.active_hop_epoch.load(Ordering::Relaxed);
+        self.cipher.derive_hop_ssrc_downlink(epoch)
+    }
 }
 
 pub struct TrafficCounters {

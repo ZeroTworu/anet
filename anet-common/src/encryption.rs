@@ -155,6 +155,18 @@ impl Cipher {
         [digest[0], digest[1], digest[2], digest[3]]
     }
 
+    /// Детерминированно выводит независимый 4-байтный RTP `SSRC` сервера (Downlink)
+    /// для той же эпохи Port Hopping, исключая RFC 3550 SSRC collision между клиентом и сервером.
+    #[inline]
+    pub fn derive_hop_ssrc_downlink(&self, hop_epoch: u32) -> [u8; 4] {
+        let mut hasher = Sha256::new();
+        hasher.update(self.hp_key);
+        hasher.update([0x03u8]);
+        hasher.update(hop_epoch.to_be_bytes());
+        let digest = hasher.finalize();
+        [digest[0], digest[1], digest[2], digest[3]]
+    }
+
     pub fn generate_nonce(sequence: u64) -> [u8; 12] {
         let mut nonce = [0u8; 12];
         nonce[4..].copy_from_slice(&sequence.to_be_bytes());

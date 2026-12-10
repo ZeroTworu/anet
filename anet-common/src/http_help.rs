@@ -1,8 +1,10 @@
 use crate::boring_tls::{
-    build_ssl_connector_with_config, connect_h2_ws_tls_with_config, connect_ws_tls_with_config,
-    effective_tls_profile_extensions, get_browser_profile_override, get_default_tls_config,
-    TlsClientConfig, TlsFingerprint,
+    browser_profiles_generation, build_ssl_connector_with_config, connect_h2_ws_tls_with_config,
+    connect_ws_tls_with_config, effective_tls_profile_extensions, get_browser_profile_override,
+    get_default_tls_config, TlsClientConfig, TlsFingerprint,
 };
+use std::collections::HashMap;
+use std::sync::{LazyLock, RwLock};
 use http::{HeaderMap, HeaderName, HeaderValue, Request};
 use rand::seq::SliceRandom;
 use rand::Rng;
@@ -522,7 +524,7 @@ impl BrowserProfile {
         &self,
         cookie_jar: Arc<reqwest::cookie::Jar>,
     ) -> anyhow::Result<reqwest::ClientBuilder> {
-        let ssl_builder = build_ssl_connector_with_config(&self.tls_config)?;
+        let prebuilt_tls = get_or_build_reqwest_tls(&self.tls_config)?;
         let tls_ext = effective_tls_profile_extensions(&self.tls_config);
         let verify_hostname = self.tls_config.verify_peer
             && self
@@ -531,7 +533,7 @@ impl BrowserProfile {
                 .as_ref()
                 .is_none_or(|p| p.trim().is_empty());
         let mut builder = reqwest::Client::builder()
-            .use_preconfigured_tls(ssl_builder)
+            .use_preconfigured_tls(prebuilt_tls)
             .tls_ech_grease(tls_ext.ech_grease)
             .tls_alps_h2(tls_ext.alps_h2)
             .tls_danger_accept_invalid_certs(!self.tls_config.verify_peer)
@@ -848,6 +850,119 @@ impl BrowserProfile {
 
         Ok(req)
     }
+    /// Строит реалистичный браузерный HTTP/2 `GET /` (decoy / HTTP NOP) к тому же origin,
+    /// когда сервер/CDN (например Gcore или Nginx) согласовал `h2`, но не поддерживает RFC 8441 Extended CONNECT.
+    /// Позволяет избежать подозрительного «пустого» H2-соединения (`SETTINGS → FIN`), получить легитимные `Set-Cookie`
+    /// и удерживать H2-сессию открытой в фоне параллельно с WebSocket, как реальный браузер.
+    pub fn build_h2_decoy_get_request(&self, ws_url: &str) -> anyhow::Result<Request<()>> {
+        let http_url = if let Some(rest) = ws_url.strip_prefix("wss://") {
+            format!("https://{rest}")
+        } else if let Some(rest) = ws_url.strip_prefix("ws://") {
+            format!("http://{rest}")
+        } else {
+            ws_url.to_string()
+        };
+        let parsed: http::Uri = http_url.parse()?;
+        let scheme = parsed.scheme_str().unwrap_or("https");
+        let authority = parsed
+            .authority()
+            .map(|a| a.as_str())
+            .ok_or_else(|| anyhow::anyhow!("Missing authority in URL: {ws_url}"))?;
+        let root_url = format!("{scheme}://{authority}/");
+        let root_uri: http::Uri = root_url.parse()?;
+
+        let mut req = Request::builder()
+            .method(http::Method::GET)
+            .uri(root_uri)
+            .body(())?;
+
+        let headers = req.headers_mut();
+        if let Some(ref ch_ua) = self.sec_ch_ua {
+            if let Ok(val) = HeaderValue::from_str(ch_ua) {
+                headers.insert("sec-ch-ua", val);
+            }
+            if let Ok(val) = HeaderValue::from_str(&self.sec_ch_ua_mobile) {
+                headers.insert("sec-ch-ua-mobile", val);
+            }
+            if let Ok(val) = HeaderValue::from_str(&self.sec_ch_ua_platform) {
+                headers.insert("sec-ch-ua-platform", val);
+            }
+        }
+        headers.insert("upgrade-insecure-requests", HeaderValue::from_static("1"));
+        if let Ok(val) = HeaderValue::from_str(&self.user_agent) {
+            headers.insert("user-agent", val);
+        }
+        headers.insert(
+            "accept",
+            HeaderValue::from_static(
+                "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+            ),
+        );
+        headers.insert("sec-fetch-site", HeaderValue::from_static("none"));
+        headers.insert("sec-fetch-mode", HeaderValue::from_static("navigate"));
+        headers.insert("sec-fetch-user", HeaderValue::from_static("?1"));
+        headers.insert("sec-fetch-dest", HeaderValue::from_static("document"));
+        if let Ok(val) = HeaderValue::from_str(&self.accept_encoding) {
+            headers.insert("accept-encoding", val);
+        }
+        if let Ok(val) = HeaderValue::from_str(&self.accept_language) {
+            headers.insert("accept-language", val);
+        }
+        if let Ok(parsed_url) = reqwest::Url::parse(&root_url) {
+            if let Some(cookie_val) = self.cookie_jar.cookies(&parsed_url) {
+                headers.insert(http::header::COOKIE, cookie_val);
+            }
+        }
+        Ok(req)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ReqwestTlsCacheKey {
+    fingerprint: u8,
+    random_seed: u64,
+    verify_peer: bool,
+    pin_sha256: Option<String>,
+    ca_cert: Option<String>,
+    profile_gen: u64,
+}
+
+static REQWEST_TLS_CACHE: LazyLock<
+    RwLock<HashMap<ReqwestTlsCacheKey, reqwest::tls::PrebuiltBoringTls>>,
+> = LazyLock::new(|| RwLock::new(HashMap::new()));
+
+fn get_or_build_reqwest_tls(
+    cfg: &TlsClientConfig,
+) -> anyhow::Result<reqwest::tls::PrebuiltBoringTls> {
+    let fp_id = match cfg.fingerprint {
+        TlsFingerprint::Auto => 0,
+        TlsFingerprint::Chrome => 1,
+        TlsFingerprint::Firefox => 2,
+        TlsFingerprint::Safari => 3,
+        TlsFingerprint::Randomized => 4,
+    };
+    let key = ReqwestTlsCacheKey {
+        fingerprint: fp_id,
+        random_seed: cfg.random_seed,
+        verify_peer: cfg.verify_peer,
+        pin_sha256: cfg.pin_sha256.clone(),
+        ca_cert: cfg.ca_cert.clone(),
+        profile_gen: browser_profiles_generation(),
+    };
+    if let Ok(cache) = REQWEST_TLS_CACHE.read() {
+        if let Some(existing) = cache.get(&key) {
+            return Ok(existing.clone());
+        }
+    }
+    let ssl_builder = build_ssl_connector_with_config(cfg)?;
+    let prebuilt = reqwest::tls::PrebuiltBoringTls::from_builder(ssl_builder)?;
+    if let Ok(mut cache) = REQWEST_TLS_CACHE.write() {
+        if cache.len() >= 32 {
+            cache.clear();
+        }
+        cache.insert(key, prebuilt.clone());
+    }
+    Ok(prebuilt)
 }
 
 fn extract_ua_token_major<'a>(ua: &'a str, marker: &str) -> Option<&'a str> {

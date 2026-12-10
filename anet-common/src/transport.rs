@@ -241,6 +241,94 @@ pub fn unwrap_packet_bytes(cipher: &Cipher, raw_packet: Bytes) -> Result<Bytes> 
     Ok(buffer.freeze().slice(payload_start..payload_end))
 }
 
+
+/// Вычисляет симметричный 5-tuple хэш внутреннего IP-пакета (`IPv4`/`IPv6`, TCP/UDP/SCTP или L3-only),
+/// одинаковый для прямого (`client -> remote`) и обратного (`remote -> client`) направлений потока.
+/// Используется для Flow-Affinity планирования в мульти-сокетных пулах (`WSS ?pool=N`),
+/// исключая 100% round-robin, кросс-сокетовую корреляцию `In A -> Out B` и ECMP-reordering.
+#[inline]
+pub fn symmetric_ip_flow_hash(packet: &[u8], seed: u64) -> u64 {
+    #[inline]
+    fn mix64(mut x: u64) -> u64 {
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+    #[inline]
+    fn fold_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    if packet.is_empty() {
+        return mix64(seed);
+    }
+
+    let version = packet[0] >> 4;
+    let mut h = seed ^ 0xcbf2_9ce4_8422_2325u64;
+
+    if version == 4 && packet.len() >= 20 {
+        let ihl = ((packet[0] & 0x0f) as usize) * 4;
+        let proto = packet[9];
+        let frag_off = u16::from_be_bytes([packet[6], packet[7]]) & 0x1fff;
+        let src = &packet[12..16];
+        let dst = &packet[16..20];
+        let (sport, dport) = if frag_off == 0
+            && matches!(proto, 6 | 17 | 132)
+            && ihl >= 20
+            && packet.len() >= ihl + 4
+        {
+            (
+                u16::from_be_bytes([packet[ihl], packet[ihl + 1]]),
+                u16::from_be_bytes([packet[ihl + 2], packet[ihl + 3]]),
+            )
+        } else {
+            (0, 0)
+        };
+        let (ip_a, port_a, ip_b, port_b) = if (src, sport) <= (dst, dport) {
+            (src, sport, dst, dport)
+        } else {
+            (dst, dport, src, sport)
+        };
+        h = fold_bytes(h, &[4u8, proto]);
+        h = fold_bytes(h, ip_a);
+        h = fold_bytes(h, &port_a.to_be_bytes());
+        h = fold_bytes(h, ip_b);
+        h = fold_bytes(h, &port_b.to_be_bytes());
+        return mix64(h);
+    }
+
+    if version == 6 && packet.len() >= 40 {
+        let next_hdr = packet[6];
+        let src = &packet[8..24];
+        let dst = &packet[24..40];
+        let (sport, dport) = if matches!(next_hdr, 6 | 17 | 132) && packet.len() >= 44 {
+            (
+                u16::from_be_bytes([packet[40], packet[41]]),
+                u16::from_be_bytes([packet[42], packet[43]]),
+            )
+        } else {
+            (0, 0)
+        };
+        let (ip_a, port_a, ip_b, port_b) = if (src, sport) <= (dst, dport) {
+            (src, sport, dst, dport)
+        } else {
+            (dst, dport, src, sport)
+        };
+        h = fold_bytes(h, &[6u8, next_hdr]);
+        h = fold_bytes(h, ip_a);
+        h = fold_bytes(h, &port_a.to_be_bytes());
+        h = fold_bytes(h, ip_b);
+        h = fold_bytes(h, &port_b.to_be_bytes());
+        return mix64(h);
+    }
+
+    mix64(fold_bytes(h, &packet[..packet.len().min(32)]))
+}
+
 #[cfg(test)]
 mod in_place_tests {
     use super::*;
@@ -331,5 +419,37 @@ mod in_place_tests {
         assert_eq!(seq_s2c, SERVER_SEQUENCE_START);
         assert_eq!(payload_c2s.as_ref(), b"uplink");
         assert_eq!(payload_s2c.as_ref(), b"downlink");
+    }
+
+    #[test]
+    fn test_symmetric_ip_flow_hash_matches_both_directions() {
+        let mut up = [0u8; 24];
+        up[0] = 0x45;
+        up[9] = 6;
+        up[12..16].copy_from_slice(&[10, 0, 0, 2]);
+        up[16..20].copy_from_slice(&[1, 1, 1, 1]);
+        up[20..22].copy_from_slice(&51234u16.to_be_bytes());
+        up[22..24].copy_from_slice(&443u16.to_be_bytes());
+
+        let mut dn = [0u8; 24];
+        dn[0] = 0x45;
+        dn[9] = 6;
+        dn[12..16].copy_from_slice(&[1, 1, 1, 1]);
+        dn[16..20].copy_from_slice(&[10, 0, 0, 2]);
+        dn[20..22].copy_from_slice(&443u16.to_be_bytes());
+        dn[22..24].copy_from_slice(&51234u16.to_be_bytes());
+
+        let mut other = up;
+        other[20..22].copy_from_slice(&51235u16.to_be_bytes());
+
+        let seed = 0x1234_5678_9abc_def0;
+        assert_eq!(
+            symmetric_ip_flow_hash(&up, seed),
+            symmetric_ip_flow_hash(&dn, seed)
+        );
+        assert_ne!(
+            symmetric_ip_flow_hash(&up, seed),
+            symmetric_ip_flow_hash(&other, seed)
+        );
     }
 }

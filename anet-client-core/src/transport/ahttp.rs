@@ -677,6 +677,14 @@ impl ClientTransport for AHttpTransport {
         }
         let primary_http_client = client_pool_vec[0].clone();
         let client_pool = Arc::new(client_pool_vec);
+        // Слот 0 прогревается аутентификацией (`authenticate_http_session`),
+        // а дополнительные слоты пула сериализуют свой первый запрос через per-slot lock,
+        // чтобы параллельные задачи на холодном старте не открывали лишние TLS-сокеты с GOAWAY/RST.
+        let slot_warmed: Arc<Vec<(AtomicBool, Mutex<()>)>> = Arc::new(
+            (0..pool_size)
+                .map(|idx| (AtomicBool::new(idx == 0), Mutex::new(())))
+                .collect(),
+        );
 
         // 2. Выделенный HTTP-клиент для Downlink GET БЕЗ ClientBuilder::timeout(),
         //    поскольку reqwest::TotalTimeoutBody прибивает долгий потоковый ответ через timeout_secs!
@@ -810,6 +818,7 @@ impl ClientTransport for AHttpTransport {
         let ul_pool_backoff = pool_backoff_ms.clone();
         let ul_sem = concurrency_semaphore.clone();
         let ul_client_pool = client_pool.clone();
+        let ul_slot_warmed = slot_warmed.clone();
         let ul_profile = profile.clone();
         let ul_origin = origin.clone();
         let ul_referer = referer.clone();
@@ -955,7 +964,9 @@ impl ClientTransport for AHttpTransport {
                     continue;
                 }
 
-                let worker_client = ul_client_pool[rr_counter % pool_size].clone();
+                let slot_idx = rr_counter % pool_size;
+                let worker_client = ul_client_pool[slot_idx].clone();
+                let slot_warmed_clone = ul_slot_warmed.clone();
                 rr_counter = rr_counter.wrapping_add(1);
                 let uplink_method_clone = uplink_method.clone();
                 let traffic_url_base = ul_base_url.clone();
@@ -1030,7 +1041,19 @@ impl ClientTransport for AHttpTransport {
                                 .apply_to_reqwest(req, Some(&origin_clone), Some(&referer_clone))
                                 .body(reqwest::Body::from(payload.clone()));
 
-                            match req.send().await {
+                            let _warmup_guard =
+                                if !slot_warmed_clone[slot_idx].0.load(Ordering::Acquire) {
+                                    Some(slot_warmed_clone[slot_idx].1.lock().await)
+                                } else {
+                                    None
+                                };
+                            let send_res = req.send().await;
+                            if send_res.is_ok() {
+                                slot_warmed_clone[slot_idx].0.store(true, Ordering::Release);
+                            }
+                            drop(_warmup_guard);
+
+                            match send_res {
                                 Ok(resp) if resp.status().is_success() => {
                                     // Вычитываем тело ответа (обычно 0 байт `200 OK`), чтобы hyper чисто вернул H2-стрим в пул.
                                     match tokio::time::timeout(body_read_timeout, resp.bytes()).await

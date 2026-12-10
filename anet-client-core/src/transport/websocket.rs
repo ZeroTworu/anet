@@ -8,7 +8,8 @@ use anet_common::http_help::BrowserProfile;
 use anet_common::reassembly::ReassemblyQueue;
 use anet_common::stream_framing::{FrameReader, frame_packet_into};
 use anet_common::transport::{
-    unwrap_packet, unwrap_packet_with_seq, wrap_packet_padded, wrap_packet_slice,
+    symmetric_ip_flow_hash, unwrap_packet, unwrap_packet_with_seq, wrap_packet_padded,
+    wrap_packet_slice,
 };
 use anet_common::transport_trait::VpnStream;
 use anyhow::{Context, Result};
@@ -449,6 +450,46 @@ where
         .context("HTTP/2 initial SETTINGS sync failed")?;
 
     if !send_req.is_extended_connect_protocol_enabled() {
+        // Сервер поднял HTTP/2 без RFC 8441 (например Gcore/Nginx):
+        // вместо пустого GOAWAY (который выглядит как DPI/сканер-зонд) отправляем
+        // реалистичный браузерный HTTP/2 GET / (HTTP NOP / page load), собираем
+        // Set-Cookie в profile.cookie_jar и держим H2-соединение открытым 30..90 с,
+        // пока поверх HTTP/1.1 работает WebSocket — ровно как вкладка браузера.
+        if let Ok(decoy_req) = profile.build_h2_decoy_get_request(url) {
+            if let Some(mut ready_decoy) =
+                tokio::time::timeout(Duration::from_secs(2), send_req.ready())
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+            {
+                if let Ok((resp_fut, _)) = ready_decoy.send_request(decoy_req, true) {
+                    if let Ok(Ok(resp)) =
+                        tokio::time::timeout(Duration::from_secs(2), resp_fut).await
+                    {
+                        profile.store_response_cookies(url, resp.headers());
+                        let mut body = resp.into_body();
+                        let keep_secs = rand::rngs::OsRng.gen_range(30u64..=90u64);
+                        tokio::spawn(async move {
+                            let _hold_h2 = ready_decoy;
+                            let mut drained = 0usize;
+                            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                                while drained < 256 * 1024 {
+                                    match body.data().await {
+                                        Some(Ok(chunk)) => {
+                                            drained = drained.saturating_add(chunk.len());
+                                            let _ = body.flow_control().release_capacity(chunk.len());
+                                        }
+                                        _ => break,
+                                    }
+                                }
+                            })
+                            .await;
+                            tokio::time::sleep(Duration::from_secs(keep_secs)).await;
+                        });
+                    }
+                }
+            }
+        }
         return Ok(None);
     }
 
@@ -536,9 +577,12 @@ async fn open_ws_socket(
                     Ok(None) => {
                         targets.h2_ws_state.store(H2_WS_UNSUPPORTED, Ordering::Release);
                         info!(
-                            "[WS] {} negotiated HTTP/2 without RFC 8441 Extended CONNECT; falling back to HTTP/1.1 Upgrade",
+                            "[WS] {} negotiated HTTP/2 without RFC 8441 Extended CONNECT; sent H2 decoy GET and switching to HTTP/1.1 Upgrade",
                             targets.endpoint_label
                         );
+                        // Браузерная пауза между загрузкой страницы по H2 и вызовом `new WebSocket(...)`.
+                        let bootstrap_ms = rand::rngs::OsRng.gen_range(80u64..=220u64);
+                        tokio::time::sleep(Duration::from_millis(bootstrap_ms)).await;
                     }
                     Err(e) => {
                         targets.h2_ws_state.store(H2_WS_UNSUPPORTED, Ordering::Release);
@@ -817,7 +861,8 @@ async fn run_downlink_sink(
 async fn run_client_socket(
     socket: ClientSocket,
     pool_gen: Arc<PoolGeneration>,
-    shared_tx_rx: Arc<Mutex<mpsc::Receiver<Bytes>>>,
+    slot_tx_rx: &mut mpsc::Receiver<Bytes>,
+    slot_ready: Arc<Vec<AtomicBool>>,
     downlink_tx: mpsc::Sender<(u64, Vec<(u64, Bytes)>)>,
     mut global_stop_rx: watch::Receiver<bool>,
     ws_cfg: ClientWsConfig,
@@ -826,6 +871,9 @@ async fn run_client_socket(
     slot_idx: usize,
 ) -> SocketExit {
     pool_gen.active_slots.fetch_add(1, Ordering::AcqRel);
+    if let Some(flag) = slot_ready.get(slot_idx) {
+        flag.store(true, Ordering::Release);
+    }
 
     let (mut ws_sink, mut ws_stream) = socket.split();
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Message>(16);
@@ -954,54 +1002,6 @@ async fn run_client_socket(
             }
         }
 
-        let mut rx_guard = tokio::select! {
-            biased;
-            res = global_stop_rx.changed() => {
-                if res.is_err() || *global_stop_rx.borrow() {
-                    exit_reason = SocketExit::TunnelClosed;
-                    break 'writer;
-                }
-                continue;
-            }
-            res = gen_cancel_rx.changed() => {
-                if res.is_err() || *gen_cancel_rx.borrow() {
-                    exit_reason = SocketExit::GenCancelled;
-                    break 'writer;
-                }
-                continue;
-            }
-            res = socket_stop_rx.changed() => {
-                if res.is_err() || *socket_stop_rx.borrow() {
-                    exit_reason = SocketExit::Disconnected;
-                    break 'writer;
-                }
-                continue;
-            }
-            _ = &mut rotation => {
-                exit_reason = SocketExit::Rotated;
-                break 'writer;
-            }
-            ctrl = ctrl_rx.recv() => {
-                match ctrl {
-                    Some(msg) => {
-                        if send_ws_with_timeout(&mut ws_sink, msg, write_timeout)
-                            .await
-                            .is_err()
-                        {
-                            exit_reason = SocketExit::Disconnected;
-                            break 'writer;
-                        }
-                    }
-                    None => {
-                        exit_reason = SocketExit::Disconnected;
-                        break 'writer;
-                    }
-                }
-                continue;
-            }
-            guard = shared_tx_rx.lock() => guard,
-        };
-
         let first_pkt = tokio::select! {
             biased;
             res = global_stop_rx.changed() => {
@@ -1026,12 +1026,10 @@ async fn run_client_socket(
                 continue;
             }
             _ = &mut rotation => {
-                drop(rx_guard);
                 exit_reason = SocketExit::Rotated;
                 break 'writer;
             }
             ctrl = ctrl_rx.recv() => {
-                drop(rx_guard);
                 match ctrl {
                     Some(msg) => {
                         if send_ws_with_timeout(&mut ws_sink, msg, write_timeout)
@@ -1049,7 +1047,7 @@ async fn run_client_socket(
                 }
                 continue;
             }
-            pkt = rx_guard.recv() => pkt,
+            pkt = slot_tx_rx.recv() => pkt,
         };
 
         let Some(first_raw) = first_pkt else {
@@ -1070,7 +1068,7 @@ async fn run_client_socket(
             raw_batch.push(first_raw);
         }
         while est_bytes < budget {
-            match rx_guard.try_recv() {
+            match slot_tx_rx.try_recv() {
                 Ok(pkt) => {
                     if pkt.len() >= 20 {
                         est_bytes += pkt.len() + 40;
@@ -1088,7 +1086,6 @@ async fn run_client_socket(
         } else {
             0
         };
-        drop(rx_guard);
 
         if !raw_batch.is_empty() {
             batch_buf.clear();
@@ -1129,6 +1126,9 @@ async fn run_client_socket(
         close_ws_with_timeout(&mut ws_sink, close_timeout).await;
     }
 
+    if let Some(flag) = slot_ready.get(slot_idx) {
+        flag.store(false, Ordering::Release);
+    }
     let _ = socket_stop_tx.send(true);
     let _ = reader_task.await;
     pool_gen.active_slots.fetch_sub(1, Ordering::AcqRel);
@@ -1151,7 +1151,8 @@ async fn run_slot_worker(
     expected_ip: String,
     expected_gateway: String,
     health_pause: Arc<AtomicBool>,
-    shared_tx_rx: Arc<Mutex<mpsc::Receiver<Bytes>>>,
+    mut slot_tx_rx: mpsc::Receiver<Bytes>,
+    slot_ready: Arc<Vec<AtomicBool>>,
     downlink_tx: mpsc::Sender<(u64, Vec<(u64, Bytes)>)>,
     global_stop_tx: watch::Sender<bool>,
 ) {
@@ -1161,6 +1162,22 @@ async fn run_slot_worker(
     let mut consecutive_bind_failures: u32 = 0;
     let mut consecutive_bind_rejects: u32 = 0;
     let mut last_seen_gen_id: u64 = 0;
+
+    // Разносим старт дополнительных слотов пула (90..220 мс * slot_idx),
+    // чтобы они не устраивали синхронный SYN-шторм и подхватывали TLS 1.3 NewSessionTicket от слота 0.
+    if initial_socket.is_none() && slot_idx > 0 {
+        let step_ms = rand::rngs::OsRng.gen_range(90u64..=220u64);
+        let stagger = Duration::from_millis(step_ms.saturating_mul(slot_idx as u64));
+        tokio::select! {
+            biased;
+            _ = global_stop_rx.changed() => {
+                if *global_stop_rx.borrow() {
+                    return;
+                }
+            }
+            _ = tokio::time::sleep(stagger) => {}
+        }
+    }
 
     loop {
         if *global_stop_rx.borrow() {
@@ -1379,7 +1396,8 @@ async fn run_slot_worker(
         let exit = run_client_socket(
             socket,
             cur_gen.clone(),
-            shared_tx_rx.clone(),
+            &mut slot_tx_rx,
+            slot_ready.clone(),
             downlink_tx.clone(),
             global_stop_rx.clone(),
             ws_cfg.clone(),
@@ -1533,19 +1551,55 @@ impl ClientTransport for WebSocketTransport {
         let (client_stream, internal_router) = tokio::io::duplex(512 * 1024);
         let (mut tunnel_read, tunnel_write) = tokio::io::split(internal_router);
 
-        let (tx_packet_tx, tx_packet_rx) =
-            mpsc::channel::<Bytes>(self.config.websocket.effective_tx_queue_capacity());
-        let shared_tx_rx = Arc::new(Mutex::new(tx_packet_rx));
+        let per_slot_cap = (self.config.websocket.effective_tx_queue_capacity() / pool_size).max(64);
+        let mut slot_txs = Vec::with_capacity(pool_size);
+        let mut slot_rxs = Vec::with_capacity(pool_size);
+        for _ in 0..pool_size {
+            let (tx, rx) = mpsc::channel::<Bytes>(per_slot_cap);
+            slot_txs.push(tx);
+            slot_rxs.push(rx);
+        }
+        let slot_ready: Arc<Vec<AtomicBool>> = Arc::new(
+            (0..pool_size).map(|_| AtomicBool::new(false)).collect(),
+        );
+        let use_round_robin = self.config.websocket.use_round_robin_scheduler();
+        let flow_seed: u64 = rand::rngs::OsRng.r#gen();
+
         let (downlink_tx, downlink_rx) = mpsc::channel::<(u64, Vec<(u64, Bytes)>)>(
             self.config.websocket.effective_downlink_queue_capacity(),
         );
         let (global_stop_tx, global_stop_rx) = watch::channel(false);
 
         let tunnel_reader_stop = global_stop_tx.clone();
+        let reader_slot_ready = slot_ready.clone();
         let tunnel_reader_task = tokio::spawn(async move {
             let mut frame_reader = FrameReader::new();
+            let mut rr_cursor: usize = 0;
             while let Ok(Some(packet)) = frame_reader.read_next_packet(&mut tunnel_read).await {
-                if tx_packet_tx.send(packet).await.is_err() {
+                let target_slot = if pool_size <= 1 {
+                    0
+                } else if use_round_robin {
+                    let start = rr_cursor % pool_size;
+                    rr_cursor = rr_cursor.wrapping_add(1);
+                    (0..pool_size)
+                        .map(|off| (start + off) % pool_size)
+                        .find(|&idx| reader_slot_ready[idx].load(Ordering::Acquire))
+                        .unwrap_or(start)
+                } else {
+                    // Симметричный 5-tuple Flow-Affinity: все пакеты одного внутреннего TCP/UDP
+                    // потока идут через один и тот же WS-сокет, убирая переупорядочивание и
+                    // искусственную симметрию 50/50 между сокетами пула.
+                    let primary = (symmetric_ip_flow_hash(&packet, flow_seed) as usize) % pool_size;
+                    if reader_slot_ready[primary].load(Ordering::Acquire) {
+                        primary
+                    } else {
+                        (1..pool_size)
+                            .map(|off| (primary + off) % pool_size)
+                            .find(|&idx| reader_slot_ready[idx].load(Ordering::Acquire))
+                            .unwrap_or(primary)
+                    }
+                };
+                if slot_txs[target_slot].send(packet).await.is_err() {
                     break;
                 }
             }
@@ -1576,7 +1630,7 @@ impl ClientTransport for WebSocketTransport {
         let mut slot_join_handles = Vec::with_capacity(pool_size);
         let mut initial_opt = Some(initial_socket);
 
-        for slot_idx in 0..pool_size {
+        for (slot_idx, slot_tx_rx) in slot_rxs.into_iter().enumerate() {
             let handle = tokio::spawn(run_slot_worker(
                 slot_idx,
                 pool_size,
@@ -1591,7 +1645,8 @@ impl ClientTransport for WebSocketTransport {
                 expected_ip.clone(),
                 expected_gateway.clone(),
                 health_pause.clone(),
-                shared_tx_rx.clone(),
+                slot_tx_rx,
+                slot_ready.clone(),
                 downlink_tx.clone(),
                 global_stop_tx.clone(),
             ));

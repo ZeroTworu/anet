@@ -69,13 +69,10 @@ pub const RTCP_PT_SDES: u8 = 202;
 
 /// Тактовая частота видеопотока VP8 RTP: 90 kHz = 90 тиков на миллисекунду.
 pub const RTP_CLOCK_TICKS_PER_MS: u64 = 90;
-/// Номинальный шаг Timestamp при 30 fps (90000 / 30 = 3000 тиков).
-const RTP_TICKS_PER_FRAME_30FPS: i64 = 3000;
-/// Джиттер шага Timestamp между кадрами (±180 тиков = ±2 мс).
-const RTP_FRAME_TIMESTAMP_JITTER: i64 = 180;
-/// Максимальный промежуток внутри одного логического видеокадра (мс).
+/// Джиттер захвата Timestamp между кадрами (±45 тиков = ±0.5 мс).
+const RTP_FRAME_TIMESTAMP_JITTER: i32 = 45;
+/// Максимальный промежуток внутри одного логического видеокадра (мс), после которого кадр закрывается с M=1.
 const RTP_INTRA_FRAME_MAX_GAP_MS: u64 = 18;
-
 /// Смещение эпохи NTP (1900) относительно UNIX (1970) в секундах.
 const NTP_UNIX_EPOCH_OFFSET: u64 = 2_208_988_800;
 
@@ -422,11 +419,12 @@ pub fn parse_dtls_handshake_record(raw: &[u8]) -> Option<(u16, u64, &[u8])> {
 struct RtpFrameState {
     seq: u16,
     pic_id: u16,
+    origin: Instant,
+    ts_base: u32,
     timestamp: u32,
     packets_left_in_frame: u8,
     is_first_in_frame: bool,
     last_packet_at: Instant,
-    last_frame_at: Instant,
     packets_sent: u32,
     octets_sent: u32,
     next_rtcp_at: Instant,
@@ -439,14 +437,16 @@ impl RtpFrameState {
         OsRng.fill_bytes(&mut seed);
         let now = Instant::now();
         let rtcp_delay_ms = OsRng.gen_range(2000u64..=5000u64);
+        let ts_base = u32::from_be_bytes([seed[4], seed[5], seed[6], seed[7]]);
         Self {
             seq: u16::from_be_bytes([seed[0], seed[1]]),
             pic_id: u16::from_be_bytes([seed[2], seed[3]]) & 0x007F,
-            timestamp: u32::from_be_bytes([seed[4], seed[5], seed[6], seed[7]]),
+            origin: now,
+            ts_base,
+            timestamp: ts_base,
             packets_left_in_frame: 0,
             is_first_in_frame: true,
             last_packet_at: now,
-            last_frame_at: now,
             packets_sent: 0,
             octets_sent: 0,
             next_rtcp_at: now + Duration::from_millis(rtcp_delay_ms),
@@ -498,35 +498,39 @@ impl RtpClockState {
         let now = Instant::now();
 
         let gap_ms = now.duration_since(st.last_packet_at).as_millis() as u64;
-        if st.packets_left_in_frame == 0 || gap_ms > RTP_INTRA_FRAME_MAX_GAP_MS {
-            // Начинаем новый логический видеокадр: инкрементим PictureID один раз на кадр
-            // и двигаем Timestamp квантованным шагом 30 fps ± джиттер.
+        if st.packets_left_in_frame == 0 {
+            // Начинаем новый логический видеокадр только после закрытия предыдущего (M=1),
+            // вычисляя честный 90 kHz RTP Timestamp напрямую от монотонного Instant.
             st.pic_id = (st.pic_id.wrapping_add(1)) & 0x007F;
-
-            let frame_dt_ms = now.duration_since(st.last_frame_at).as_millis() as u64;
+            let elapsed_ns = now.duration_since(st.origin).as_nanos();
+            let wall_ticks = ((elapsed_ns.saturating_mul(RTP_CLOCK_TICKS_PER_MS as u128))
+                / 1_000_000u128) as u32;
             let jitter = OsRng.gen_range(-RTP_FRAME_TIMESTAMP_JITTER..=RTP_FRAME_TIMESTAMP_JITTER);
-            let step_ticks: i64 = if frame_dt_ms > 500 {
-                // После длинной паузы синхронизируемся с 90 kHz с нелинейным джиттером
-                (frame_dt_ms.saturating_mul(RTP_CLOCK_TICKS_PER_MS) as i64).saturating_add(jitter)
+            let candidate_ts = st
+                .ts_base
+                .wrapping_add(wall_ticks)
+                .wrapping_add(jitter as u32);
+            // Строго монотонный рост timestamp между кадрами (RFC 3550 / RFC 7741)
+            let delta = candidate_ts.wrapping_sub(st.timestamp) as i32;
+            st.timestamp = if delta > 0 {
+                candidate_ts
             } else {
-                // Квантуем к интервалам ~33 мс (3000 тиков @ 90 kHz), минимум 1 кадр
-                let frames = ((frame_dt_ms + 16) / 33).clamp(1, 30) as i64;
-                frames
-                    .saturating_mul(RTP_TICKS_PER_FRAME_30FPS)
-                    .saturating_add(jitter)
+                st.timestamp.wrapping_add(1)
             };
-            st.timestamp = st.timestamp.wrapping_add(step_ticks.max(900) as u32);
-            st.last_frame_at = now;
 
             // Мелкие управляющие/ACK пакеты (< 400 Б) оформляем как одиночные кадры (S=1, M=1),
-            // а крупные bulk-пакеты объединяем в реалистичные кадры из 2..9 фрагментов.
+            // а крупные bulk-пакеты объединяем в реалистичные кадры из 3..10 фрагментов.
             let frame_pkts: u8 = if payload_len < 400 {
                 1
             } else {
-                OsRng.gen_range(2u8..=9u8)
+                OsRng.gen_range(3u8..=10u8)
             };
             st.packets_left_in_frame = frame_pkts;
             st.is_first_in_frame = true;
+        } else if gap_ms > RTP_INTRA_FRAME_MAX_GAP_MS {
+            // Пауза внутри открытого кадра: корректно завершаем текущий кадр этим пакетом (M=1, S=0),
+            // вместо того чтобы бросить его незакрытым с M=0 перед сменой PictureID.
+            st.packets_left_in_frame = 1;
         }
 
         let seq = st.seq;

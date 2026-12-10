@@ -5,7 +5,9 @@ use anet_common::consts::{
     CHANNEL_BUFFER_SIZE, CLIENT_SEQUENCE_START, WS_MUX_ACK_MAGIC, WS_MUX_BIND_MAGIC,
 };
 use anet_common::reassembly::ReassemblyQueue;
-use anet_common::transport::{unwrap_packet, unwrap_packet_with_seq, wrap_packet_slice};
+use anet_common::transport::{
+    symmetric_ip_flow_hash, unwrap_packet, unwrap_packet_with_seq, wrap_packet_slice,
+};
 use anyhow::{Context, Result};
 use bytes::{BufMut, Bytes, BytesMut};
 use dashmap::DashMap;
@@ -17,7 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::accept_hdr_async_with_config;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
@@ -48,14 +50,104 @@ where
     let _ = tokio::time::timeout(timeout, sink.close()).await;
 }
 
+const MAX_TRACKED_WS_FLOWS: usize = 4096;
+
 struct WsSessionPool {
     client_info: Arc<ClientTransportInfo>,
     padding_step: anet_common::padding_utils::PaddingSpec,
-    rx_router: Arc<Mutex<mpsc::Receiver<Bytes>>>,
+    flow_seed: u64,
+    next_slot_id: AtomicUsize,
+    slots: DashMap<usize, mpsc::Sender<Bytes>>,
+    flow_to_slot: DashMap<u64, usize>,
     uplink_tx: mpsc::Sender<Vec<(u64, Bytes)>>,
     active_sockets: AtomicUsize,
     evicted: AtomicBool,
     shutdown_tx: watch::Sender<bool>,
+}
+
+impl WsSessionPool {
+    fn register_slot(&self) -> (usize, mpsc::Receiver<Bytes>) {
+        let slot_id = self.next_slot_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel::<Bytes>((CHANNEL_BUFFER_SIZE / 2).max(128));
+        self.slots.insert(slot_id, tx);
+        (slot_id, rx)
+    }
+
+    fn record_uplink_flow(&self, packet: &[u8], slot_id: usize) {
+        let flow_hash = symmetric_ip_flow_hash(packet, self.flow_seed);
+        if self.flow_to_slot.len() >= MAX_TRACKED_WS_FLOWS
+            && !self.flow_to_slot.contains_key(&flow_hash)
+        {
+            self.flow_to_slot.clear();
+        }
+        self.flow_to_slot.insert(flow_hash, slot_id);
+    }
+
+    fn pick_downlink_slot(&self, packet: &[u8]) -> Option<(usize, mpsc::Sender<Bytes>)> {
+        let flow_hash = symmetric_ip_flow_hash(packet, self.flow_seed);
+        if let Some(mapped) = self.flow_to_slot.get(&flow_hash) {
+            let slot_id = *mapped.value();
+            drop(mapped);
+            if let Some(tx) = self.slots.get(&slot_id) {
+                return Some((slot_id, tx.value().clone()));
+            }
+            self.flow_to_slot.remove(&flow_hash);
+        }
+        let mut live: Vec<(usize, mpsc::Sender<Bytes>)> = self
+            .slots
+            .iter()
+            .map(|entry| (*entry.key(), entry.value().clone()))
+            .collect();
+        if live.is_empty() {
+            return None;
+        }
+        if live.len() > 1 {
+            live.sort_unstable_by_key(|(id, _)| *id);
+        }
+        let idx = (flow_hash as usize) % live.len();
+        Some(live.swap_remove(idx))
+    }
+}
+
+async fn run_downlink_dispatcher(
+    mut rx_router: mpsc::Receiver<Bytes>,
+    pool: Arc<WsSessionPool>,
+) {
+    let mut shutdown_rx = pool.shutdown_tx.subscribe();
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let next_pkt = tokio::select! {
+            biased;
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            pkt = rx_router.recv() => pkt,
+        };
+
+        let Some(mut packet) = next_pkt else {
+            pool.evicted.store(true, Ordering::Release);
+            let _ = pool.shutdown_tx.send(true);
+            break;
+        };
+
+        for _ in 0..3 {
+            let Some((slot_id, slot_tx)) = pool.pick_downlink_slot(&packet) else {
+                break;
+            };
+            match slot_tx.send(packet).await {
+                Ok(()) => break,
+                Err(tokio::sync::mpsc::error::SendError(unsent)) => {
+                    pool.slots.remove(&slot_id);
+                    packet = unsent;
+                }
+            }
+        }
+    }
 }
 
 async fn upgrade(
@@ -234,6 +326,8 @@ async fn run_pool_socket(
     socket: tokio_tungstenite::WebSocketStream<TcpStream>,
     remote_addr: SocketAddr,
     pool: Arc<WsSessionPool>,
+    slot_id: usize,
+    mut slot_rx: mpsc::Receiver<Bytes>,
     ws_pools: Arc<DashMap<String, Arc<WsSessionPool>>>,
     registry: Arc<ClientRegistry>,
     ws_cfg: WebSocketServerConfig,
@@ -284,6 +378,7 @@ async fn run_pool_socket(
                                 offset += len;
                                 match unwrap_packet_with_seq(&cipher, encrypted_slice) {
                                     Ok((seq, packet)) => {
+                                        reader_pool.record_uplink_flow(&packet, slot_id);
                                         unpacked.push((seq, packet));
                                     }
                                     Err(error) => {
@@ -339,48 +434,6 @@ async fn run_pool_socket(
             }
         }
 
-        let mut rx_guard = tokio::select! {
-            biased;
-            res = pool_shutdown_rx.changed() => {
-                if res.is_err() || *pool_shutdown_rx.borrow() {
-                    break 'writer;
-                }
-                continue;
-            }
-            res = socket_stop_rx.changed() => {
-                if res.is_err() || *socket_stop_rx.borrow() {
-                    break 'writer;
-                }
-                continue;
-            }
-            ctrl = ctrl_rx.recv() => {
-                match ctrl {
-                    Some(msg) => {
-                        if send_ws_with_timeout(&mut ws_sink, msg, write_timeout)
-                            .await
-                            .is_err()
-                        {
-                            break 'writer;
-                        }
-                    }
-                    None => break 'writer,
-                }
-                continue;
-            }
-            _ = &mut ping_timer => {
-                let ping_payload = rand::rngs::OsRng.r#gen::<u32>().to_be_bytes().to_vec();
-                if send_ws_with_timeout(&mut ws_sink, Message::Ping(ping_payload.into()), write_timeout)
-                    .await
-                    .is_err()
-                {
-                    break 'writer;
-                }
-                ping_timer.as_mut().reset(tokio::time::Instant::now() + ws_cfg.random_ping_interval());
-                continue;
-            }
-            guard = pool.rx_router.lock() => guard,
-        };
-
         let first_pkt = tokio::select! {
             biased;
             res = pool_shutdown_rx.changed() => {
@@ -396,7 +449,6 @@ async fn run_pool_socket(
                 continue;
             }
             ctrl = ctrl_rx.recv() => {
-                drop(rx_guard);
                 match ctrl {
                     Some(msg) => {
                         if send_ws_with_timeout(&mut ws_sink, msg, write_timeout)
@@ -411,7 +463,6 @@ async fn run_pool_socket(
                 continue;
             }
             _ = &mut ping_timer => {
-                drop(rx_guard);
                 let ping_payload = rand::rngs::OsRng.r#gen::<u32>().to_be_bytes().to_vec();
                 if send_ws_with_timeout(&mut ws_sink, Message::Ping(ping_payload.into()), write_timeout)
                     .await
@@ -422,12 +473,10 @@ async fn run_pool_socket(
                 ping_timer.as_mut().reset(tokio::time::Instant::now() + ws_cfg.random_ping_interval());
                 continue;
             }
-            pkt = rx_guard.recv() => pkt,
+            pkt = slot_rx.recv() => pkt,
         };
 
         let Some(first_raw) = first_pkt else {
-            pool.evicted.store(true, Ordering::Release);
-            let _ = pool.shutdown_tx.send(true);
             break 'writer;
         };
 
@@ -444,7 +493,7 @@ async fn run_pool_socket(
             raw_batch.push(first_raw);
         }
         while est_bytes < budget {
-            match rx_guard.try_recv() {
+            match slot_rx.try_recv() {
                 Ok(pkt) => {
                     if pkt.len() >= 20 {
                         est_bytes += pkt.len() + 40;
@@ -462,7 +511,6 @@ async fn run_pool_socket(
         } else {
             0
         };
-        drop(rx_guard);
 
         if !raw_batch.is_empty() {
             batch_buf.clear();
@@ -492,6 +540,7 @@ async fn run_pool_socket(
         }
     }
 
+    pool.slots.remove(&slot_id);
     let _ = socket_stop_tx.send(true);
     close_ws_with_timeout(&mut ws_sink, close_timeout).await;
     let _ = reader_task.await;
@@ -581,8 +630,18 @@ async fn handle_session(
                         pool.client_info.session_id,
                         pool.active_sockets.load(Ordering::Relaxed)
                     );
-                    return run_pool_socket(socket, remote_addr, pool, ws_pools, registry, ws_cfg)
-                        .await;
+                    let (slot_id, slot_rx) = pool.register_slot();
+                    return run_pool_socket(
+                        socket,
+                        remote_addr,
+                        pool,
+                        slot_id,
+                        slot_rx,
+                        ws_pools,
+                        registry,
+                        ws_cfg,
+                    )
+                    .await;
                 }
                 Err(err) => {
                     close_ws_with_timeout(&mut socket, close_timeout).await;
@@ -609,7 +668,10 @@ async fn handle_session(
             let pool = Arc::new(WsSessionPool {
                 client_info: client_info.clone(),
                 padding_step: config.stealth.padding_spec(),
-                rx_router: Arc::new(Mutex::new(rx_router)),
+                flow_seed: rand::rngs::OsRng.r#gen(),
+                next_slot_id: AtomicUsize::new(0),
+                slots: DashMap::new(),
+                flow_to_slot: DashMap::new(),
                 uplink_tx,
                 active_sockets: AtomicUsize::new(1),
                 evicted: AtomicBool::new(false),
@@ -637,6 +699,9 @@ async fn handle_session(
                 }
             }
 
+            let (slot_id, slot_rx) = pool.register_slot();
+            tokio::spawn(run_downlink_dispatcher(rx_router, pool.clone()));
+
             tokio::spawn(run_uplink_sink(
                 uplink_rx,
                 shutdown_rx,
@@ -647,7 +712,17 @@ async fn handle_session(
                 ws_cfg.reassembly_gap_timeout_ms,
             ));
 
-            return run_pool_socket(socket, remote_addr, pool, ws_pools, registry, ws_cfg).await;
+            return run_pool_socket(
+                socket,
+                remote_addr,
+                pool,
+                slot_id,
+                slot_rx,
+                ws_pools,
+                registry,
+                ws_cfg,
+            )
+            .await;
         }
 
         if let Some(response) = response {

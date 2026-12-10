@@ -3,11 +3,12 @@ use crate::client_registry::ClientRegistry;
 use crate::config::Config;
 use crate::multikey_udp_socket::{HandshakeData, MultiKeyAnetUdpSocket};
 use anet_common::consts::{
-    CHANNEL_BUFFER_SIZE, PADDING_MTU, QUIC_HANDSHAKE_CONCURRENCY_LIMIT,
+    CHANNEL_BUFFER_SIZE, QUIC_HANDSHAKE_CONCURRENCY_LIMIT,
 };
 use anet_common::jitter::bridge_with_jitter;
 use anet_common::quic_settings::{
-    build_transport_config, tune_udp_socket_buffers, QUIC_UDP_SOCKET_BUFFER_SIZE,
+    build_transport_config, effective_quic_payload_limit, tune_udp_socket_buffers,
+    QUIC_UDP_SOCKET_BUFFER_SIZE,
 };
 use anet_common::stream_framing::FrameReader;
 use anyhow::{Context, Result};
@@ -112,9 +113,9 @@ pub async fn run_quic_server(
 
     info!("Starting ASTP[Crypted QUIC] Proxy Layer on {}", bind_to);
     let mut ep_config = EndpointConfig::default();
-    // Увеличиваем батчинг UDP-пакетов (sendmmsg/recvmmsg)
-    let _ = ep_config.max_udp_payload_size(PADDING_MTU as u16);
-
+    let pad_headroom = config.stealth.padding_spec().mtu_headroom();
+    let envelope_limit = effective_quic_payload_limit(&config.quic_transport, pad_headroom);
+    let _ = ep_config.max_udp_payload_size(envelope_limit);
     let endpoint = Endpoint::new_with_abstract_socket(
         ep_config,
         Some(s_cfg),

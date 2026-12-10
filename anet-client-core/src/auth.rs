@@ -98,18 +98,39 @@ impl UdpAuthChannel {
 impl AuthChannel for UdpAuthChannel {
     async fn send(&self, data: Bytes, frag: &FragmentConfig) -> Result<()> {
         if self.udp_mask.uses_dtls_handshake() {
-            // Каноничный WebRTC прогрев: 1..3 коротких валидных RFC 5389 STUN Binding Request
-            // (28 Б с CRC-32 FINGERPRINT) и случайными нелинейными паузами 4..35 мс.
+            // Каноничный WebRTC ICE-прогрев: отправляем RFC 5389 STUN Binding Request и ждём
+            // STUN Binding Response от сервера (до 250 мс с 1 повтором), прежде чем слать первый DTLS.
             if !self.stun_warmed_up.swap(true, Ordering::AcqRel) {
-                let stun_count = OsRng.gen_range(1u8..=3u8);
-                for _ in 0..stun_count {
+                let mut stun_buf = [0u8; 256];
+                let mut got_response = false;
+                for attempt in 0..2u8 {
                     let (req, _) = build_stun_binding_request();
                     let _ = self.socket.send_to(&req, self.target).await;
-                    let delay_ms = OsRng.gen_range(4u64..=35u64);
-                    sleep(Duration::from_millis(delay_ms)).await;
+                    let wait_ms = if attempt == 0 { 140 } else { 110 };
+                    let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+                    loop {
+                        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        match tokio::time::timeout(rem, self.socket.recv_from(&mut stun_buf)).await {
+                            Ok(Ok((n, addr)))
+                                if addr == self.target && is_stun_binding_response(&stun_buf[..n]) =>
+                            {
+                                got_response = true;
+                                break;
+                            }
+                            Ok(Ok(_)) => continue,
+                            _ => break,
+                        }
+                    }
+                    if got_response {
+                        break;
+                    }
                 }
+                let post_stun_ms = OsRng.gen_range(3u64..=15u64);
+                sleep(Duration::from_millis(post_stun_ms)).await;
             }
-
             // Для фрагментов хендшейка в DTLS гарантируем нелинейный разброс задержек 4..35 мс,
             // исключая роботизированные интервалы ~1.1 мс.
             let mut dtls_frag = frag.clone();

@@ -136,19 +136,19 @@ pub fn build_transport_config(
         .stream_receive_window(VarInt::from_u64(final_stream_receive_window)?)
         .send_window(final_send_window);
 
-    // Настройка MTU Discovery с учётом оверхеда выбранной UDP-маски и резерва под `[stealth]` паддинг
+    // Настройка MTU Discovery с учётом пользовательского `max_mtu`, оверхеда UDP-маски и резерва под `[stealth]` паддинг
     let total_overhead = cfg.udp_mask.total_overhead();
-    let envelope_limit = PADDING_MTU.saturating_sub(total_overhead + pad_headroom) as u16;
+    let envelope_limit = effective_quic_payload_limit(cfg, pad_headroom);
     let initial_mtu = mtu.min(envelope_limit).max(1200);
-    let max_mtu = cfg.max_mtu.min(envelope_limit).max(initial_mtu);
+    let max_mtu = envelope_limit.max(initial_mtu);
     let mut mtu_config = MtuDiscoveryConfig::default();
     mtu_config.upper_bound(max_mtu);
     config
         .initial_mtu(initial_mtu)
         .mtu_discovery_config(Some(mtu_config));
     info!(
-        "QUIC MTU: initial {}, discovery ceiling {} ({} bytes mask + {} bytes pad headroom for '{}').",
-        initial_mtu, max_mtu, total_overhead, pad_headroom, cfg.udp_mask
+        "QUIC MTU: initial {}, discovery ceiling {} (wire max_mtu {}, {} bytes mask + {} bytes pad headroom for '{}').",
+        initial_mtu, max_mtu, cfg.max_mtu, total_overhead, pad_headroom, cfg.udp_mask
     );
 
     // Таймаут
@@ -192,3 +192,13 @@ pub fn tune_udp_socket_buffers(sock: &UdpSocket, buffer_size: usize) {
     }
 }
 
+
+/// Вычисляет безопасный потолок QUIC UDP payload (в байтах) с учётом пользовательского `max_mtu`,
+/// системного `PADDING_MTU`, оверхеда выбранной `udp_mask` и резерва под `[stealth]` паддинг.
+/// Используется как для `MtuDiscoveryConfig::upper_bound`, так и для `EndpointConfig::max_udp_payload_size`,
+/// чтобы ограничивать размер датаграмм с обеих сторон (включая Downlink от пира).
+pub fn effective_quic_payload_limit(cfg: &QuicTransportConfig, pad_headroom: usize) -> u16 {
+    let wire_ceiling = (cfg.max_mtu as usize).min(PADDING_MTU);
+    let total_overhead = cfg.udp_mask.total_overhead();
+    (wire_ceiling.saturating_sub(total_overhead + pad_headroom) as u16).max(1200)
+}

@@ -319,7 +319,7 @@ pub const WS_POOL_COALESCE_BUDGET_BYTES: usize = 16 * 1024;
 pub const WS_DEFAULT_SINGLE_COALESCE_BUDGET_BYTES: usize = COALESCE_BUDGET_BYTES;
 /// Параметры окна переупорядочивания входящих пакетов для пула WebSocket.
 pub const WS_REASSEMBLY_QUEUE_MAX_SIZE: usize = 2048;
-pub const WS_REASSEMBLY_GAP_TIMEOUT_MS: u64 = 60;
+pub const WS_REASSEMBLY_GAP_TIMEOUT_MS: u64 = 150;
 /// Таймауты записи, закрытия и рукопожатия WebSocket.
 pub const WS_DEFAULT_WRITE_TIMEOUT_MS: u64 = 10_000;
 pub const WS_DEFAULT_CLOSE_TIMEOUT_MS: u64 = 2_000;

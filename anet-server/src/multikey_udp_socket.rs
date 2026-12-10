@@ -159,7 +159,7 @@ impl AsyncUdpSocket for MultiKeyAnetUdpSocket {
                 transmit.contents.len(),
                 self.stealth_config.padding_spec(),
             );
-            let ssrc = info.active_ssrc();
+            let ssrc = info.active_downlink_ssrc();
 
             let wrapped = wrap_masked_datagram(
                 mask,

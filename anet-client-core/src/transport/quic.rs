@@ -2,10 +2,10 @@ use super::{ClientTransport, ConnectionResult, ShutdownHook};
 use crate::auth::{AuthHandler, UdpAuthChannel};
 use crate::config::{CoreConfig, ServerConfig};
 use crate::socket::AnetUdpSocket;
-use anet_common::consts::PADDING_MTU;
 use anet_common::encryption::Cipher;
 use anet_common::quic_settings::{
-    QUIC_UDP_SOCKET_BUFFER_SIZE, build_transport_config, tune_udp_socket_buffers,
+    QUIC_UDP_SOCKET_BUFFER_SIZE, build_transport_config, effective_quic_payload_limit,
+    tune_udp_socket_buffers,
 };
 use anet_common::udp_finalmask::{parse_optional_port_range, parse_optional_range_u64};
 use anyhow::{Result, anyhow};
@@ -137,12 +137,11 @@ impl ClientTransport for QuicTransport {
         let hop_socket = anet_socket.clone();
 
         // Сообщаем серверу через QUIC Transport Parameters (max_udp_payload_size) точный потолок
-        // под выбранную маску и резерв `[stealth]` паддинга, чтобы и Downlink помещался в PADDING_MTU.
-        let envelope_limit =
-            PADDING_MTU.saturating_sub(quic_cfg.udp_mask.total_overhead() + pad_headroom) as u16;
+        // с учётом пользовательского `max_mtu`, выбранной UDP-маски и резерва `[stealth]` паддинга,
+        // чтобы и Downlink от сервера укладывался в заданный wire MTU без фрагментации.
+        let envelope_limit = effective_quic_payload_limit(&quic_cfg, pad_headroom);
         let mut ep_config = EndpointConfig::default();
-        let _ = ep_config.max_udp_payload_size(envelope_limit.max(1200));
-
+        let _ = ep_config.max_udp_payload_size(envelope_limit);
         let mut endpoint = Endpoint::new_with_abstract_socket(
             ep_config,
             None,

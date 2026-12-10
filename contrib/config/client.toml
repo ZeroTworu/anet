@@ -244,12 +244,12 @@ stream_read_timeout_secs = 35
 # --- Параметры параллельности и коалесценции пакетов ---
 
 # Количество параллельно открываемых HTTP/2 запросов (потоков)
-concurrency = 12
-# concurrency = 8 # для CDN / Cloudflare (оптимальный баланс без 429)
+concurrency = 8
+# concurrency = 12 # напрямую без CDN
 
 # Количество постоянных независимых TCP/TLS соединений (HTTP/2 клиентов) в Round-Robin пуле
-tcp_pool_size = 4
-# tcp_pool_size = 2 # для CDN / Cloudflare
+tcp_pool_size = 1
+# tcp_pool_size = 2 # для нескольких параллельных H2-соединений
 
 # Максимальный размер пачки пакетов в байтах (общий бюджет коалесценции: 128 КБ напрямую)
 coalesce_budget_bytes = 131072
@@ -259,8 +259,8 @@ coalesce_budget_bytes = 131072
 # uplink_coalesce_budget_bytes = 49152 # для CDNVideo (48 КБ под стартовое окно HTTP/2 65535 Б)
 
 # Микро-коалесценция тяжелого uplink-трафика (длительность в мкс и порог активации в байтах)
-micro_coalesce_us = 500
-micro_coalesce_min_bytes = 256
+micro_coalesce_us = 2500
+micro_coalesce_min_bytes = 0
 
 # --- Управление фоновым опросом (только для ?cdn=1 / ?poll=1 / stream_downlink = false) ---
 
@@ -310,8 +310,8 @@ session_id_query_param = "session_id"
 # --- Тонкая настройка HTTP/2 на уровне сетевого движка ---
 
 # Автоматическое динамическое расширение окна HTTP/2 под BDP канала (Adaptive Flow Control Window)
-http2_adaptive_window = true
-# http2_adaptive_window = false # для CDNVideo (при жёстком лимите окна на edge-узле)
+http2_adaptive_window = false # false сохраняет браузерные HTTP/2 окна из [[browser_profiles]]
+# http2_adaptive_window = true # динамическое BDP-окно hyper (ломает HTTP/2 SETTINGS fingerprint браузера)
 
 # Ручные окна потока и соединения HTTP/2 (применяются ТОЛЬКО если http2_adaptive_window = false)
 # http2_initial_stream_window_size = 2097152     # без CDN (2 МБ, если http2_adaptive_window = false)
@@ -320,12 +320,10 @@ http2_adaptive_window = true
 # http2_initial_connection_window_size = 49152   # для CDNVideo (48 КБ под окно CDNVideo)
 
 # Максимальный размер одного HTTP/2 DATA-фрейма (64 КБ напрямую снижает оверхед заголовков фреймов в 4 раза)
-http2_max_frame_size = 65536
-# http2_max_frame_size = 16384 # для строгих CDN (RFC 7540 фрейм 16 КБ)
+# http2_max_frame_size = 65536 # оставьте закомментированным, чтобы не ломать браузерный HTTP/2 SETTINGS (RFC 7540 по умолчанию 16384)
 
 # Максимальный размер входящих HTTP-заголовков (в байтах)
-http2_max_header_list_size = 65536
-# http2_max_header_list_size = 16384 # для CDN
+# http2_max_header_list_size = 65536 # оставьте закомментированным, чтобы бралось значение из [[browser_profiles]] (262144 для Chrome)
 
 # Период отправки фоновых Keep-Alive PING кадров HTTP/2 (в секундах)
 http2_keep_alive_interval_secs = 20
@@ -340,8 +338,8 @@ http2_keep_alive_while_idle = true
 # --- Конфигурация пула соединений и путей ---
 
 # Максимальное количество удерживаемых открытыми (idle) сокетов на каждый клиент пула (должно быть >= concurrency)
-pool_max_idle_per_host = 16
-# pool_max_idle_per_host = 8 # для CDN / Cloudflare
+pool_max_idle_per_host = 2
+# pool_max_idle_per_host = 8 # напрямую без CDN
 
 # Время простоя соединения в пуле перед его автоматическим закрытием (в секундах)
 pool_idle_timeout_secs = 90
@@ -366,7 +364,12 @@ traffic_path = "/traffic"
 reassembly_queue_max_size = 2048
 
 # Таймаут ожидания задержавшегося/потерянного пакета на дыре последовательности (мс).
-reassembly_gap_timeout_ms = 60
+reassembly_gap_timeout_ms = 150
+
+# Планировщик распределения потоков по пулу сокетов (`?pool=N`):
+#   "flow_hash"   — симметричный 5-tuple Flow-Affinity (по умолчанию, без переупорядочивания и 50/50 симметрии)
+#   "round_robin" — классический work-stealing round-robin
+pool_scheduler = "flow_hash"
 
 # Таймаут отправки одного WebSocket-фрейма (мс). Защищает от зависания на «чёрной дыре» TCP.
 write_timeout_ms = 10000
@@ -1234,7 +1237,7 @@ headers = [
 name = "Firefox"
 cipher_list = "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-SHA:ECDHE-ECDSA-AES128-SHA:ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA"
 curves = "X25519MLKEM768:X25519:P-256:P-384:P-521"
-sigalgs = "ecdsa_secp256r1_sha256:ecdsa_secp384r1_sha384:ecdsa_secp521r1_sha512:rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha256:rsa_pkcs1_sha384:rsa_pkcs1_sha512:ecdsa_sha1:rsa_pkcs1_sha1"
+sigalgs = "ecdsa_secp256r1_sha256:ecdsa_secp384r1_sha384:ecdsa_secp521r1_sha512:rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha256:rsa_pkcs1_sha384:rsa_pkcs1_sha512"
 grease = false
 permute_extensions = false
 session_ticket = true
@@ -1273,7 +1276,7 @@ headers = [
 
 [[browser_profiles]]
 name = "Safari"
-cipher_list = "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES256-SHA:ECDHE-ECDSA-AES128-SHA:ECDHE-RSA-AES256-SHA:ECDHE-RSA-AES128-SHA:AES256-GCM-SHA384:AES128-GCM-SHA256:AES256-SHA:AES128-SHA:ECDHE-ECDSA-DES-CBC3-SHA:ECDHE-RSA-DES-CBC3-SHA:DES-CBC3-SHA"
+cipher_list = "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES256-SHA:ECDHE-ECDSA-AES128-SHA:ECDHE-RSA-AES256-SHA:ECDHE-RSA-AES128-SHA:AES256-GCM-SHA384:AES128-GCM-SHA256:AES256-SHA:AES128-SHA"
 curves = "X25519MLKEM768:X25519:P-256:P-384:P-521"
 sigalgs = "ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:ecdsa_secp384r1_sha384:ecdsa_secp521r1_sha512:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha384:rsa_pkcs1_sha512:ecdsa_sha1:rsa_pkcs1_sha1"
 grease = true

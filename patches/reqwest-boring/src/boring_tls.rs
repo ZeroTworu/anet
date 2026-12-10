@@ -141,6 +141,41 @@ pub(crate) struct TlsHelloFragConfig {
     pub max_delay_ms: u64,
 }
 
+/// Pre-built BoringSSL connector paired with a shared TLS session cache.
+/// Cloning shares the underlying `SSL_CTX` and TLS 1.3 session tickets across
+/// multiple `reqwest::Client` instances without rebuilding the CA trust store.
+#[derive(Clone)]
+pub struct PrebuiltBoringTls {
+    pub(crate) connector: SslConnector,
+    pub(crate) sessions:
+        Arc<std::sync::Mutex<std::collections::HashMap<SessionKey, boring::ssl::SslSession>>>,
+}
+
+impl PrebuiltBoringTls {
+    /// Builds a shared BoringSSL connector from a configured `SslConnectorBuilder`,
+    /// wiring client-side TLS session ticket caching for resumption.
+    pub fn from_builder(mut builder: SslConnectorBuilder) -> Result<Self, ErrorStack> {
+        let sessions = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let cache = sessions.clone();
+        let index = session_index()?;
+        builder.set_session_cache_mode(boring::ssl::SslSessionCacheMode::CLIENT);
+        builder.set_new_session_callback(move |ssl, session| {
+            if let Some(key) = ssl.ex_data(index) {
+                if let Ok(mut cache) = cache.lock() {
+                    if cache.len() >= 64 {
+                        cache.clear();
+                    }
+                    cache.insert(key.clone(), session);
+                }
+            }
+        });
+        Ok(Self {
+            connector: builder.build(),
+            sessions,
+        })
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Config {
     pub connector: SslConnector,
@@ -193,6 +228,25 @@ impl Config {
             quic_sessions: Arc::default(),
         })
     }
+    pub fn preconfigured_shared(prebuilt: PrebuiltBoringTls) -> Self {
+        Self {
+            connector: prebuilt.connector,
+            sessions: prebuilt.sessions,
+            alpn_protocols: Vec::new(),
+            enable_sni: true,
+            verify_hostname: true,
+            enable_ech_grease: false,
+            enable_alps_h2: false,
+            tls_frag: None,
+            #[cfg(feature = "http3")]
+            enable_early_data: false,
+            #[cfg(feature = "http3")]
+            settings: None,
+            #[cfg(feature = "http3")]
+            quic_sessions: Arc::default(),
+        }
+    }
+
     pub fn preconfigured(connector: SslConnector) -> Self {
         Self {
             connector,

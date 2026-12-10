@@ -1179,6 +1179,10 @@ pub struct WebSocketConfig {
     /// Немедленно прерывать цикл `reconnect_astp_session`, если сервер выдал новый
     /// туннельный IP/шлюз (чтобы ядро клиента сразу перенастроило TUN).
     pub abort_on_ip_change: bool,
+    /// Стратегия распределения пакетов по слотам WS-пула:
+    /// `"flow_hash"` (по умолчанию — 5-tuple Flow-Affinity, устраняет 100% round-robin и reordering)
+    /// или `"round_robin"` (legacy work-stealing).
+    pub pool_scheduler: String,
 }
 
 impl Default for WebSocketConfig {
@@ -1208,11 +1212,16 @@ impl Default for WebSocketConfig {
             reconnect_retry_min_ms: anet_common::consts::WS_DEFAULT_RECONNECT_RETRY_MIN_MS,
             reconnect_retry_max_ms: anet_common::consts::WS_DEFAULT_RECONNECT_RETRY_MAX_MS,
             abort_on_ip_change: true,
+            pool_scheduler: "flow_hash".to_string(),
         }
     }
 }
 
 impl WebSocketConfig {
+    pub fn use_round_robin_scheduler(&self) -> bool {
+        self.pool_scheduler.trim().eq_ignore_ascii_case("round_robin")
+    }
+
     pub fn write_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_millis(self.write_timeout_ms.max(100))
     }

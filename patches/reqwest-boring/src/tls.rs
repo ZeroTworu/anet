@@ -583,6 +583,8 @@ pub(crate) enum TlsBackend {
     BuiltBoring(boring::ssl::SslConnector),
     #[cfg(feature = "__rustls")]
     BuiltBoringBuilder(boring::ssl::SslConnectorBuilder),
+    #[cfg(feature = "__rustls")]
+    BuiltBoringShared(crate::boring_tls::PrebuiltBoringTls),
     #[cfg(any(feature = "__native-tls", feature = "__rustls",))]
     UnknownPreconfigured,
 }
@@ -600,6 +602,8 @@ impl fmt::Debug for TlsBackend {
             TlsBackend::BuiltBoring(_) => write!(f, "BuiltBoring"),
             #[cfg(feature = "__rustls")]
             TlsBackend::BuiltBoringBuilder(_) => write!(f, "BuiltBoringBuilder"),
+            #[cfg(feature = "__rustls")]
+            TlsBackend::BuiltBoringShared(_) => write!(f, "BuiltBoringShared"),
             #[cfg(any(feature = "__native-tls", feature = "__rustls",))]
             TlsBackend::UnknownPreconfigured => write!(f, "UnknownPreconfigured"),
         }
@@ -760,3 +764,6 @@ mod tests {
         assert_eq!(result.len(), 1);
     }
 }
+
+#[cfg(feature = "__rustls")]
+pub use crate::boring_tls::PrebuiltBoringTls;
