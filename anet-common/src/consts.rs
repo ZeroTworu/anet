@@ -101,6 +101,10 @@ pub const WRTC_VP8_PRIMARY_PAYLOAD_TYPE: u8 = 100;
 pub const WRTC_VP8_FALLBACK_PAYLOAD_TYPE: u8 = 96;
 pub const WRTC_VP8_CLOCK_RATE: u32 = 90000;
 pub const WRTC_DEFAULT_MAX_VIDEO_HEIGHT: u32 = 2160;
+/// Значение `assumedBandwidthBps` по умолчанию для активного `MediaVideo` (500 Мбит/с).
+/// Позволяет JVB (включая Контур.Толк) не зажимать видеопоток в пробинг `jvb-v0`;
+/// отключается явным значением `video_assumed_bandwidth_bps = 0` в конфиге.
+pub const WRTC_DEFAULT_ASSUMED_BANDWIDTH_BPS: i64 = 500_000_000;
 
 /// Параметры генерации ключевых кадров VP8 для прохождения фильтрации JVB SFU.
 pub const WRTC_INITIAL_FORCE_KEYFRAMES: u32 = 8;

@@ -129,10 +129,11 @@ impl ReceiverVideoConstraints {
     }
 
     /// Применяет настроенное `assumedBandwidthBps` к активным ограничениям видео,
-    /// сохраняя уже заданное явное значение и обнуляя поле при `lastN == 0`.
+    /// сохраняя уже заданное явное значение и обнуляя поле при `lastN == 0` или `bps <= 0`.
     pub fn with_assumed_bandwidth_bps(mut self, bps: Option<i64>) -> Self {
+        let effective_bps = bps.filter(|&v| v > 0);
         self.assumed_bandwidth_bps = if self.is_active() {
-            self.assumed_bandwidth_bps.or(bps)
+            self.assumed_bandwidth_bps.or(effective_bps)
         } else {
             None
         };

@@ -1,26 +1,24 @@
 use crate::config::WrtcConfig;
 use crate::consts::{
-    TAG_UNTAGGED, VP8_ASTP_PREFIX_LEN, VP8_INTERFRAME_HEADER, VP8_KEYFRAME_1080P_HEADER,
+    TAG_UNTAGGED, VP8_ASTP_PREFIX_LEN, VP8_KEYFRAME_1080P_HEADER,
     WRTC_COLIBRI_CHANNEL_CAPACITY, WRTC_COLIBRI_WS_DRAIN_MAX_FRAMES,
     WRTC_COLIBRI_WS_PING_INTERVAL_SECS, WRTC_COLIBRI_WS_PROBE_CHECK_INTERVAL_SECS,
     WRTC_COLIBRI_WS_PROBE_TIMEOUT_SECS, WRTC_COLIBRI_WS_TCP_KEEPALIVE_INTERVAL_SECS,
     WRTC_COLIBRI_WS_TCP_KEEPALIVE_TIME_SECS, WRTC_CONSTRAINTS_RETRY_ATTEMPTS,
     WRTC_CONSTRAINTS_RETRY_INTERVAL_MS, WRTC_DC_SEND_MAX_RETRIES, WRTC_DC_SEND_RETRY_DELAY_MS,
     WRTC_DEFAULT_MAX_VIDEO_HEIGHT, WRTC_ICE_GATHER_POLL_ATTEMPTS,
-    WRTC_ICE_GATHER_POLL_INTERVAL_MS, WRTC_INITIAL_FORCE_KEYFRAMES, WRTC_KEYFRAME_INTERVAL_MASK,
-    WRTC_OPUS_CHANNELS,
+    WRTC_ICE_GATHER_POLL_INTERVAL_MS, WRTC_INITIAL_FORCE_KEYFRAMES, WRTC_OPUS_CHANNELS,
     WRTC_OPUS_CLOCK_RATE, WRTC_OPUS_PAYLOAD_TYPE, WRTC_OPUS_SILENCE_FRAME,
     WRTC_OUTGOING_BULK_CHANNEL_CAPACITY, WRTC_P2P_CHANNEL_CAPACITY,
     WRTC_REASSERT_FORCE_KEYFRAMES, WRTC_TWCC_RECEIVER_INTERVAL_MS, WRTC_VIDEO_CHANNEL_CAPACITY,
-    WRTC_VIDEO_SSRC_SWITCH_GRACE_MS,
-    WRTC_VP8_CLOCK_RATE, WRTC_VP8_FALLBACK_PAYLOAD_TYPE, WRTC_VP8_PRIMARY_PAYLOAD_TYPE,
-    WRTC_WS_BULK_CHANNEL_CAPACITY, WRTC_WS_CTRL_CHANNEL_CAPACITY,
+    WRTC_VIDEO_SSRC_SWITCH_GRACE_MS, WRTC_VP8_CLOCK_RATE, WRTC_VP8_FALLBACK_PAYLOAD_TYPE,
+    WRTC_VP8_PRIMARY_PAYLOAD_TYPE, WRTC_WS_BULK_CHANNEL_CAPACITY, WRTC_WS_CTRL_CHANNEL_CAPACITY,
 };
 use crate::http_help::BrowserProfile;
 use crate::transport_trait::VpnStream;
 use crate::wrtc::colibri::{
-    is_valid_vp8_frame_header, ColibriMessage, ReceiverVideoConstraints, WrtcBweMode, WrtcMessage,
-    WrtcMode,
+    is_valid_vp8_frame_header, ColibriClass, ColibriMessage, ReceiverVideoConstraints, WrtcBweMode,
+    WrtcMessage, WrtcMode,
 };
 use crate::wrtc::jingle::{
     append_remote_audio_ssrc_to_sdp, append_remote_ssrcs_with_rtx_to_sdp,
@@ -618,10 +616,6 @@ impl PeerConnectionEventHandler for PeerEvents {
                                 }
 
                                 data = data.slice(VP8_KEYFRAME_1080P_HEADER.len()..);
-                                if data.is_empty() {
-                                    diag.empty_keepalive_rx.fetch_add(1, Ordering::Relaxed);
-                                    continue;
-                                }
 
                                 let exp = expected_ssrc.load(Ordering::Relaxed);
                                 if exp != 0 && pkt.header.ssrc != exp {
@@ -641,6 +635,10 @@ impl PeerConnectionEventHandler for PeerEvents {
                                 }
 
                                 last_rx_ms.store(now_ms, Ordering::Relaxed);
+                                if data.is_empty() {
+                                    diag.empty_keepalive_rx.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
                                 diag.valid_video_rx.fetch_add(1, Ordering::Relaxed);
                                 if first_rx.swap(false, Ordering::Relaxed) {
                                     info!(
@@ -723,23 +721,18 @@ impl PeerConnectionEventHandler for PeerEvents {
                     }
                     DataChannelEvent::OnMessage(msg) => {
                         if let Ok(c_msg) = serde_json::from_slice::<ColibriMessage>(&msg.data) {
-                            if let Some(ref sender) = c_msg.from {
-                                if let Ok(mut set) = xmpp_eps_dc.lock() {
-                                    set.remove(sender);
-                                }
-                            }
-                            let _ = in_tx.send(c_msg).await;
-                        } else if let Ok(text) = from_utf8(&msg.data) {
-                            if let Ok(c_msg) = serde_json::from_str::<ColibriMessage>(text) {
+                            if c_msg.colibri_class == ColibriClass::EndpointMessage {
                                 if let Some(ref sender) = c_msg.from {
                                     if let Ok(mut set) = xmpp_eps_dc.lock() {
                                         set.remove(sender);
                                     }
                                 }
                                 let _ = in_tx.send(c_msg).await;
-                            } else {
+                            } else if let Ok(text) = from_utf8(&msg.data) {
                                 log_jvb_control_message("JVB DC IN", text);
                             }
+                        } else if let Ok(text) = from_utf8(&msg.data) {
+                            log_jvb_control_message("JVB DC IN", text);
                         }
                     }
                     _ => {}
@@ -1773,12 +1766,16 @@ impl WrtcPeer {
                                                 );
                                                 ws_probe_c.store(0, Ordering::SeqCst);
                                                 if let Ok(c_msg) = serde_json::from_str::<ColibriMessage>(&text) {
-                                                    if let Some(ref sender) = c_msg.from {
-                                                        if let Ok(mut set) = xmpp_eps_ws.lock() {
-                                                            set.remove(sender);
+                                                    if c_msg.colibri_class == ColibriClass::EndpointMessage {
+                                                        if let Some(ref sender) = c_msg.from {
+                                                            if let Ok(mut set) = xmpp_eps_ws.lock() {
+                                                                set.remove(sender);
+                                                            }
                                                         }
+                                                        let _ = in_tx_ws.send(c_msg).await;
+                                                    } else {
+                                                        log_jvb_control_message("JVB WS IN", &text);
                                                     }
-                                                    let _ = in_tx_ws.send(c_msg).await;
                                                 } else {
                                                     log_jvb_control_message("JVB WS IN", &text);
                                                 }
@@ -1791,12 +1788,16 @@ impl WrtcPeer {
                                                 );
                                                 ws_probe_c.store(0, Ordering::SeqCst);
                                                 if let Ok(c_msg) = serde_json::from_slice::<ColibriMessage>(&bin) {
-                                                    if let Some(ref sender) = c_msg.from {
-                                                        if let Ok(mut set) = xmpp_eps_ws.lock() {
-                                                            set.remove(sender);
+                                                    if c_msg.colibri_class == ColibriClass::EndpointMessage {
+                                                        if let Some(ref sender) = c_msg.from {
+                                                            if let Ok(mut set) = xmpp_eps_ws.lock() {
+                                                                set.remove(sender);
+                                                            }
                                                         }
+                                                        let _ = in_tx_ws.send(c_msg).await;
+                                                    } else if let Ok(text) = from_utf8(&bin) {
+                                                        log_jvb_control_message("JVB WS IN", text);
                                                     }
-                                                    let _ = in_tx_ws.send(c_msg).await;
                                                 } else if let Ok(text) = from_utf8(&bin) {
                                                     log_jvb_control_message("JVB WS IN", text);
                                                 }
@@ -2421,23 +2422,18 @@ impl WrtcPeer {
                                         }
                                         DataChannelEvent::OnMessage(msg) => {
                                             if let Ok(colibri_msg) = serde_json::from_slice::<ColibriMessage>(&msg.data) {
-                                                if let Some(ref sender) = colibri_msg.from {
-                                                    if let Ok(mut set) = xmpp_eps_dc_in.lock() {
-                                                        set.remove(sender);
-                                                    }
-                                                }
-                                                let _ = in_tx.send(colibri_msg).await;
-                                            } else if let Ok(text) = from_utf8(&msg.data) {
-                                                if let Ok(colibri_msg) = serde_json::from_str::<ColibriMessage>(text) {
+                                                if colibri_msg.colibri_class == ColibriClass::EndpointMessage {
                                                     if let Some(ref sender) = colibri_msg.from {
                                                         if let Ok(mut set) = xmpp_eps_dc_in.lock() {
                                                             set.remove(sender);
                                                         }
                                                     }
                                                     let _ = in_tx.send(colibri_msg).await;
-                                                } else {
+                                                } else if let Ok(text) = from_utf8(&msg.data) {
                                                     log_jvb_control_message("JVB DC IN", text);
                                                 }
+                                            } else if let Ok(text) = from_utf8(&msg.data) {
+                                                log_jvb_control_message("JVB DC IN", text);
                                             }
                                         }
                                         _ => {}
@@ -3478,9 +3474,8 @@ impl WrtcPeer {
         *last_ts_guard = ts;
 
         let elapsed_ms = self.start_instant.elapsed().as_millis() as u64;
-        let prev_tx_ms = self.last_video_tx_ms.swap(elapsed_ms, Ordering::Relaxed);
-        let idle_ms = elapsed_ms.saturating_sub(prev_tx_ms);
-        let force_kf = self
+        self.last_video_tx_ms.store(elapsed_ms, Ordering::Relaxed);
+        let _ = self
             .force_keyframe_remaining
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 if n > 0 {
@@ -3488,25 +3483,17 @@ impl WrtcPeer {
                 } else {
                     None
                 }
-            })
-            .is_ok();
-        // Чередуем ключевой кадр VP8 (P=0, 1080p) с межкадрами (P=1): ключевой кадр
-        // отправляется при старте/восстановлении, после паузы >= 15 мс и каждые 32 пакета,
-        // чтобы JVB не сбрасывал `Vp8FrameMap` и проекцию потока на каждом RTP-пакете.
-        let vp8_header = if force_kf
-            || (frame_num & WRTC_KEYFRAME_INTERVAL_MASK) == 0
-            || idle_ms >= 15
-        {
-            &VP8_KEYFRAME_1080P_HEADER
-        } else {
-            &VP8_INTERFRAME_HEADER
-        };
-
+            });
+        // КРИТИЧНО: Всегда маркируем каждый RTP-пакет как самодостаточный VP8 Keyframe (P=0, 1920x1080).
+        // Использование P-frame (VP8_INTERFRAME_HEADER, P=1) приводит к тому, что при потере даже одного
+        // UDP-пакета на участке Server->JVB или JVB->Client фильтр Vp8AdaptiveTrackProjectionContext в JVB
+        // переходит в состояние needsKeyframe=true и отбрасывает ВСЕ последующие P-frame пакеты (включая
+        // TCP ACK'и и одиночные RTO-ретрансляции), вызывая провалы в 0.00 bits/sec на 9–11 секунд.
         payload[0] = 0x90;
         payload[1] = 0x80;
         payload[2] = 0x80 | ((pic_id >> 8) as u8);
         payload[3] = (pic_id & 0xFF) as u8;
-        payload[4..24].copy_from_slice(vp8_header);
+        payload[4..24].copy_from_slice(&VP8_KEYFRAME_1080P_HEADER);
         payload[24..26].copy_from_slice(&client_tag.to_be_bytes());
 
         let frozen = payload.freeze();

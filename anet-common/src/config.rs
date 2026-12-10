@@ -1,10 +1,11 @@
 use crate::boring_tls::{TlsClientConfig, TlsFingerprint, TlsFragConfig};
 use crate::consts::{
     MAX_VIDEO_BATCH_BYTES, WRTC_BATCHER_MAX_BYTES, WRTC_BATCHER_MAX_DELAY_MS,
-    WRTC_COLIBRI_WS_READ_TIMEOUT_SECS, WRTC_DOWNLINK_PACING_NS_PER_BYTE, WRTC_MIN_TUN_MTU,
-    WRTC_PACING_HORIZON_NS, WRTC_TCP_PORT_HOP_ATTEMPTS, WRTC_TCP_PORT_HOP_TIMEOUT_MS,
-    WRTC_UDP_ICE_SOCKET_COUNT, WRTC_UPLINK_BURST_MAX_PACKETS, WRTC_UPLINK_PACING_NS_PER_BYTE,
-    WRTC_VIDEO_BATCH_MAX_PACKETS, WRTC_VIDEO_MTU_OVERHEAD,
+    WRTC_COLIBRI_WS_READ_TIMEOUT_SECS, WRTC_DEFAULT_ASSUMED_BANDWIDTH_BPS,
+    WRTC_DOWNLINK_PACING_NS_PER_BYTE, WRTC_MIN_TUN_MTU, WRTC_PACING_HORIZON_NS,
+    WRTC_TCP_PORT_HOP_ATTEMPTS, WRTC_TCP_PORT_HOP_TIMEOUT_MS, WRTC_UDP_ICE_SOCKET_COUNT,
+    WRTC_UPLINK_BURST_MAX_PACKETS, WRTC_UPLINK_PACING_NS_PER_BYTE, WRTC_VIDEO_BATCH_MAX_PACKETS,
+    WRTC_VIDEO_MTU_OVERHEAD,
 };
 use crate::padding_utils::PaddingSpec;
 use crate::wrtc::colibri::WrtcBweMode;
@@ -330,9 +331,9 @@ pub struct WrtcConfig {
     /// По умолчанию `"rtcp_only"` (RTCP SR/RR без TWCC — максимальная скорость без замираний JVB).
     /// Может переопределяться индивидуально для каждого узла через `wrtc_bwe`.
     pub bwe_mode: WrtcBweMode,
-    /// Явное значение `assumedBandwidthBps` в `ReceiverVideoConstraints` (бит/с).
-    /// По умолчанию `None` — поле не отправляется (имеет смысл при `bwe_mode = "twcc"`
-    /// и только если медиасервер поддерживает `assumed-bandwidth-limit`).
+    /// Значение `assumedBandwidthBps` в `ReceiverVideoConstraints` (бит/с).
+    /// По умолчанию `500_000_000` (500 Мбит/с) для активного видеопотока (`lastN != 0`);
+    /// задайте `0`, чтобы отключить отправку этого поля.
     pub video_assumed_bandwidth_bps: Option<i64>,
     /// Пейсинг EDT micro-pacer на Downlink сервером (нc/байт; `18` ≈ 444 Мбит/с, `0` — отключить pacing).
     pub downlink_pacing_ns_per_byte: u64,
@@ -389,7 +390,7 @@ impl Default for WrtcConfig {
             ws_batcher_max_delay_ms: WRTC_BATCHER_MAX_DELAY_MS,
             video_keepalive_interval_ms: 1000,
             bwe_mode: WrtcBweMode::RtcpOnly,
-            video_assumed_bandwidth_bps: None,
+            video_assumed_bandwidth_bps: Some(WRTC_DEFAULT_ASSUMED_BANDWIDTH_BPS),
             downlink_pacing_ns_per_byte: WRTC_DOWNLINK_PACING_NS_PER_BYTE,
             uplink_pacing_ns_per_byte: WRTC_UPLINK_PACING_NS_PER_BYTE,
             pacing_horizon_ns: WRTC_PACING_HORIZON_NS,

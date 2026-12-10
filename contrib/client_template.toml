@@ -491,10 +491,9 @@ video_keepalive_interval_ms = 1000
 #   - "auto"            — автоматический выбор активного канала (видеопоток, DataChannel или Colibri-WS).
 bwe_mode = "rtcp_only"
 
-# Необязательное переопределение assumedBandwidthBps в ReceiverVideoConstraints (бит/с).
-# Если закомментировано (по умолчанию None), поле не отправляется. Актуально только при `bwe_mode = "twcc"`
-# и если целевой медиасервер JVB поддерживает параметр `assumed-bandwidth-limit`.
-# video_assumed_bandwidth_bps = 100000000
+# Переопределение assumedBandwidthBps в ReceiverVideoConstraints (бит/с).
+# По умолчанию 500000000 (500 Мбит/с) для активного MediaVideo; задайте 0, чтобы отключить отправку поля.
+# video_assumed_bandwidth_bps = 500000000
 
 # --- Сторожевые таймеры (watchdog) контроля целостности WebRTC и внутритуннельного тракта (в секундах) ---
 
