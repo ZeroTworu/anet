@@ -216,6 +216,9 @@ async fn open_xmpp_ws_stream(
             };
 
             let mut request = profile.build_ws_request(ws_url, Some(origin))?;
+            // Сторонние XMPP WebSocket (Prosody/Jetty/Nginx) могут подтвердить permessage-deflate
+            // и слать сжатые фреймы с RSV1=1, которые tokio-tungstenite не декодирует.
+            request.headers_mut().remove("sec-websocket-extensions");
             request.headers_mut().insert(
                 "Sec-WebSocket-Protocol",
                 HeaderValue::from_static("xmpp"),

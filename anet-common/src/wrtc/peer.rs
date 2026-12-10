@@ -1481,7 +1481,7 @@ impl WrtcPeer {
                         if is_failed_ws.load(Ordering::SeqCst) {
                             break;
                         }
-                        let req = match ws_profile.build_ws_request(&ws_url_c, ws_origin.as_deref()) {
+                        let mut req = match ws_profile.build_ws_request(&ws_url_c, ws_origin.as_deref()) {
                             Ok(r) => r,
                             Err(e) => {
                                 warn!("[WRTC WS] Failed to build Colibri-WS request: {e}");
@@ -1497,6 +1497,10 @@ impl WrtcPeer {
                             }
                         };
 
+                        // tokio-tungstenite не поддерживает RFC 7692 permessage-deflate: если предложить
+                        // это расширение стороннему Jetty/JVB Colibri-WS, сервер включит сжатие (RSV1=1),
+                        // что приводит к ошибке `WebSocket protocol error: Reserved bits are non-zero`.
+                        req.headers_mut().remove("sec-websocket-extensions");
                         let parsed_uri = ws_url_c.parse::<Uri>().ok();
                         let is_wss = parsed_uri
                             .as_ref()
