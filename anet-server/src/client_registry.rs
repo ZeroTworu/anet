@@ -1084,21 +1084,50 @@ impl ClientRegistry {
     }
 
     pub async fn route_packet_to_ipv4(&self, dst_ip: Ipv4Addr, packet: Bytes) {
+        static LAST_ROUTE_DROP_LOG_SECS: AtomicU64 = AtomicU64::new(0);
         let route = self
             .ipv4_router
             .get(&dst_ip)
             .map(|entry| (entry.value().0.clone(), entry.value().1.clone()));
         if let Some((sender, counters)) = route {
             let packet_len = packet.len();
-            if sender.send(packet).await.is_err() {
-                warn!("[Registry] Failed to route to {}: channel closed.", dst_ip);
-            } else if let Some(counters) = counters {
-                counters.tx_bytes.fetch_add(packet_len as u64, Ordering::Relaxed);
+            match sender.try_send(packet) {
+                Ok(()) => {
+                    if let Some(counters) = counters {
+                        counters.tx_bytes.fetch_add(packet_len as u64, Ordering::Relaxed);
+                    }
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    let now = current_timestamp_secs();
+                    let prev = LAST_ROUTE_DROP_LOG_SECS.load(Ordering::Relaxed);
+                    if now.saturating_sub(prev) >= 5
+                        && LAST_ROUTE_DROP_LOG_SECS
+                            .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+                            .is_ok()
+                    {
+                        warn!(
+                            "[Registry] Downlink queue full for {}, tail-dropping packet",
+                            dst_ip
+                        );
+                    }
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    let now = current_timestamp_secs();
+                    let prev = LAST_ROUTE_DROP_LOG_SECS.load(Ordering::Relaxed);
+                    if now.saturating_sub(prev) >= 5
+                        && LAST_ROUTE_DROP_LOG_SECS
+                            .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+                            .is_ok()
+                    {
+                        warn!("[Registry] Failed to route to {}: channel closed.", dst_ip);
+                    }
+                }
             }
         }
     }
 
     pub async fn route_packet_to_client(&self, dst_ip: &str, packet: Bytes) {
+        static LAST_CLIENT_DROP_LOG_SECS: AtomicU64 = AtomicU64::new(0);
         if let Ok(ipv4) = dst_ip.parse::<Ipv4Addr>() {
             self.route_packet_to_ipv4(ipv4, packet).await;
             return;
@@ -1106,15 +1135,42 @@ impl ClientRegistry {
         let sender_opt = self.quic_router.get(dst_ip).map(|s| s.value().clone());
         if let Some(sender) = sender_opt {
             let packet_len = packet.len();
-            if sender.send(packet).await.is_err() {
-                warn!("[Registry] Failed to route to {}: channel closed.", dst_ip);
-            } else if let Some(client) = self.clients_by_ip.get(dst_ip) {
-                if let Some(counters) = client.traffic_counters.get() {
-                    counters.tx_bytes.fetch_add(packet_len as u64, Ordering::Relaxed);
-                } else {
-                    self.traffic_counters(&client, &client.protocol)
-                        .tx_bytes
-                        .fetch_add(packet_len as u64, Ordering::Relaxed);
+            match sender.try_send(packet) {
+                Ok(()) => {
+                    if let Some(client) = self.clients_by_ip.get(dst_ip) {
+                        if let Some(counters) = client.traffic_counters.get() {
+                            counters.tx_bytes.fetch_add(packet_len as u64, Ordering::Relaxed);
+                        } else {
+                            self.traffic_counters(&client, &client.protocol)
+                                .tx_bytes
+                                .fetch_add(packet_len as u64, Ordering::Relaxed);
+                        }
+                    }
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    let now = current_timestamp_secs();
+                    let prev = LAST_CLIENT_DROP_LOG_SECS.load(Ordering::Relaxed);
+                    if now.saturating_sub(prev) >= 5
+                        && LAST_CLIENT_DROP_LOG_SECS
+                            .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+                            .is_ok()
+                    {
+                        warn!(
+                            "[Registry] Downlink queue full for {}, tail-dropping packet",
+                            dst_ip
+                        );
+                    }
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    let now = current_timestamp_secs();
+                    let prev = LAST_CLIENT_DROP_LOG_SECS.load(Ordering::Relaxed);
+                    if now.saturating_sub(prev) >= 5
+                        && LAST_CLIENT_DROP_LOG_SECS
+                            .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+                            .is_ok()
+                    {
+                        warn!("[Registry] Failed to route to {}: channel closed.", dst_ip);
+                    }
                 }
             }
         }

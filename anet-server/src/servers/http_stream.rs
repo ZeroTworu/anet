@@ -1407,10 +1407,20 @@ async fn handle_http_connection(
 
                     for packet in to_forward {
                         let packet_len = packet.len();
-                        if tun_tx.send(packet).await.is_err() {
-                            return Err(anyhow::anyhow!("Server TUN channel closed"));
+                        match tun_tx.try_send(packet) {
+                            Ok(()) => {
+                                registry.record_rx(&client_info, packet_len, "ahttp");
+                            }
+                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                debug!(
+                                    "[AHTTP-Stream] TUN queue full, dropping uplink packet from {}",
+                                    client_info.assigned_ip
+                                );
+                            }
+                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                return Err(anyhow::anyhow!("Server TUN channel closed"));
+                            }
                         }
-                        registry.record_rx(&client_info, packet_len, "ahttp");
                     }
                 } else {
                     // Пустой POST при простое: дофлашим истёкшие пакеты ресемблера, если были дыры.
@@ -1424,10 +1434,20 @@ async fn handle_http_connection(
                     };
                     for packet in expired {
                         let packet_len = packet.len();
-                        if tun_tx.send(packet).await.is_err() {
-                            return Err(anyhow::anyhow!("Server TUN channel closed"));
+                        match tun_tx.try_send(packet) {
+                            Ok(()) => {
+                                registry.record_rx(&client_info, packet_len, "ahttp");
+                            }
+                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                debug!(
+                                    "[AHTTP-Stream] TUN queue full, dropping expired uplink packet from {}",
+                                    client_info.assigned_ip
+                                );
+                            }
+                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                return Err(anyhow::anyhow!("Server TUN channel closed"));
+                            }
                         }
-                        registry.record_rx(&client_info, packet_len, "ahttp");
                     }
                 }
 

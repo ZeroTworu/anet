@@ -288,11 +288,13 @@ async fn send_to_client(
         }
 
         if !batch_buf.is_empty() {
-            writer.write_all(&batch_buf).await?;
+            timeout(Duration::from_secs(15), writer.write_all(&batch_buf))
+                .await
+                .context("VNC stream write timed out")??;
             // FLUSH УДАЛЕН (сеть отправляет пакеты по мере заполнения окна TCP)
         }
     }
-    writer.shutdown().await?;
+    let _ = timeout(Duration::from_secs(5), writer.shutdown()).await;
     Ok(())
 }
 

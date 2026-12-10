@@ -21,13 +21,13 @@ use quinn::{
     udp::{RecvMeta, Transmit},
 };
 use std::fmt::{Debug, Formatter, Result as FmtResult};
-use std::io::{Error as IoError, IoSliceMut, Result as IoResult};
+use std::io::{ErrorKind, IoSliceMut, Result as IoResult};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context as StdContext, Poll};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc::Sender;
@@ -70,6 +70,33 @@ pub struct MultiKeyAnetUdpSocket {
     // Храним вместе с меткой времени первого фрагмента и форматом обёртки (Plain/DTLS),
     // чтобы сервер отвечал клиенту ровно в том же формате.
     reassemblers: Arc<DashMap<SocketAddr, (Instant, DatagramReassembler, HandshakeWireMode)>>,
+    last_io_warn_secs: AtomicU64,
+    last_reassembly_prune_secs: AtomicU64,
+}
+
+fn current_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn is_transient_udp_error(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        ErrorKind::WouldBlock
+            | ErrorKind::Interrupted
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::TimedOut
+    ) {
+        return true;
+    }
+    matches!(
+        err.raw_os_error(),
+        Some(4 | 11 | 71 | 101 | 103 | 104 | 105 | 111 | 113)
+    )
 }
 
 impl MultiKeyAnetUdpSocket {
@@ -85,6 +112,21 @@ impl MultiKeyAnetUdpSocket {
             auth_tx,
             stealth_config,
             reassemblers: Arc::new(DashMap::new()),
+            last_io_warn_secs: AtomicU64::new(0),
+            last_reassembly_prune_secs: AtomicU64::new(0),
+        }
+    }
+
+    fn log_io_warn_throttled(&self, msg: &str, err: &dyn std::fmt::Display) {
+        let now = current_secs();
+        let prev = self.last_io_warn_secs.load(Ordering::Relaxed);
+        if now.saturating_sub(prev) >= 5
+            && self
+                .last_io_warn_secs
+                .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            warn!("{msg}: {err}");
         }
     }
 
@@ -94,6 +136,19 @@ impl MultiKeyAnetUdpSocket {
         datagram: &[u8],
         wire_mode: HandshakeWireMode,
     ) {
+        if self.reassemblers.len() > 2048 {
+            let now = current_secs();
+            let prev = self.last_reassembly_prune_secs.load(Ordering::Relaxed);
+            if now.saturating_sub(prev) >= 5
+                && self
+                    .last_reassembly_prune_secs
+                    .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                self.reassemblers
+                    .retain(|_, (ts, _, _)| ts.elapsed() <= QUIC_REASSEMBLY_TIMEOUT);
+            }
+        }
         let complete: Option<(Vec<u8>, HandshakeWireMode)> = {
             let mut entry = self
                 .reassemblers
@@ -161,7 +216,7 @@ impl AsyncUdpSocket for MultiKeyAnetUdpSocket {
             );
             let ssrc = info.active_downlink_ssrc();
 
-            let wrapped = wrap_masked_datagram(
+            let wrapped = match wrap_masked_datagram(
                 mask,
                 &info.rtp_clock,
                 &info.cipher,
@@ -170,8 +225,16 @@ impl AsyncUdpSocket for MultiKeyAnetUdpSocket {
                 seq,
                 transmit.contents,
                 safe_padding,
-            )
-            .map_err(IoError::other)?;
+            ) {
+                Ok(w) => w,
+                Err(e) => {
+                    self.log_io_warn_throttled(
+                        "[Socket] Failed to wrap QUIC datagram; dropping",
+                        &e,
+                    );
+                    return Ok(());
+                }
+            };
 
             // Периодически подмешиваем валидный RTCP SR/RR на Downlink в режиме rtp_vp8.
             if mask == UdpMask::RtpVp8 {
@@ -180,9 +243,19 @@ impl AsyncUdpSocket for MultiKeyAnetUdpSocket {
                 }
             }
 
-            self.io
-                .try_send_to(&wrapped, transmit.destination)
-                .map(|_| ())
+            match self.io.try_send_to(&wrapped, transmit.destination) {
+                Ok(_) => Ok(()),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => Err(e),
+                Err(e) => {
+                    // Любая не-WouldBlock ошибка (ENOBUFS, ECONNREFUSED, EHOSTUNREACH, EPERM)
+                    // роняет весь серверный QUIC Endpoint в Quinn. Дропаем датаграмму, как потерю UDP.
+                    self.log_io_warn_throttled(
+                        "[Socket] Transient UDP send error (datagram dropped)",
+                        &e,
+                    );
+                    Ok(())
+                }
+            }
         } else {
             // Не возвращаем Err(NotConnected) в Quinn: любая ошибка try_send кроме WouldBlock
             // немедленно роняет серверное QUIC-соединение (`I/O error: no session for ...`).
@@ -544,6 +617,13 @@ impl AsyncUdpSocket for MultiKeyAnetUdpSocket {
                     }
                 }
                 Poll::Ready(Err(error)) => {
+                    if is_transient_udp_error(&error) {
+                        self.log_io_warn_throttled(
+                            "[Socket] Transient UDP recv error ignored",
+                            &error,
+                        );
+                        continue;
+                    }
                     if count > 0 {
                         return Poll::Ready(Ok(count));
                     }

@@ -19,7 +19,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWriteExt};
 use tokio::sync::mpsc;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
+
+const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const STREAM_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub async fn bridge_with_jitter<S>(
     mut rx: mpsc::Receiver<Bytes>,
@@ -89,12 +92,14 @@ where
         }
 
         if !buf.is_empty() {
-            stream.write_all(&buf).await?;
+            timeout(STREAM_WRITE_TIMEOUT, stream.write_all(&buf))
+                .await
+                .map_err(|_| anyhow!("Stream write timed out after {}s", STREAM_WRITE_TIMEOUT.as_secs()))??;
             // FLUSH УДАЛЕН
         }
     }
 
-    stream.shutdown().await?;
+    let _ = timeout(STREAM_SHUTDOWN_TIMEOUT, stream.shutdown()).await;
     Ok(())
 }
 
@@ -188,12 +193,26 @@ where
 
         if !buf.is_empty() {
             byte_count += buf.len() as u64;
-            if let Err(e) = stream.write_all(&buf).await {
-                warn!(
-                    "[CryptoStream/Tx] Stream write failed: {e:#}. Sent so far: {} packets, {} bytes in {:.1}s",
-                    pkt_count, byte_count, start.elapsed().as_secs_f64()
-                );
-                return Err(e.into());
+            let write_res = timeout(STREAM_WRITE_TIMEOUT, stream.write_all(&buf)).await;
+            match write_res {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    warn!(
+                        "[CryptoStream/Tx] Stream write failed: {e:#}. Sent so far: {} packets, {} bytes in {:.1}s",
+                        pkt_count, byte_count, start.elapsed().as_secs_f64()
+                    );
+                    return Err(e.into());
+                }
+                Err(_) => {
+                    warn!(
+                        "[CryptoStream/Tx] Stream write timed out after {}s. Sent so far: {} packets, {} bytes in {:.1}s",
+                        STREAM_WRITE_TIMEOUT.as_secs(),
+                        pkt_count,
+                        byte_count,
+                        start.elapsed().as_secs_f64()
+                    );
+                    return Err(anyhow!("Crypto stream write timed out"));
+                }
             }
             // FLUSH УДАЛЕН
         }
@@ -203,7 +222,7 @@ where
         "[CryptoStream/Tx] Finished outbound crypto stream. Total sent: {} packets, {} bytes in {:.1}s",
         pkt_count, byte_count, start.elapsed().as_secs_f64()
     );
-    stream.shutdown().await?;
+    let _ = timeout(STREAM_SHUTDOWN_TIMEOUT, stream.shutdown()).await;
     Ok(())
 }
 

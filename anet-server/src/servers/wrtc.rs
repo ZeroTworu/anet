@@ -36,14 +36,111 @@ use ed25519_dalek::SigningKey;
 use http::Uri;
 use log::{info, trace, warn};
 use rtc::peer_connection::sdp::RTCSessionDescription;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, Mutex as TokioMutex, Notify};
 use tokio::task::{yield_now, AbortHandle};
 use tokio::time::{interval, sleep, sleep_until, timeout, Instant, MissedTickBehavior};
+
+const WRTC_DL_BULK_QUEUE_CAP: usize = 768;
+const WRTC_DL_PRIO_QUEUE_CAP: usize = 1024;
+const WRTC_DL_MAX_BURST_ITERS: usize = 64;
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_wrtc_warmup_tick(
+    client_modes_dl: &DashMap<String, String>,
+    target_client_id: &str,
+    client_video_ep_dl: &DashSet<String>,
+    srv_mode: WrtcMode,
+    peer_downlink: &WrtcPeer,
+    client_dl_stalled_dl: &DashMap<u16, u64>,
+    client_tag: u16,
+    client_video_warmed_dl: &DashSet<u16>,
+    client_last_video_rx_dl: &DashMap<u16, u64>,
+    uplink_video_stalled: &mut bool,
+    c_info: &ClientTransportInfo,
+) {
+    let client_pref_mode = client_modes_dl
+        .get(target_client_id)
+        .map(|m| m.clone())
+        .unwrap_or_else(|| "auto".to_string());
+    let has_video = client_video_ep_dl.contains(target_client_id);
+    if (srv_mode == WrtcMode::MediaVideo || srv_mode == WrtcMode::Auto)
+        && matches!(client_pref_mode.as_str(), "media_video" | "auto")
+        && has_video
+    {
+        let now_ms = peer_downlink.start_instant.elapsed().as_millis() as u64;
+        let dl_stalled = client_dl_stalled_dl
+            .get(&client_tag)
+            .map(|t| now_ms.saturating_sub(*t) <= 12_000)
+            .unwrap_or(false);
+        let uplink_ever_warmed = client_video_warmed_dl.contains(&client_tag);
+        let uplink_rx_age_ms = client_last_video_rx_dl
+            .get(&client_tag)
+            .map(|t| now_ms.saturating_sub(*t));
+        let uplink_video_ok = uplink_ever_warmed
+            && uplink_rx_age_ms
+                .map(|age| age <= 10_000)
+                .unwrap_or(false);
+        if uplink_ever_warmed {
+            let next_ul_stalled = !uplink_video_ok;
+            if next_ul_stalled != *uplink_video_stalled {
+                *uplink_video_stalled = next_ul_stalled;
+                if *uplink_video_stalled {
+                    warn!(
+                        "[WRTC Server] Uplink VP8 video stalled from client {} ({target_client_id}, age={uplink_rx_age_ms:?} ms) | {}",
+                        c_info.assigned_ip,
+                        peer_downlink.video_diag_summary()
+                    );
+                } else {
+                    info!(
+                        "[WRTC Server] Uplink VP8 video recovered from client {} ({target_client_id}) | {}",
+                        c_info.assigned_ip,
+                        peer_downlink.video_diag_summary()
+                    );
+                }
+            }
+        }
+        let is_warmed = !dl_stalled && uplink_video_ok;
+        if !is_warmed {
+            let video_eps: Vec<String> = client_video_ep_dl
+                .iter()
+                .map(|e| e.key().clone())
+                .collect();
+            if !video_eps.is_empty() {
+                let constraints = ReceiverVideoConstraints::for_endpoints(
+                    &video_eps,
+                    WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
+                );
+                let _ = peer_downlink.send_video_constraints(&constraints).await;
+            }
+            peer_downlink.force_next_keyframe();
+        }
+        let probe_payload = if uplink_video_ok {
+            &VIDEO_WARMUP_ACK_PAYLOAD
+        } else {
+            &VIDEO_WARMUP_PAYLOAD
+        };
+        let probe_count = if dl_stalled { 2 } else { 1 };
+        for _ in 0..probe_count {
+            let seq = c_info.sequence.fetch_add(1, Ordering::Relaxed);
+            if let Ok(enc_buf) = wrap_packet_slice_with_headroom(
+                &c_info.cipher,
+                &c_info.nonce_prefix,
+                seq,
+                probe_payload,
+                VP8_ASTP_PREFIX_LEN,
+            ) {
+                let _ = peer_downlink
+                    .send_video_frame_preallocated(client_tag, enc_buf)
+                    .await;
+            }
+        }
+    }
+}
 
 fn endpoint_to_socket_addr(ep: &str) -> SocketAddr {
     let num = u32::from_str_radix(ep, 16).unwrap_or(0);
@@ -330,9 +427,11 @@ pub async fn run_wrtc_server(
         for &v_ssrc in &session.video_sources {
             room_jingle_video_ssrcs.insert(v_ssrc);
         }
-        let downlink_tasks_by_tag: Arc<DashMap<u16, AbortHandle>> =
+        let downlink_tasks_by_tag: Arc<DashMap<u16, (String, AbortHandle)>> =
             Arc::new(DashMap::new());
-        let downlink_tasks_by_ep: Arc<DashMap<String, AbortHandle>> =
+        let downlink_tasks_by_ep: Arc<DashMap<String, (String, AbortHandle)>> =
+            Arc::new(DashMap::new());
+        let handshake_locks: Arc<DashMap<String, Arc<TokioMutex<()>>>> =
             Arc::new(DashMap::new());
 
         let reg_clone = registry.clone();
@@ -462,14 +561,18 @@ pub async fn run_wrtc_server(
                                         continue;
                                     }
                                     let sub_pkt = clamp_tcp_mss_bytes(sub_pkt, tcp_clamp_mtu);
-                                    if tun_clone_video.send(sub_pkt).await.is_ok() {
-                                        reg_clone_video.record_rx(
-                                            client_info.as_ref(),
-                                            pkt_len,
-                                            "wrtc_video",
-                                        );
-                                    } else {
-                                        break;
+                                    match tun_clone_video.try_send(sub_pkt) {
+                                        Ok(_) => {
+                                            reg_clone_video.record_rx(
+                                                client_info.as_ref(),
+                                                pkt_len,
+                                                "wrtc_video",
+                                            );
+                                        }
+                                        Err(mpsc::error::TrySendError::Full(_)) => {}
+                                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                                            return;
+                                        }
                                     }
                                 }
                             }
@@ -495,12 +598,18 @@ pub async fn run_wrtc_server(
                             } else {
                                 let packet_len = decrypted.len();
                                 let clamped = clamp_tcp_mss_bytes(decrypted, tcp_clamp_mtu);
-                                if tun_clone_video.send(clamped).await.is_ok() {
-                                    reg_clone_video.record_rx(
-                                        client_info.as_ref(),
-                                        packet_len,
-                                        "wrtc_video",
-                                    );
+                                match tun_clone_video.try_send(clamped) {
+                                    Ok(_) => {
+                                        reg_clone_video.record_rx(
+                                            client_info.as_ref(),
+                                            packet_len,
+                                            "wrtc_video",
+                                        );
+                                    }
+                                    Err(mpsc::error::TrySendError::Full(_)) => {}
+                                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                                        return;
+                                    }
                                 }
                             }
                         }
@@ -570,30 +679,47 @@ pub async fn run_wrtc_server(
                                                 any_video_updated = true;
                                             }
                                         }
-                                        if !jingle.sources.is_empty() || !filtered_video_ssrcs.is_empty() {
-                                            let _ = timeout(
-                                                Duration::from_secs(WRTC_SDP_RENEGOTIATE_TIMEOUT_SECS),
-                                                shared_peer.add_remote_ssrcs_with_rtx(
-                                                    &jingle.sources,
-                                                    &filtered_video_ssrcs,
-                                                    &jingle.rtx_pairs,
-                                                ),
-                                            )
-                                            .await;
-                                        }
-                                        if any_video_updated || !client_video_endpoints.is_empty() {
+                                        let video_eps_opt = if any_video_updated || !client_video_endpoints.is_empty() {
                                             let video_eps: Vec<String> = client_video_endpoints
                                                 .iter()
                                                 .map(|e| e.key().clone())
                                                 .collect();
-                                            if !video_eps.is_empty() {
-                                                let constraints = ReceiverVideoConstraints::for_endpoints(
-                                                    &video_eps,
-                                                    WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
-                                                );
-                                                let _ = shared_peer.send_video_constraints(&constraints).await;
-                                                shared_peer.force_next_keyframe();
+                                            if video_eps.is_empty() {
+                                                None
+                                            } else {
+                                                Some(video_eps)
                                             }
+                                        } else {
+                                            None
+                                        };
+                                        if !jingle.sources.is_empty()
+                                            || !filtered_video_ssrcs.is_empty()
+                                            || video_eps_opt.is_some()
+                                        {
+                                            let peer_j = shared_peer.clone();
+                                            let sources_j = jingle.sources;
+                                            let rtx_j = jingle.rtx_pairs;
+                                            tokio::spawn(async move {
+                                                if !sources_j.is_empty() || !filtered_video_ssrcs.is_empty() {
+                                                    let _ = timeout(
+                                                        Duration::from_secs(WRTC_SDP_RENEGOTIATE_TIMEOUT_SECS),
+                                                        peer_j.add_remote_ssrcs_with_rtx(
+                                                            &sources_j,
+                                                            &filtered_video_ssrcs,
+                                                            &rtx_j,
+                                                        ),
+                                                    )
+                                                    .await;
+                                                }
+                                                if let Some(video_eps) = video_eps_opt {
+                                                    let constraints = ReceiverVideoConstraints::for_endpoints(
+                                                        &video_eps,
+                                                        WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
+                                                    );
+                                                    let _ = peer_j.send_video_constraints(&constraints).await;
+                                                    peer_j.force_next_keyframe();
+                                                }
+                                            });
                                         }
                                     }
                                     JingleAction::SourceRemove => {
@@ -621,7 +747,10 @@ pub async fn run_wrtc_server(
                                                 &video_eps,
                                                 WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
                                             );
-                                            let _ = shared_peer.send_video_constraints(&constraints).await;
+                                            let peer_j = shared_peer.clone();
+                                            tokio::spawn(async move {
+                                                let _ = peer_j.send_video_constraints(&constraints).await;
+                                            });
                                         }
                                     }
                                     _ => {}
@@ -647,20 +776,26 @@ pub async fn run_wrtc_server(
                                             &video_eps,
                                             WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
                                         );
-                                        let _ = shared_peer.send_video_constraints(&constraints).await;
-                                        shared_peer.force_next_keyframe();
+                                        let peer_j = shared_peer.clone();
+                                        tokio::spawn(async move {
+                                            let _ = peer_j.send_video_constraints(&constraints).await;
+                                            peer_j.force_next_keyframe();
+                                        });
                                     }
                                 }
                             }
                             InboundXmpp::ExtdiscoServices(fresh_ice) => {
-                                shared_peer.rotate_turn_credentials(&fresh_ice).await;
+                                let peer_rot = shared_peer.clone();
                                 let p2p_list: Vec<Arc<P2pSession>> = p2p_clients
                                     .iter()
                                     .map(|e| e.value().clone())
                                     .collect();
-                                for p2p in p2p_list {
-                                    p2p.rotate_turn_credentials(&fresh_ice).await;
-                                }
+                                tokio::spawn(async move {
+                                    peer_rot.rotate_turn_credentials(&fresh_ice).await;
+                                    for p2p in p2p_list {
+                                        p2p.rotate_turn_credentials(&fresh_ice).await;
+                                    }
+                                });
                             }
                             InboundXmpp::Presence { from, is_unavailable: true, .. } => {
                                 if let Some(occupant_id) = from.split('/').nth(1) {
@@ -672,38 +807,60 @@ pub async fn run_wrtc_server(
                                         last_discover_nonces.remove(occupant_id);
                                         pending_p2p_candidates.remove(occupant_id);
                                         last_p2p_offer_ufrag.remove(occupant_id);
+                                        handshake_locks.remove(occupant_id);
                                         let removed_video_ep = client_video_endpoints.remove(occupant_id).is_some();
-                                        if let Some((_, old_p2p)) = p2p_clients.remove(occupant_id) {
-                                            old_p2p.close().await;
-                                        }
-                                        if removed_video_ep {
-                                            let video_eps: Vec<String> = client_video_endpoints
-                                                .iter()
-                                                .map(|e| e.key().clone())
-                                                .collect();
-                                            let constraints = ReceiverVideoConstraints::for_endpoints(
-                                                &video_eps,
-                                                WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
-                                            );
-                                            let _ = shared_peer.send_video_constraints(&constraints).await;
-                                        }
-                                        if let Some((_, h)) = downlink_tasks_by_ep.remove(occupant_id) {
+                                        let removed_p2p = p2p_clients.remove(occupant_id).map(|(_, p)| p);
+                                        let video_eps_opt = if removed_video_ep {
+                                            Some(
+                                                client_video_endpoints
+                                                    .iter()
+                                                    .map(|e| e.key().clone())
+                                                    .collect::<Vec<String>>(),
+                                            )
+                                        } else {
+                                            None
+                                        };
+                                        if let Some((_, (_, h))) = downlink_tasks_by_ep.remove(occupant_id) {
                                             h.abort();
                                         }
-                                        if let Some((_, dead_client)) = clients_map.remove(occupant_id) {
+                                        let removed_client = if let Some((_, dead_client)) = clients_map.remove(occupant_id) {
                                             info!(
                                                 "[WRTC Server] Occupant {occupant_id} left MUC room. Removing session {} (IP: {}) immediately.",
                                                 dead_client.session_id, dead_client.assigned_ip
                                             );
                                             let old_tag = client_tag_from_ip(&dead_client.assigned_ip);
-                                            if let Some((_, h)) = downlink_tasks_by_tag.remove(&old_tag) {
+                                            if let Some((_, (_, h))) = downlink_tasks_by_tag.remove(&old_tag) {
                                                 h.abort();
                                             }
                                             clients_by_tag.remove(&old_tag);
                                             client_video_warmed_up.remove(&old_tag);
                                             client_last_video_rx_ms.remove(&old_tag);
                                             client_dl_video_stalled.remove(&old_tag);
-                                            reg_clone.remove_client(&dead_client).await;
+                                            Some(dead_client)
+                                        } else {
+                                            None
+                                        };
+                                        if removed_p2p.is_some()
+                                            || video_eps_opt.is_some()
+                                            || removed_client.is_some()
+                                        {
+                                            let peer_p = shared_peer.clone();
+                                            let reg_p = reg_clone.clone();
+                                            tokio::spawn(async move {
+                                                if let Some(old_p2p) = removed_p2p {
+                                                    old_p2p.close().await;
+                                                }
+                                                if let Some(video_eps) = video_eps_opt {
+                                                    let constraints = ReceiverVideoConstraints::for_endpoints(
+                                                        &video_eps,
+                                                        WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
+                                                    );
+                                                    let _ = peer_p.send_video_constraints(&constraints).await;
+                                                }
+                                                if let Some(dead_client) = removed_client {
+                                                    reg_p.remove_client(&dead_client).await;
+                                                }
+                                            });
                                         }
                                     }
                                 }
@@ -750,6 +907,8 @@ pub async fn run_wrtc_server(
                                 && entry.value().1.elapsed() < Duration::from_millis(1500)
                         })
                         .unwrap_or(false);
+                    let mut video_reg_task: Option<(u32, Vec<String>)> = None;
+                    let mut should_force_keyframe = false;
                     if is_dup_discover {
                         trace!(
                             "[WRTC Server] Ignoring duplicate anet_discover from client {from_endpoint} (nonce: {client_nonce}); re-answering beacon only"
@@ -778,27 +937,15 @@ pub async fn run_wrtc_server(
                                 info!(
                                     "[WRTC Server] Registered client video SSRC: {c_v_ssrc} for {from_endpoint} (already_in_jingle={already_in_jingle})"
                                 );
-
-                                // Привязываем видео SSRC клиента к выделенному Recvonly трансиверу
-                                let _ = timeout(
-                                    Duration::from_secs(WRTC_SDP_RENEGOTIATE_TIMEOUT_SECS),
-                                    shared_peer.add_remote_video_ssrc(c_v_ssrc),
-                                )
-                                .await;
-
                                 client_video_endpoints.insert(from_endpoint.clone());
                                 let video_eps: Vec<String> = client_video_endpoints
                                     .iter()
                                     .map(|e| e.key().clone())
                                     .collect();
-                                let constraints = ReceiverVideoConstraints::for_endpoints(
-                                    &video_eps,
-                                    WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
-                                );
-                                let _ = shared_peer.send_video_constraints(&constraints).await;
+                                video_reg_task = Some((c_v_ssrc, video_eps));
                             }
                         }
-                        shared_peer.force_next_keyframe();
+                        should_force_keyframe = true;
                     }
                     let signature = sign_beacon(&signing_key_bytes, &client_nonce, &srv_id);
                     let beacon_msg = ColibriMessage::beacon(
@@ -808,7 +955,25 @@ pub async fn run_wrtc_server(
                         signature,
                         Some(shared_peer.video_ssrc),
                     );
-                    let _ = shared_peer.send(beacon_msg).await;
+                    let peer_disc = shared_peer.clone();
+                    tokio::spawn(async move {
+                        if let Some((c_v_ssrc, video_eps)) = video_reg_task {
+                            let _ = timeout(
+                                Duration::from_secs(WRTC_SDP_RENEGOTIATE_TIMEOUT_SECS),
+                                peer_disc.add_remote_video_ssrc(c_v_ssrc),
+                            )
+                            .await;
+                            let constraints = ReceiverVideoConstraints::for_endpoints(
+                                &video_eps,
+                                WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
+                            );
+                            let _ = peer_disc.send_video_constraints(&constraints).await;
+                        }
+                        if should_force_keyframe {
+                            peer_disc.force_next_keyframe();
+                        }
+                        let _ = peer_disc.send(beacon_msg).await;
+                    });
                 }
                 WrtcMessage::Ping => {
                     if let Some(client_info) = clients_map.get(&from_endpoint) {
@@ -824,7 +989,10 @@ pub async fn run_wrtc_server(
                                 Ordering::Relaxed,
                             );
                             let pong_msg = ColibriMessage::pong(from_endpoint.clone());
-                            let _ = shared_peer.send(pong_msg).await;
+                            let peer_pong = shared_peer.clone();
+                            tokio::spawn(async move {
+                                let _ = peer_pong.send(pong_msg).await;
+                            });
                         } else {
                             warn!(
                                 "[WRTC Server] Ping from {from_endpoint} dropped: session {} already evicted",
@@ -900,7 +1068,10 @@ pub async fn run_wrtc_server(
                                                                 from_endpoint.clone(),
                                                                 b64,
                                                             );
-                                                            let _ = shared_peer.send(msg).await;
+                                                            let peer_icmp = shared_peer.clone();
+                                                            tokio::spawn(async move {
+                                                                let _ = peer_icmp.send(msg).await;
+                                                            });
                                                         }
                                                     } else {
                                                         let packet_len = pkt.len();
@@ -931,7 +1102,10 @@ pub async fn run_wrtc_server(
                                                         from_endpoint.clone(),
                                                         b64,
                                                     );
-                                                    let _ = shared_peer.send(msg).await;
+                                                    let peer_icmp = shared_peer.clone();
+                                                    tokio::spawn(async move {
+                                                        let _ = peer_icmp.send(msg).await;
+                                                    });
                                                 }
                                             } else {
                                                 let packet_len = packet.len();
@@ -961,584 +1135,776 @@ pub async fn run_wrtc_server(
                             }
 
                             if !client_found {
-                                let client_addr = endpoint_to_socket_addr(&from_endpoint);
-                                let hs_res = timeout(
-                                    Duration::from_secs(WRTC_HANDSHAKE_PROCESS_TIMEOUT_SECS),
-                                    auth_clone.process_handshake_packet(Bytes::from(raw_bytes), client_addr, "wrtc"),
-                                )
-                                .await;
-                                match hs_res {
-                                    Ok(Ok((response, result))) => {
-                                        // 1. Сначала финализируем и регистрируем клиента, чтобы быть готовыми к приему трафика
-                                        if let Some((client_info, _)) = result {
-                                            let assigned_ip = client_info.assigned_ip.clone();
-                                            info!(
-                                                "[WRTC Server] Client {from_endpoint} authenticated! Assigned IP: {assigned_ip}"
-                                            );
+                                let ep_hs = from_endpoint.clone();
+                                let ep_lock = handshake_locks
+                                    .entry(ep_hs.clone())
+                                    .or_insert_with(|| Arc::new(TokioMutex::new(())))
+                                    .value()
+                                    .clone();
+                                let auth_hs = auth_clone.clone();
+                                let reg_hs = reg_clone.clone();
+                                let tun_hs = tun_clone.clone();
+                                let peer_hs = shared_peer.clone();
+                                let clients_map_hs = clients_map.clone();
+                                let clients_by_tag_hs = clients_by_tag.clone();
+                                let downlink_tasks_by_tag_hs = downlink_tasks_by_tag.clone();
+                                let downlink_tasks_by_ep_hs = downlink_tasks_by_ep.clone();
+                                let client_video_warmed_hs = client_video_warmed_up.clone();
+                                let client_last_video_rx_hs = client_last_video_rx_ms.clone();
+                                let client_dl_stalled_hs = client_dl_video_stalled.clone();
+                                let p2p_clients_hs = p2p_clients.clone();
+                                let pending_p2p_hs = pending_p2p_candidates.clone();
+                                let last_ufrag_hs = last_p2p_offer_ufrag.clone();
+                                let client_modes_hs = client_modes.clone();
+                                let client_video_ep_hs = client_video_endpoints.clone();
+                                let cfg_hs = config.clone();
+                                let padding_step_hs = padding_step;
 
-                                            // 1. Если этот же MUC occupant (from_endpoint) переаутентифицировался, очищаем его старую сессию
-                                            if let Some((_, h)) = downlink_tasks_by_ep.remove(&from_endpoint) {
-                                                h.abort();
-                                            }
-                                            if let Some((_, old_ep_client)) = clients_map.remove(&from_endpoint) {
-                                                if old_ep_client.session_id != client_info.session_id {
-                                                    let old_tag = client_tag_from_ip(&old_ep_client.assigned_ip);
-                                                    if let Some((_, h)) = downlink_tasks_by_tag.remove(&old_tag) {
-                                                        h.abort();
-                                                    }
-                                                    clients_by_tag.remove(&old_tag);
-                                                    client_video_warmed_up.remove(&old_tag);
-                                                    client_last_video_rx_ms.remove(&old_tag);
-                                                    client_dl_video_stalled.remove(&old_tag);
-                                                    reg_clone.remove_client(&old_ep_client).await;
-                                                }
-                                            }
+                                tokio::spawn(async move {
+                                    let _hs_guard = ep_lock.lock().await;
 
-                                            // 2. Очищаем из локальных таблиц WRTC мёртвые сессии этого fingerprint,
-                                            // которые уже были удалены из ClientRegistry (например, по таймауту неактивности в Phase 1),
-                                            // не затрагивая живые параллельные сессии.
-                                            let stale_eps: Vec<(String, Arc<ClientTransportInfo>)> = clients_map
-                                                .iter()
-                                                .filter(|entry| {
-                                                    entry.value().fingerprint == client_info.fingerprint
-                                                        && entry.value().session_id != client_info.session_id
-                                                        && !reg_clone.is_session_active(&entry.value().session_id)
-                                                })
-                                                .map(|entry| (entry.key().clone(), entry.value().clone()))
-                                                .collect();
-                                            for (ep, stale) in stale_eps {
-                                                let old_tag = client_tag_from_ip(&stale.assigned_ip);
-                                                if let Some((_, h)) = downlink_tasks_by_tag.remove(&old_tag) {
-                                                    h.abort();
-                                                }
-                                                if let Some((_, h)) = downlink_tasks_by_ep.remove(&ep) {
-                                                    h.abort();
-                                                }
-                                                clients_by_tag.remove(&old_tag);
-                                                client_video_warmed_up.remove(&old_tag);
-                                                client_last_video_rx_ms.remove(&old_tag);
-                                                client_dl_video_stalled.remove(&old_tag);
-                                                clients_map.remove(&ep);
-                                                pending_p2p_candidates.remove(&ep);
-                                                last_p2p_offer_ufrag.remove(&ep);
-                                                if let Some((_, old_p2p)) = p2p_clients.remove(&ep) {
-                                                    old_p2p.close().await;
-                                                }
-                                            }
-
-                                            let client_tag = client_tag_from_ip(&assigned_ip);
-                                            if let Some((_, old_h)) = downlink_tasks_by_tag.remove(&client_tag) {
-                                                old_h.abort();
-                                            }
-                                            client_video_warmed_up.remove(&client_tag);
-                                            client_last_video_rx_ms.remove(&client_tag);
-                                            client_dl_video_stalled.remove(&client_tag);
-                                            clients_by_tag.insert(client_tag, client_info.clone());
-                                            shared_peer.force_next_keyframe();
-
-                                            let (tx_router, mut rx_router) =
-                                                mpsc::channel::<Bytes>(WRTC_COLIBRI_CHANNEL_CAPACITY);
-                                            reg_clone.finalize_client(&assigned_ip, tx_router);
-                                            clients_map
-                                                .insert(from_endpoint.clone(), client_info.clone());
-
-                                            let target_client_id = from_endpoint.clone();
-                                            let c_info = client_info.clone();
-                                            let peer_downlink = shared_peer.clone();
-                                            let p2p_clients_dl = p2p_clients.clone();
-                                            let srv_mode = server_mode;
-                                            let client_modes_dl = client_modes.clone();
-                                            let client_video_ep_dl = client_video_endpoints.clone();
-                                            let client_video_warmed_dl = client_video_warmed_up.clone();
-                                            let client_last_video_rx_dl = client_last_video_rx_ms.clone();
-                                            let client_dl_stalled_dl = client_dl_video_stalled.clone();
-                                            let min_tun_mtu = config.wrtc.min_tun_mtu.clamp(576, 1500);
-                                            let cfg_max_video_batch_bytes = config.wrtc.max_video_batch_bytes.clamp(400, 1400);
-                                            let video_batch_max_packets = config.wrtc.video_batch_max_packets.clamp(1, 64);
-                                            let ws_batcher_max_bytes = config.wrtc.ws_batcher_max_bytes.clamp(512, 65536);
-                                            let ws_batcher_max_delay_ms = config.wrtc.ws_batcher_max_delay_ms.clamp(1, 50);
-                                            let video_tun_mtu = config
-                                                .network
-                                                .mtu
-                                                .saturating_sub(config.wrtc.video_mtu_overhead)
-                                                .min((cfg_max_video_batch_bytes + 30) as u16)
-                                                .max(min_tun_mtu)
-                                                as usize;
-                                            let ws_tun_mtu = (config.network.mtu as usize).max(min_tun_mtu as usize);
-                                            let max_single_video_pkt_bytes = video_tun_mtu;
-                                            let max_video_batch_bytes = video_tun_mtu
-                                                .saturating_sub(30)
-                                                .min(cfg_max_video_batch_bytes);
-                                            let downlink_pacing_ns_per_byte =
-                                                config.wrtc.downlink_pacing_ns_per_byte;
-                                            let dl_pacing_horizon =
-                                                Duration::from_nanos(config.wrtc.pacing_horizon_ns);
-
-                                            let downlink_handle = tokio::spawn(async move {
-                                                let mut batcher = PacketBatcher::new(
-                                                    ws_batcher_max_bytes,
-                                                    ws_batcher_max_delay_ms,
-                                                );
-                                                let mut batch_interval = interval(
-                                                    Duration::from_millis(ws_batcher_max_delay_ms),
-                                                );
-                                                batch_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
-                                                let mut warmup_probe_interval = interval(
-                                                    Duration::from_secs(1),
-                                                );
-                                                warmup_probe_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-                                                let mut batch_buf = BytesMut::with_capacity(MAX_PACKET_SIZE);
-                                                let mut pending_packet: Option<Bytes> = None;
-                                                let mut dl_pacing_next_at = Instant::now();
-                                                let mut uplink_video_stalled = false;
-
-                                                if (srv_mode == WrtcMode::MediaVideo
-                                                    || srv_mode == WrtcMode::Auto)
-                                                    && client_video_ep_dl.contains(&target_client_id)
-                                                {
-                                                    peer_downlink.force_next_keyframe();
-                                                    let initial_payload = if client_video_warmed_dl.contains(&client_tag) {
-                                                        &VIDEO_WARMUP_ACK_PAYLOAD
-                                                    } else {
-                                                        &VIDEO_WARMUP_PAYLOAD
-                                                    };
-                                                    for _ in 0..3 {
-                                                        let seq = c_info.sequence.fetch_add(1, Ordering::Relaxed);
-                                                        if let Ok(enc_buf) = wrap_packet_slice_with_headroom(
-                                                            &c_info.cipher,
-                                                            &c_info.nonce_prefix,
-                                                            seq,
-                                                            initial_payload,
-                                                            VP8_ASTP_PREFIX_LEN,
-                                                        ) {
-                                                            let _ = peer_downlink
-                                                                .send_video_frame_preallocated(client_tag, enc_buf)
-                                                                .await;
+                                    if let Some(existing) = clients_map_hs.get(&ep_hs) {
+                                        if reg_hs.get_by_session(&existing.session_id).is_some() {
+                                            if let Ok(packet) = unwrap_packet_bytes(
+                                                &existing.cipher,
+                                                Bytes::from(raw_bytes.clone()),
+                                            ) {
+                                                if packet.first() == Some(&VIDEO_BATCH_MARKER) {
+                                                    for pkt in unpack_batch(&packet[1..]) {
+                                                        if pkt.len() < WRTC_MIN_IP_PACKET_LEN {
+                                                            continue;
+                                                        }
+                                                        if let Some(reply) = handle_in_tunnel_icmp_probe(&pkt) {
+                                                            let seq = existing.sequence.fetch_add(1, Ordering::Relaxed);
+                                                            if let Ok(enc_reply) = wrap_packet_slice(
+                                                                &existing.cipher,
+                                                                &existing.nonce_prefix,
+                                                                seq,
+                                                                &reply,
+                                                                0,
+                                                            ) {
+                                                                let b64 = BASE64_STANDARD.encode(&enc_reply);
+                                                                let msg = ColibriMessage::astp(ep_hs.clone(), b64);
+                                                                let _ = peer_hs.send(msg).await;
+                                                            }
+                                                        } else {
+                                                            let packet_len = pkt.len();
+                                                            let clamped = clamp_tcp_mss_bytes(pkt, tcp_clamp_mtu);
+                                                            if tun_hs.try_send(clamped).is_ok() {
+                                                                reg_hs.record_rx(&existing, packet_len, "wrtc");
+                                                            }
                                                         }
                                                     }
+                                                } else if let Some(reply) = handle_in_tunnel_icmp_probe(&packet) {
+                                                    let seq = existing.sequence.fetch_add(1, Ordering::Relaxed);
+                                                    if let Ok(enc_reply) = wrap_packet_slice(
+                                                        &existing.cipher,
+                                                        &existing.nonce_prefix,
+                                                        seq,
+                                                        &reply,
+                                                        0,
+                                                    ) {
+                                                        let b64 = BASE64_STANDARD.encode(&enc_reply);
+                                                        let msg = ColibriMessage::astp(ep_hs.clone(), b64);
+                                                        let _ = peer_hs.send(msg).await;
+                                                    }
+                                                } else if packet.len() >= WRTC_MIN_IP_PACKET_LEN {
+                                                    let packet_len = packet.len();
+                                                    let clamped = clamp_tcp_mss_bytes(packet, tcp_clamp_mtu);
+                                                    if tun_hs.try_send(clamped).is_ok() {
+                                                        reg_hs.record_rx(&existing, packet_len, "wrtc");
+                                                    }
+                                                }
+                                                return;
+                                            }
+                                        }
+                                    }
+
+                                    let client_addr = endpoint_to_socket_addr(&ep_hs);
+                                    let hs_res = timeout(
+                                        Duration::from_secs(WRTC_HANDSHAKE_PROCESS_TIMEOUT_SECS),
+                                        auth_hs.process_handshake_packet(Bytes::from(raw_bytes), client_addr, "wrtc"),
+                                    )
+                                    .await;
+                                    match hs_res {
+                                        Ok(Ok((response, result))) => {
+                                            // 1. Сначала финализируем и регистрируем клиента, чтобы быть готовыми к приему трафика
+                                            if let Some((client_info, _)) = result {
+                                                let assigned_ip = client_info.assigned_ip.clone();
+                                                info!(
+                                                    "[WRTC Server] Client {ep_hs} authenticated! Assigned IP: {assigned_ip}"
+                                                );
+
+                                                // 1. Если этот же MUC occupant (ep_hs) переаутентифицировался, очищаем его старую сессию
+                                                if let Some((_, (_, h))) = downlink_tasks_by_ep_hs.remove(&ep_hs) {
+                                                    h.abort();
+                                                }
+                                                if let Some((_, old_ep_client)) = clients_map_hs.remove(&ep_hs) {
+                                                    if old_ep_client.session_id != client_info.session_id {
+                                                        let old_tag = client_tag_from_ip(&old_ep_client.assigned_ip);
+                                                        if let Some((_, (_, h))) = downlink_tasks_by_tag_hs.remove(&old_tag) {
+                                                            h.abort();
+                                                        }
+                                                        clients_by_tag_hs.remove(&old_tag);
+                                                        client_video_warmed_hs.remove(&old_tag);
+                                                        client_last_video_rx_hs.remove(&old_tag);
+                                                        client_dl_stalled_hs.remove(&old_tag);
+                                                        reg_hs.remove_client(&old_ep_client).await;
+                                                    }
                                                 }
 
-                                                loop {
-                                                    tokio::select! {
-                                                        biased;
-                                                        packet_opt = rx_router.recv() => {
-                                                            let Some(mut packet) = packet_opt else { break; };
+                                                // 2. Очищаем из локальных таблиц WRTC мёртвые сессии этого fingerprint,
+                                                // которые уже были удалены из ClientRegistry (например, по таймауту неактивности в Phase 1),
+                                                // не затрагивая живые параллельные сессии.
+                                                let stale_eps: Vec<(String, Arc<ClientTransportInfo>)> = clients_map_hs
+                                                    .iter()
+                                                    .filter(|entry| {
+                                                        entry.value().fingerprint == client_info.fingerprint
+                                                            && entry.value().session_id != client_info.session_id
+                                                            && !reg_hs.is_session_active(&entry.value().session_id)
+                                                    })
+                                                    .map(|entry| (entry.key().clone(), entry.value().clone()))
+                                                    .collect();
+                                                for (ep, stale) in stale_eps {
+                                                    let old_tag = client_tag_from_ip(&stale.assigned_ip);
+                                                    if let Some((_, (_, h))) = downlink_tasks_by_tag_hs.remove(&old_tag) {
+                                                        h.abort();
+                                                    }
+                                                    if let Some((_, (_, h))) = downlink_tasks_by_ep_hs.remove(&ep) {
+                                                        h.abort();
+                                                    }
+                                                    clients_by_tag_hs.remove(&old_tag);
+                                                    client_video_warmed_hs.remove(&old_tag);
+                                                    client_last_video_rx_hs.remove(&old_tag);
+                                                    client_dl_stalled_hs.remove(&old_tag);
+                                                    clients_map_hs.remove(&ep);
+                                                    pending_p2p_hs.remove(&ep);
+                                                    last_ufrag_hs.remove(&ep);
+                                                    if let Some((_, old_p2p)) = p2p_clients_hs.remove(&ep) {
+                                                        old_p2p.close().await;
+                                                    }
+                                                }
 
-                                                            let is_p2p_pref = client_modes_dl
-                                                                .get(&target_client_id)
-                                                                .map(|m| m.as_str() == "p2p_direct")
-                                                                .unwrap_or(false);
-                                                            let is_video_or_auto_pref = client_modes_dl
-                                                                .get(&target_client_id)
-                                                                .map(|m| matches!(m.as_str(), "media_video" | "auto"))
-                                                                .unwrap_or(true);
-                                                            let has_video = client_video_ep_dl.contains(&target_client_id);
-                                                            let has_text_fallback = peer_downlink.has_ws.load(Ordering::Relaxed)
-                                                                || peer_downlink.dc_is_open.load(Ordering::Relaxed);
-                                                            let now_ms = peer_downlink.start_instant.elapsed().as_millis() as u64;
-                                                            let dl_stalled = has_text_fallback
-                                                                && client_dl_stalled_dl
-                                                                    .get(&client_tag)
-                                                                    .map(|t| now_ms.saturating_sub(*t) <= 12_000)
-                                                                    .unwrap_or(false);
-                                                            let video_warmed_up = !dl_stalled
-                                                                && client_video_warmed_dl.contains(&client_tag)
-                                                                && client_last_video_rx_dl
-                                                                    .get(&client_tag)
-                                                                    .map(|t| now_ms.saturating_sub(*t) <= 10_000)
-                                                                    .unwrap_or(false);
+                                                let client_tag = client_tag_from_ip(&assigned_ip);
+                                                if let Some((_, (_, old_h))) = downlink_tasks_by_tag_hs.remove(&client_tag) {
+                                                    old_h.abort();
+                                                }
+                                                client_video_warmed_hs.remove(&client_tag);
+                                                client_last_video_rx_hs.remove(&client_tag);
+                                                client_dl_stalled_hs.remove(&client_tag);
+                                                clients_by_tag_hs.insert(client_tag, client_info.clone());
+                                                peer_hs.force_next_keyframe();
 
-                                                            let p2p_session = if is_p2p_pref {
-                                                                p2p_clients_dl
-                                                                    .get(&target_client_id)
-                                                                    .and_then(|entry| {
-                                                                        if entry.is_ready() {
-                                                                            Some(entry.value().clone())
-                                                                        } else {
-                                                                            None
-                                                                        }
-                                                                    })
-                                                            } else {
-                                                                None
-                                                            };
-                                                            let p2p_active = p2p_session.is_some();
+                                                let (tx_router, mut rx_router) =
+                                                    mpsc::channel::<Bytes>(WRTC_COLIBRI_CHANNEL_CAPACITY);
+                                                reg_hs.finalize_client(&assigned_ip, tx_router);
+                                                clients_map_hs
+                                                    .insert(ep_hs.clone(), client_info.clone());
 
-                                                            let client_uses_video = !p2p_active
-                                                                && !dl_stalled
-                                                                && (srv_mode == WrtcMode::MediaVideo
-                                                                    || srv_mode == WrtcMode::Auto)
-                                                                && is_video_or_auto_pref
-                                                                && has_video;
-                                                            let dl_tcp_clamp_mtu = if client_uses_video || p2p_active || dl_stalled {
-                                                                video_tun_mtu
-                                                            } else {
-                                                                ws_tun_mtu
-                                                            };
+                                                let target_client_id = ep_hs.clone();
+                                                let c_info = client_info.clone();
+                                                let session_id_dl = client_info.session_id.clone();
+                                                let peer_downlink = peer_hs.clone();
+                                                let p2p_clients_dl = p2p_clients_hs.clone();
+                                                let srv_mode = server_mode;
+                                                let client_modes_dl = client_modes_hs.clone();
+                                                let client_video_ep_dl = client_video_ep_hs.clone();
+                                                let client_video_warmed_dl = client_video_warmed_hs.clone();
+                                                let client_last_video_rx_dl = client_last_video_rx_hs.clone();
+                                                let client_dl_stalled_dl = client_dl_stalled_hs.clone();
+                                                let clients_map_dl = clients_map_hs.clone();
+                                                let clients_by_tag_dl = clients_by_tag_hs.clone();
+                                                let downlink_tasks_ep_dl = downlink_tasks_by_ep_hs.clone();
+                                                let downlink_tasks_tag_dl = downlink_tasks_by_tag_hs.clone();
+                                                let min_tun_mtu = cfg_hs.wrtc.min_tun_mtu.clamp(576, 1500);
+                                                let cfg_max_video_batch_bytes = cfg_hs.wrtc.max_video_batch_bytes.clamp(400, 1400);
+                                                let video_batch_max_packets = cfg_hs.wrtc.video_batch_max_packets.clamp(1, 64);
+                                                let ws_batcher_max_bytes = cfg_hs.wrtc.ws_batcher_max_bytes.clamp(512, 65536);
+                                                let ws_batcher_max_delay_ms = cfg_hs.wrtc.ws_batcher_max_delay_ms.clamp(1, 50);
+                                                let video_tun_mtu = cfg_hs
+                                                    .network
+                                                    .mtu
+                                                    .saturating_sub(cfg_hs.wrtc.video_mtu_overhead)
+                                                    .min((cfg_max_video_batch_bytes + 30) as u16)
+                                                    .max(min_tun_mtu)
+                                                    as usize;
+                                                let ws_tun_mtu = (cfg_hs.network.mtu as usize).max(min_tun_mtu as usize);
+                                                let max_single_video_pkt_bytes = video_tun_mtu;
+                                                let max_video_batch_bytes = video_tun_mtu
+                                                    .saturating_sub(30)
+                                                    .min(cfg_max_video_batch_bytes);
+                                                let downlink_pacing_ns_per_byte =
+                                                    cfg_hs.wrtc.downlink_pacing_ns_per_byte;
+                                                let dl_pacing_horizon =
+                                                    Duration::from_nanos(cfg_hs.wrtc.pacing_horizon_ns);
 
+                                                let downlink_handle = tokio::spawn(async move {
+                                                    let mut batcher = PacketBatcher::new(
+                                                        ws_batcher_max_bytes,
+                                                        ws_batcher_max_delay_ms,
+                                                    );
+                                                    let mut batch_interval = interval(
+                                                        Duration::from_millis(ws_batcher_max_delay_ms),
+                                                    );
+                                                    batch_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                                                    let mut warmup_probe_interval = interval(
+                                                        Duration::from_secs(1),
+                                                    );
+                                                    warmup_probe_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+                                                    let mut batch_buf = BytesMut::with_capacity(MAX_PACKET_SIZE);
+                                                    let mut prio_q: VecDeque<Bytes> = VecDeque::with_capacity(128);
+                                                    let mut bulk_q: VecDeque<Bytes> = VecDeque::with_capacity(WRTC_DL_BULK_QUEUE_CAP);
+                                                    let mut dl_pacing_next_at = Instant::now();
+                                                    let mut uplink_video_stalled = false;
+                                                    let mut router_closed = false;
+
+                                                    if (srv_mode == WrtcMode::MediaVideo
+                                                        || srv_mode == WrtcMode::Auto)
+                                                        && client_video_ep_dl.contains(&target_client_id)
+                                                    {
+                                                        peer_downlink.force_next_keyframe();
+                                                        let initial_payload = if client_video_warmed_dl.contains(&client_tag) {
+                                                            &VIDEO_WARMUP_ACK_PAYLOAD
+                                                        } else {
+                                                            &VIDEO_WARMUP_PAYLOAD
+                                                        };
+                                                        for _ in 0..3 {
+                                                            let seq = c_info.sequence.fetch_add(1, Ordering::Relaxed);
+                                                            if let Ok(enc_buf) = wrap_packet_slice_with_headroom(
+                                                                &c_info.cipher,
+                                                                &c_info.nonce_prefix,
+                                                                seq,
+                                                                initial_payload,
+                                                                VP8_ASTP_PREFIX_LEN,
+                                                            ) {
+                                                                let _ = peer_downlink
+                                                                    .send_video_frame_preallocated(client_tag, enc_buf)
+                                                                    .await;
+                                                            }
+                                                        }
+                                                    }
+
+                                                    loop {
+                                                        if !router_closed {
                                                             loop {
-                                                                if packet.len() >= WRTC_MIN_IP_PACKET_LEN {
-                                                                    packet = clamp_tcp_mss_bytes(
-                                                                        packet,
-                                                                        dl_tcp_clamp_mtu,
-                                                                    );
-
-                                                                    if client_uses_video && packet.len() <= max_single_video_pkt_bytes {
-                                                                        if video_warmed_up && packet.len() + 3 < max_video_batch_bytes {
-                                                                            batch_buf.clear();
-                                                                            batch_buf.put_u8(VIDEO_BATCH_MARKER);
-                                                                            batch_buf.put_u16(packet.len() as u16);
-                                                                            batch_buf.extend_from_slice(&packet);
-                                                                            let mut count = 1usize;
-
-                                                                            while count < video_batch_max_packets {
-                                                                                let next_p = if let Some(p) = pending_packet.take() {
-                                                                                    p
-                                                                                } else if let Ok(p) = rx_router.try_recv() {
-                                                                                    p
-                                                                                } else {
-                                                                                    break;
-                                                                                };
-                                                                                if next_p.len() < WRTC_MIN_IP_PACKET_LEN {
-                                                                                    continue;
-                                                                                };
-                                                                                let next_p = clamp_tcp_mss_bytes(
-                                                                                    next_p,
-                                                                                    dl_tcp_clamp_mtu,
-                                                                                );
-                                                                                if batch_buf.len() + 2 + next_p.len() <= max_video_batch_bytes {
-                                                                                    batch_buf.put_u16(next_p.len() as u16);
-                                                                                    batch_buf.extend_from_slice(&next_p);
-                                                                                    count += 1;
-                                                                                } else {
-                                                                                    pending_packet = Some(next_p);
-                                                                                    break;
-                                                                                }
-                                                                            }
-
-                                                                            let seq = c_info.sequence.fetch_add(1, Ordering::Relaxed);
-                                                                            let payload_slice = if count == 1 {
-                                                                                &batch_buf[3..]
-                                                                            } else {
-                                                                                &batch_buf[..]
-                                                                            };
-                                                                            if let Ok(enc_buf) = wrap_packet_slice_with_headroom(
-                                                                                &c_info.cipher,
-                                                                                &c_info.nonce_prefix,
-                                                                                seq,
-                                                                                payload_slice,
-                                                                                VP8_ASTP_PREFIX_LEN,
-                                                                            ) {
-                                                                                if downlink_pacing_ns_per_byte > 0 {
-                                                                                    let frame_wire_bytes = enc_buf.len() as u64;
-                                                                                    let pace_now = Instant::now();
-                                                                                    let pace_start = dl_pacing_next_at.max(pace_now);
-                                                                                    let pace_sched = pace_start
-                                                                                        + Duration::from_nanos(
-                                                                                            frame_wire_bytes
-                                                                                                .saturating_mul(downlink_pacing_ns_per_byte),
-                                                                                        );
-                                                                                    if pace_sched.saturating_duration_since(pace_now)
-                                                                                        > dl_pacing_horizon
-                                                                                    {
-                                                                                        sleep_until(pace_sched).await;
-                                                                                    }
-                                                                                    dl_pacing_next_at = pace_sched;
-                                                                                }
-
-                                                                                let _ = peer_downlink
-                                                                                    .send_video_frame_preallocated(client_tag, enc_buf)
-                                                                                    .await;
-                                                                            }
-                                                                        } else {
-                                                                            // Одиночный пакет без stealth-паддинга в едином преаллоцированном буфере VP8+ASTP
-                                                                            let is_prio_pkt = is_priority_ip_packet(&packet);
-                                                                            let seq = c_info.sequence.fetch_add(1, Ordering::Relaxed);
-                                                                            if let Ok(enc_buf) = wrap_packet_slice_with_headroom(
-                                                                                &c_info.cipher,
-                                                                                &c_info.nonce_prefix,
-                                                                                seq,
-                                                                                &packet,
-                                                                                VP8_ASTP_PREFIX_LEN,
-                                                                            ) {
-                                                                                if downlink_pacing_ns_per_byte > 0 {
-                                                                                    let frame_wire_bytes = enc_buf.len() as u64;
-                                                                                    let pace_now = Instant::now();
-                                                                                    let pace_start = dl_pacing_next_at.max(pace_now);
-                                                                                    let pace_sched = pace_start
-                                                                                        + Duration::from_nanos(
-                                                                                            frame_wire_bytes
-                                                                                                .saturating_mul(downlink_pacing_ns_per_byte),
-                                                                                        );
-                                                                                    if pace_sched.saturating_duration_since(pace_now)
-                                                                                        > dl_pacing_horizon
-                                                                                    {
-                                                                                        sleep_until(pace_sched).await;
-                                                                                    }
-                                                                                    dl_pacing_next_at = pace_sched;
-                                                                                }
-
-                                                                                if let Ok(frozen) = peer_downlink
-                                                                                    .send_video_frame_preallocated(client_tag, enc_buf)
-                                                                                    .await
-                                                                                {
-                                                                                    if !video_warmed_up
-                                                                                        && (peer_downlink.has_ws.load(Ordering::Relaxed)
-                                                                                            || peer_downlink.dc_is_open.load(Ordering::Relaxed))
-                                                                                    {
-                                                                                        // До прогрева видео дублируем ASTP-срез в WS/DC батчер без копирования
-                                                                                        let astp_slice = frozen.slice(VP8_ASTP_PREFIX_LEN..);
-                                                                                        if is_prio_pkt {
-                                                                                            batcher.push_priority(astp_slice);
-                                                                                        } else {
-                                                                                            batcher.push_bulk(astp_slice);
-                                                                                        }
-                                                                                        if batcher.should_flush() {
-                                                                                            let _ = flush_wrtc_batcher(
-                                                                                                &mut batcher,
-                                                                                                &peer_downlink,
-                                                                                                &target_client_id,
-                                                                                                false,
-                                                                                            )
-                                                                                            .await;
-                                                                                        }
-                                                                                    }
-                                                                                }
-                                                                            }
+                                                                match rx_router.try_recv() {
+                                                                    Ok(p) => {
+                                                                        if p.len() < WRTC_MIN_IP_PACKET_LEN {
+                                                                            continue;
                                                                         }
-                                                                    } else {
-                                                                        if p2p_active && packet.len() + 3 < max_video_batch_bytes {
-                                                                            batch_buf.clear();
-                                                                            batch_buf.put_u8(VIDEO_BATCH_MARKER);
-                                                                            batch_buf.put_u16(packet.len() as u16);
-                                                                            batch_buf.extend_from_slice(&packet);
-                                                                            let mut count = 1usize;
-
-                                                                            while count < video_batch_max_packets {
-                                                                                let next_p = if let Some(p) = pending_packet.take() {
-                                                                                    p
-                                                                                } else if let Ok(p) = rx_router.try_recv() {
-                                                                                    p
-                                                                                } else {
-                                                                                    break;
-                                                                                };
-                                                                                if next_p.len() < WRTC_MIN_IP_PACKET_LEN {
-                                                                                    continue;
-                                                                                }
-                                                                                if batch_buf.len() + 2 + next_p.len() <= max_video_batch_bytes {
-                                                                                    batch_buf.put_u16(next_p.len() as u16);
-                                                                                    batch_buf.extend_from_slice(&next_p);
-                                                                                    count += 1;
-                                                                                } else {
-                                                                                    pending_packet = Some(next_p);
-                                                                                    break;
-                                                                                }
+                                                                        if is_priority_ip_packet(&p) {
+                                                                            if prio_q.len() < WRTC_DL_PRIO_QUEUE_CAP {
+                                                                                prio_q.push_back(p);
                                                                             }
-
-                                                                            let seq = c_info.sequence.fetch_add(1, Ordering::Relaxed);
-                                                                            let payload_slice = if count == 1 {
-                                                                                &batch_buf[3..]
-                                                                            } else {
-                                                                                &batch_buf[..]
-                                                                            };
-                                                                            let is_prio_pkt = count == 1
-                                                                                && is_priority_ip_packet(payload_slice);
-                                                                            if let Ok(enc_bytes) = wrap_packet_slice(
-                                                                                &c_info.cipher,
-                                                                                &c_info.nonce_prefix,
-                                                                                seq,
-                                                                                payload_slice,
-                                                                                0,
-                                                                            ) {
-                                                                                let mut sent_p2p = false;
-                                                                                if let Some(ref p2p_entry) = p2p_session {
-                                                                                    if p2p_entry.send_packet(&enc_bytes).await.is_ok() {
-                                                                                        sent_p2p = true;
-                                                                                    }
-                                                                                }
-                                                                                if !sent_p2p {
-                                                                                    if is_prio_pkt {
-                                                                                        batcher.push_priority(enc_bytes);
-                                                                                    } else {
-                                                                                        batcher.push_bulk(enc_bytes);
-                                                                                    }
-                                                                                    if batcher.should_flush() {
-                                                                                        let _ = flush_wrtc_batcher(
-                                                                                            &mut batcher,
-                                                                                            &peer_downlink,
-                                                                                            &target_client_id,
-                                                                                            false,
-                                                                                        )
-                                                                                        .await;
-                                                                                    }
-                                                                                }
-                                                                            }
-                                                                        } else {
-                                                                            let pkt_len = packet.len();
-                                                                            let is_prio_pkt = is_priority_ip_packet(&packet);
-                                                                            let seq = c_info
-                                                                                .sequence
-                                                                                .fetch_add(1, Ordering::Relaxed);
-                                                                            let effective_pad = if p2p_active || client_uses_video || dl_stalled { anet_common::padding_utils::PaddingSpec::Disabled } else { padding_step };
-                                                                            if let Ok(encrypted) = wrap_packet_padded(
-                                                                                &c_info.cipher,
-                                                                                &c_info.nonce_prefix,
-                                                                                seq,
-                                                                                packet,
-                                                                                effective_pad,
-                                                                            ) {
-                                                                                let enc_bytes = Bytes::from(encrypted);
-                                                                                let mut sent = false;
-
-                                                                                // 1. Приоритет №1: Прямой P2P DataChannel с клиентом (для p2p_direct и auto)
-                                                                                if let Some(ref p2p_entry) = p2p_session {
-                                                                                    if pkt_len <= max_single_video_pkt_bytes && p2p_entry.send_packet(&enc_bytes).await.is_ok() {
-                                                                                        sent = true;
-                                                                                    }
-                                                                                }
-
-                                                                                // 2. Если P2P и Video не сработали (или пакет > server_tun_mtu / клиент в WS режиме), шлем через батчер (Colibri-WS/DC)
-                                                                                if !sent {
-                                                                                    if is_prio_pkt {
-                                                                                        batcher.push_priority(enc_bytes);
-                                                                                    } else {
-                                                                                        batcher.push_bulk(enc_bytes);
-                                                                                    }
-                                                                                    if batcher.should_flush() {
-                                                                                        let _ = flush_wrtc_batcher(
-                                                                                            &mut batcher,
-                                                                                            &peer_downlink,
-                                                                                            &target_client_id,
-                                                                                            false,
-                                                                                        )
-                                                                                        .await;
-                                                                                    }
-                                                                                }
-                                                                            }
+                                                                        } else if bulk_q.len() < WRTC_DL_BULK_QUEUE_CAP {
+                                                                            bulk_q.push_back(p);
                                                                         }
                                                                     }
-                                                                }
-
-                                                                if let Some(next_p) = pending_packet.take() {
-                                                                    packet = next_p;
-                                                                } else if let Ok(next_p) = rx_router.try_recv() {
-                                                                    packet = next_p;
-                                                                } else {
-                                                                    break;
+                                                                    Err(mpsc::error::TryRecvError::Empty) => break,
+                                                                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                                                                        router_closed = true;
+                                                                        break;
+                                                                    }
                                                                 }
                                                             }
                                                         }
-                                                        _ = batch_interval.tick(), if !batcher.is_empty() => {
-                                                            let _ = flush_wrtc_batcher(
-                                                                &mut batcher,
-                                                                &peer_downlink,
-                                                                &target_client_id,
-                                                                true,
-                                                            )
-                                                            .await;
+
+                                                        let has_queued = !prio_q.is_empty() || !bulk_q.is_empty();
+                                                        if !has_queued && router_closed {
+                                                            break;
                                                         }
-                                                        _ = warmup_probe_interval.tick() => {
-                                                            let client_pref_mode = client_modes_dl
+
+                                                        let first_pkt = if has_queued {
+                                                            tokio::select! {
+                                                                biased;
+                                                                _ = batch_interval.tick(), if !batcher.is_empty() => {
+                                                                    let _ = flush_wrtc_batcher(
+                                                                        &mut batcher,
+                                                                        &peer_downlink,
+                                                                        &target_client_id,
+                                                                        true,
+                                                                    )
+                                                                    .await;
+                                                                    continue;
+                                                                }
+                                                                _ = warmup_probe_interval.tick() => {
+                                                                    handle_wrtc_warmup_tick(
+                                                                        &client_modes_dl,
+                                                                        &target_client_id,
+                                                                        &client_video_ep_dl,
+                                                                        srv_mode,
+                                                                        &peer_downlink,
+                                                                        &client_dl_stalled_dl,
+                                                                        client_tag,
+                                                                        &client_video_warmed_dl,
+                                                                        &client_last_video_rx_dl,
+                                                                        &mut uplink_video_stalled,
+                                                                        &c_info,
+                                                                    )
+                                                                    .await;
+                                                                    continue;
+                                                                }
+                                                                ready_pkt = std::future::ready(prio_q.pop_front().or_else(|| bulk_q.pop_front())) => {
+                                                                    ready_pkt
+                                                                }
+                                                            }
+                                                        } else {
+                                                            tokio::select! {
+                                                                biased;
+                                                                _ = batch_interval.tick(), if !batcher.is_empty() => {
+                                                                    let _ = flush_wrtc_batcher(
+                                                                        &mut batcher,
+                                                                        &peer_downlink,
+                                                                        &target_client_id,
+                                                                        true,
+                                                                    )
+                                                                    .await;
+                                                                    continue;
+                                                                }
+                                                                _ = warmup_probe_interval.tick() => {
+                                                                    handle_wrtc_warmup_tick(
+                                                                        &client_modes_dl,
+                                                                        &target_client_id,
+                                                                        &client_video_ep_dl,
+                                                                        srv_mode,
+                                                                        &peer_downlink,
+                                                                        &client_dl_stalled_dl,
+                                                                        client_tag,
+                                                                        &client_video_warmed_dl,
+                                                                        &client_last_video_rx_dl,
+                                                                        &mut uplink_video_stalled,
+                                                                        &c_info,
+                                                                    )
+                                                                    .await;
+                                                                    continue;
+                                                                }
+                                                                packet_opt = rx_router.recv() => {
+                                                                    let Some(p) = packet_opt else {
+                                                                        router_closed = true;
+                                                                        break;
+                                                                    };
+                                                                    Some(p)
+                                                                }
+                                                            }
+                                                        };
+
+                                                        let Some(mut packet) = first_pkt else {
+                                                            continue;
+                                                        };
+
+                                                        let is_p2p_pref = client_modes_dl
+                                                            .get(&target_client_id)
+                                                            .map(|m| m.as_str() == "p2p_direct")
+                                                            .unwrap_or(false);
+                                                        let is_video_or_auto_pref = client_modes_dl
+                                                            .get(&target_client_id)
+                                                            .map(|m| matches!(m.as_str(), "media_video" | "auto"))
+                                                            .unwrap_or(true);
+                                                        let has_video = client_video_ep_dl.contains(&target_client_id);
+                                                        let has_text_fallback = peer_downlink.has_ws.load(Ordering::Relaxed)
+                                                            || peer_downlink.dc_is_open.load(Ordering::Relaxed);
+                                                        let now_ms = peer_downlink.start_instant.elapsed().as_millis() as u64;
+                                                        let dl_stalled = has_text_fallback
+                                                            && client_dl_stalled_dl
+                                                                .get(&client_tag)
+                                                                .map(|t| now_ms.saturating_sub(*t) <= 12_000)
+                                                                .unwrap_or(false);
+                                                        let video_warmed_up = !dl_stalled
+                                                            && client_video_warmed_dl.contains(&client_tag)
+                                                            && client_last_video_rx_dl
+                                                                .get(&client_tag)
+                                                                .map(|t| now_ms.saturating_sub(*t) <= 10_000)
+                                                                .unwrap_or(false);
+
+                                                        let p2p_session = if is_p2p_pref {
+                                                            p2p_clients_dl
                                                                 .get(&target_client_id)
-                                                                .map(|m| m.clone())
-                                                                .unwrap_or_else(|| "auto".to_string());
-                                                            let has_video = client_video_ep_dl.contains(&target_client_id);
-                                                            if (srv_mode == WrtcMode::MediaVideo
+                                                                .and_then(|entry| {
+                                                                    if entry.is_ready() {
+                                                                        Some(entry.value().clone())
+                                                                    } else {
+                                                                        None
+                                                                    }
+                                                                })
+                                                        } else {
+                                                            None
+                                                        };
+                                                        let p2p_active = p2p_session.is_some();
+
+                                                        let client_uses_video = !p2p_active
+                                                            && !dl_stalled
+                                                            && (srv_mode == WrtcMode::MediaVideo
                                                                 || srv_mode == WrtcMode::Auto)
-                                                                && matches!(client_pref_mode.as_str(), "media_video" | "auto")
-                                                                && has_video
-                                                            {
-                                                                let now_ms = peer_downlink.start_instant.elapsed().as_millis() as u64;
-                                                                let dl_stalled = client_dl_stalled_dl
-                                                                    .get(&client_tag)
-                                                                    .map(|t| now_ms.saturating_sub(*t) <= 12_000)
-                                                                    .unwrap_or(false);
-                                                                let uplink_ever_warmed = client_video_warmed_dl.contains(&client_tag);
-                                                                let uplink_rx_age_ms = client_last_video_rx_dl
-                                                                    .get(&client_tag)
-                                                                    .map(|t| now_ms.saturating_sub(*t));
-                                                                let uplink_video_ok = uplink_ever_warmed
-                                                                    && uplink_rx_age_ms
-                                                                        .map(|age| age <= 10_000)
-                                                                        .unwrap_or(false);
-                                                                if uplink_ever_warmed {
-                                                                    let next_ul_stalled = !uplink_video_ok;
-                                                                    if next_ul_stalled != uplink_video_stalled {
-                                                                        uplink_video_stalled = next_ul_stalled;
-                                                                        if uplink_video_stalled {
-                                                                            warn!(
-                                                                                "[WRTC Server] Uplink VP8 video stalled from client {} ({target_client_id}, age={uplink_rx_age_ms:?} ms) | {}",
-                                                                                c_info.assigned_ip,
-                                                                                peer_downlink.video_diag_summary()
+                                                            && is_video_or_auto_pref
+                                                            && has_video;
+                                                        let dl_tcp_clamp_mtu = if client_uses_video || p2p_active || dl_stalled {
+                                                            video_tun_mtu
+                                                        } else {
+                                                            ws_tun_mtu
+                                                        };
+
+                                                        let mut burst_iters = 0usize;
+                                                        loop {
+                                                            if packet.len() >= WRTC_MIN_IP_PACKET_LEN {
+                                                                packet = clamp_tcp_mss_bytes(
+                                                                    packet,
+                                                                    dl_tcp_clamp_mtu,
+                                                                );
+
+                                                                if client_uses_video && packet.len() <= max_single_video_pkt_bytes {
+                                                                    if video_warmed_up && packet.len() + 3 < max_video_batch_bytes {
+                                                                        batch_buf.clear();
+                                                                        batch_buf.put_u8(VIDEO_BATCH_MARKER);
+                                                                        batch_buf.put_u16(packet.len() as u16);
+                                                                        batch_buf.extend_from_slice(&packet);
+                                                                        let mut count = 1usize;
+
+                                                                        while count < video_batch_max_packets {
+                                                                            if !router_closed {
+                                                                                loop {
+                                                                                    match rx_router.try_recv() {
+                                                                                        Ok(p) => {
+                                                                                            if p.len() < WRTC_MIN_IP_PACKET_LEN {
+                                                                                                continue;
+                                                                                            }
+                                                                                            if is_priority_ip_packet(&p) {
+                                                                                                if prio_q.len() < WRTC_DL_PRIO_QUEUE_CAP {
+                                                                                                    prio_q.push_back(p);
+                                                                                                }
+                                                                                            } else if bulk_q.len() < WRTC_DL_BULK_QUEUE_CAP {
+                                                                                                bulk_q.push_back(p);
+                                                                                            }
+                                                                                        }
+                                                                                        Err(mpsc::error::TryRecvError::Empty) => break,
+                                                                                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                                                                                            router_closed = true;
+                                                                                            break;
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                            let Some(next_p) = prio_q.pop_front().or_else(|| bulk_q.pop_front()) else {
+                                                                                break;
+                                                                            };
+                                                                            if next_p.len() < WRTC_MIN_IP_PACKET_LEN {
+                                                                                continue;
+                                                                            }
+                                                                            let next_p = clamp_tcp_mss_bytes(
+                                                                                next_p,
+                                                                                dl_tcp_clamp_mtu,
                                                                             );
+                                                                            if batch_buf.len() + 2 + next_p.len() <= max_video_batch_bytes {
+                                                                                batch_buf.put_u16(next_p.len() as u16);
+                                                                                batch_buf.extend_from_slice(&next_p);
+                                                                                count += 1;
+                                                                            } else {
+                                                                                if is_priority_ip_packet(&next_p) {
+                                                                                    prio_q.push_front(next_p);
+                                                                                } else {
+                                                                                    bulk_q.push_front(next_p);
+                                                                                }
+                                                                                break;
+                                                                            }
+                                                                        }
+
+                                                                        let seq = c_info.sequence.fetch_add(1, Ordering::Relaxed);
+                                                                        let payload_slice = if count == 1 {
+                                                                            &batch_buf[3..]
                                                                         } else {
-                                                                            info!(
-                                                                                "[WRTC Server] Uplink VP8 video recovered from client {} ({target_client_id}) | {}",
-                                                                                c_info.assigned_ip,
-                                                                                peer_downlink.video_diag_summary()
-                                                                            );
+                                                                            &batch_buf[..]
+                                                                        };
+                                                                        if let Ok(enc_buf) = wrap_packet_slice_with_headroom(
+                                                                            &c_info.cipher,
+                                                                            &c_info.nonce_prefix,
+                                                                            seq,
+                                                                            payload_slice,
+                                                                            VP8_ASTP_PREFIX_LEN,
+                                                                        ) {
+                                                                            if downlink_pacing_ns_per_byte > 0 {
+                                                                                let frame_wire_bytes = enc_buf.len() as u64;
+                                                                                let pace_now = Instant::now();
+                                                                                let pace_start = dl_pacing_next_at.max(pace_now);
+                                                                                let pace_sched = pace_start
+                                                                                    + Duration::from_nanos(
+                                                                                        frame_wire_bytes
+                                                                                            .saturating_mul(downlink_pacing_ns_per_byte),
+                                                                                    );
+                                                                                if pace_sched.saturating_duration_since(pace_now)
+                                                                                    > dl_pacing_horizon
+                                                                                {
+                                                                                    sleep_until(pace_sched).await;
+                                                                                }
+                                                                                dl_pacing_next_at = pace_sched;
+                                                                            }
+
+                                                                            let _ = peer_downlink
+                                                                                .send_video_frame_preallocated(client_tag, enc_buf)
+                                                                                .await;
+                                                                        }
+                                                                    } else {
+                                                                        // Одиночный пакет без stealth-паддинга в едином преаллоцированном буфере VP8+ASTP
+                                                                        let is_prio_pkt = is_priority_ip_packet(&packet);
+                                                                        let seq = c_info.sequence.fetch_add(1, Ordering::Relaxed);
+                                                                        if let Ok(enc_buf) = wrap_packet_slice_with_headroom(
+                                                                            &c_info.cipher,
+                                                                            &c_info.nonce_prefix,
+                                                                            seq,
+                                                                            &packet,
+                                                                            VP8_ASTP_PREFIX_LEN,
+                                                                        ) {
+                                                                            if downlink_pacing_ns_per_byte > 0 {
+                                                                                let frame_wire_bytes = enc_buf.len() as u64;
+                                                                                let pace_now = Instant::now();
+                                                                                let pace_start = dl_pacing_next_at.max(pace_now);
+                                                                                let pace_sched = pace_start
+                                                                                    + Duration::from_nanos(
+                                                                                        frame_wire_bytes
+                                                                                            .saturating_mul(downlink_pacing_ns_per_byte),
+                                                                                    );
+                                                                                if pace_sched.saturating_duration_since(pace_now)
+                                                                                    > dl_pacing_horizon
+                                                                                {
+                                                                                    sleep_until(pace_sched).await;
+                                                                                }
+                                                                                dl_pacing_next_at = pace_sched;
+                                                                            }
+
+                                                                            if let Ok(frozen) = peer_downlink
+                                                                                .send_video_frame_preallocated(client_tag, enc_buf)
+                                                                                .await
+                                                                            {
+                                                                                if !video_warmed_up
+                                                                                    && (peer_downlink.has_ws.load(Ordering::Relaxed)
+                                                                                        || peer_downlink.dc_is_open.load(Ordering::Relaxed))
+                                                                                {
+                                                                                    // До прогрева видео дублируем ASTP-срез в WS/DC батчер без копирования
+                                                                                    let astp_slice = frozen.slice(VP8_ASTP_PREFIX_LEN..);
+                                                                                    if is_prio_pkt {
+                                                                                        batcher.push_priority(astp_slice);
+                                                                                    } else {
+                                                                                        batcher.push_bulk(astp_slice);
+                                                                                    }
+                                                                                    if batcher.should_flush() {
+                                                                                        let _ = flush_wrtc_batcher(
+                                                                                            &mut batcher,
+                                                                                            &peer_downlink,
+                                                                                            &target_client_id,
+                                                                                            false,
+                                                                                        )
+                                                                                        .await;
+                                                                                    }
+                                                                                }
+                                                                            }
                                                                         }
                                                                     }
-                                                                }
-                                                                let is_warmed = !dl_stalled && uplink_video_ok;
-                                                                if !is_warmed {
-                                                                    let video_eps: Vec<String> = client_video_ep_dl
-                                                                        .iter()
-                                                                        .map(|e| e.key().clone())
-                                                                        .collect();
-                                                                    if !video_eps.is_empty() {
-                                                                        let constraints = ReceiverVideoConstraints::for_endpoints(
-                                                                            &video_eps,
-                                                                            WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
-                                                                        );
-                                                                        let _ = peer_downlink.send_video_constraints(&constraints).await;
+                                                                } else if p2p_active && packet.len() + 3 < max_video_batch_bytes {
+                                                                    batch_buf.clear();
+                                                                    batch_buf.put_u8(VIDEO_BATCH_MARKER);
+                                                                    batch_buf.put_u16(packet.len() as u16);
+                                                                    batch_buf.extend_from_slice(&packet);
+                                                                    let mut count = 1usize;
+
+                                                                    while count < video_batch_max_packets {
+                                                                        if !router_closed {
+                                                                            loop {
+                                                                                match rx_router.try_recv() {
+                                                                                    Ok(p) => {
+                                                                                        if p.len() < WRTC_MIN_IP_PACKET_LEN {
+                                                                                            continue;
+                                                                                        }
+                                                                                        if is_priority_ip_packet(&p) {
+                                                                                            if prio_q.len() < WRTC_DL_PRIO_QUEUE_CAP {
+                                                                                                prio_q.push_back(p);
+                                                                                            }
+                                                                                        } else if bulk_q.len() < WRTC_DL_BULK_QUEUE_CAP {
+                                                                                            bulk_q.push_back(p);
+                                                                                        }
+                                                                                    }
+                                                                                    Err(mpsc::error::TryRecvError::Empty) => break,
+                                                                                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                                                                                        router_closed = true;
+                                                                                        break;
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                        let Some(next_p) = prio_q.pop_front().or_else(|| bulk_q.pop_front()) else {
+                                                                            break;
+                                                                        };
+                                                                        if next_p.len() < WRTC_MIN_IP_PACKET_LEN {
+                                                                            continue;
+                                                                        }
+                                                                        if batch_buf.len() + 2 + next_p.len() <= max_video_batch_bytes {
+                                                                            batch_buf.put_u16(next_p.len() as u16);
+                                                                            batch_buf.extend_from_slice(&next_p);
+                                                                            count += 1;
+                                                                        } else {
+                                                                            if is_priority_ip_packet(&next_p) {
+                                                                                prio_q.push_front(next_p);
+                                                                            } else {
+                                                                                bulk_q.push_front(next_p);
+                                                                            }
+                                                                            break;
+                                                                        }
                                                                     }
-                                                                    peer_downlink.force_next_keyframe();
-                                                                }
-                                                                let probe_payload = if uplink_video_ok {
-                                                                    &VIDEO_WARMUP_ACK_PAYLOAD
-                                                                } else {
-                                                                    &VIDEO_WARMUP_PAYLOAD
-                                                                };
-                                                                let probe_count = if dl_stalled { 2 } else { 1 };
-                                                                for _ in 0..probe_count {
+
                                                                     let seq = c_info.sequence.fetch_add(1, Ordering::Relaxed);
-                                                                    if let Ok(enc_buf) = wrap_packet_slice_with_headroom(
+                                                                    let payload_slice = if count == 1 {
+                                                                        &batch_buf[3..]
+                                                                    } else {
+                                                                        &batch_buf[..]
+                                                                    };
+                                                                    let is_prio_pkt = count == 1
+                                                                        && is_priority_ip_packet(payload_slice);
+                                                                    if let Ok(enc_bytes) = wrap_packet_slice(
                                                                         &c_info.cipher,
                                                                         &c_info.nonce_prefix,
                                                                         seq,
-                                                                        probe_payload,
-                                                                        VP8_ASTP_PREFIX_LEN,
+                                                                        payload_slice,
+                                                                        0,
                                                                     ) {
-                                                                        let _ = peer_downlink
-                                                                            .send_video_frame_preallocated(client_tag, enc_buf)
-                                                                            .await;
+                                                                        let mut sent_p2p = false;
+                                                                        if let Some(ref p2p_entry) = p2p_session {
+                                                                            if p2p_entry.send_packet(&enc_bytes).await.is_ok() {
+                                                                                sent_p2p = true;
+                                                                            }
+                                                                        }
+                                                                        if !sent_p2p {
+                                                                            if is_prio_pkt {
+                                                                                batcher.push_priority(enc_bytes);
+                                                                            } else {
+                                                                                batcher.push_bulk(enc_bytes);
+                                                                            }
+                                                                            if batcher.should_flush() {
+                                                                                let _ = flush_wrtc_batcher(
+                                                                                    &mut batcher,
+                                                                                    &peer_downlink,
+                                                                                    &target_client_id,
+                                                                                    false,
+                                                                                )
+                                                                                .await;
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                } else {
+                                                                    let pkt_len = packet.len();
+                                                                    let is_prio_pkt = is_priority_ip_packet(&packet);
+                                                                    let seq = c_info
+                                                                        .sequence
+                                                                        .fetch_add(1, Ordering::Relaxed);
+                                                                    let effective_pad = if p2p_active || client_uses_video || dl_stalled { anet_common::padding_utils::PaddingSpec::Disabled } else { padding_step_hs };
+                                                                    if let Ok(encrypted) = wrap_packet_padded(
+                                                                        &c_info.cipher,
+                                                                        &c_info.nonce_prefix,
+                                                                        seq,
+                                                                        packet,
+                                                                        effective_pad,
+                                                                    ) {
+                                                                        let enc_bytes = Bytes::from(encrypted);
+                                                                        let mut sent = false;
+
+                                                                        // 1. Приоритет №1: Прямой P2P DataChannel с клиентом (для p2p_direct и auto)
+                                                                        if let Some(ref p2p_entry) = p2p_session {
+                                                                            if pkt_len <= max_single_video_pkt_bytes && p2p_entry.send_packet(&enc_bytes).await.is_ok() {
+                                                                                sent = true;
+                                                                            }
+                                                                        }
+
+                                                                        // 2. Если P2P и Video не сработали (или пакет > server_tun_mtu / клиент в WS режиме), шлем через батчер (Colibri-WS/DC)
+                                                                        if !sent {
+                                                                            if is_prio_pkt {
+                                                                                batcher.push_priority(enc_bytes);
+                                                                            } else {
+                                                                                batcher.push_bulk(enc_bytes);
+                                                                            }
+                                                                            if batcher.should_flush() {
+                                                                                let _ = flush_wrtc_batcher(
+                                                                                    &mut batcher,
+                                                                                    &peer_downlink,
+                                                                                    &target_client_id,
+                                                                                    false,
+                                                                                )
+                                                                                .await;
+                                                                            }
+                                                                        }
                                                                     }
                                                                 }
                                                             }
+
+                                                            burst_iters += 1;
+                                                            if burst_iters >= WRTC_DL_MAX_BURST_ITERS {
+                                                                break;
+                                                            }
+                                                            if !router_closed {
+                                                                loop {
+                                                                    match rx_router.try_recv() {
+                                                                        Ok(p) => {
+                                                                            if p.len() < WRTC_MIN_IP_PACKET_LEN {
+                                                                                continue;
+                                                                            }
+                                                                            if is_priority_ip_packet(&p) {
+                                                                                if prio_q.len() < WRTC_DL_PRIO_QUEUE_CAP {
+                                                                                    prio_q.push_back(p);
+                                                                                }
+                                                                            } else if bulk_q.len() < WRTC_DL_BULK_QUEUE_CAP {
+                                                                                bulk_q.push_back(p);
+                                                                            }
+                                                                        }
+                                                                        Err(mpsc::error::TryRecvError::Empty) => break,
+                                                                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                                                                            router_closed = true;
+                                                                            break;
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                            if let Some(next_p) = prio_q.pop_front().or_else(|| bulk_q.pop_front()) {
+                                                                packet = next_p;
+                                                            } else {
+                                                                break;
+                                                            }
                                                         }
                                                     }
-                                                }
-                                            });
-                                            let abort_handle = downlink_handle.abort_handle();
-                                            downlink_tasks_by_tag.insert(client_tag, abort_handle.clone());
-                                            downlink_tasks_by_ep.insert(from_endpoint.clone(), abort_handle);
-                                        }
 
-                                        // 2. Затем отправляем финальный ответ хэндшейка клиенту
-                                        if let Some(resp_bytes) = response {
-                                            let b64 = BASE64_STANDARD.encode(&resp_bytes);
-                                            let resp_msg =
-                                                ColibriMessage::astp(from_endpoint.clone(), b64);
-                                            let _ = shared_peer.send(resp_msg).await;
+                                                    downlink_tasks_ep_dl.remove_if(&target_client_id, |_, (sid, _)| sid == &session_id_dl);
+                                                    downlink_tasks_tag_dl.remove_if(&client_tag, |_, (sid, _)| sid == &session_id_dl);
+                                                    clients_map_dl.remove_if(&target_client_id, |_, v| v.session_id == session_id_dl);
+                                                    if clients_by_tag_dl
+                                                        .remove_if(&client_tag, |_, v| v.session_id == session_id_dl)
+                                                        .is_some()
+                                                    {
+                                                        client_video_warmed_dl.remove(&client_tag);
+                                                        client_last_video_rx_dl.remove(&client_tag);
+                                                        client_dl_stalled_dl.remove(&client_tag);
+                                                    }
+                                                });
+                                                let abort_handle = downlink_handle.abort_handle();
+                                                downlink_tasks_by_tag_hs.insert(
+                                                    client_tag,
+                                                    (client_info.session_id.clone(), abort_handle.clone()),
+                                                );
+                                                downlink_tasks_by_ep_hs.insert(
+                                                    ep_hs.clone(),
+                                                    (client_info.session_id.clone(), abort_handle),
+                                                );
+                                            }
+
+                                            // 2. Затем отправляем финальный ответ хэндшейка клиенту
+                                            if let Some(resp_bytes) = response {
+                                                let b64 = BASE64_STANDARD.encode(&resp_bytes);
+                                                let resp_msg =
+                                                    ColibriMessage::astp(ep_hs.clone(), b64);
+                                                let _ = peer_hs.send(resp_msg).await;
+                                            }
+                                        }
+                                        Ok(Err(_)) => {
+                                            // При опережающих пакетах трафика от TUN не забиваем лог warn-штормом
+                                        }
+                                        Err(_) => {
+                                            warn!("[WRTC Server] Handshake processing timed out after 10s for {ep_hs}");
                                         }
                                     }
-                                    Ok(Err(_)) => {
-                                        // При опережающих пакетах трафика от TUN не забиваем лог warn-штормом
-                                    }
-                                    Err(_) => {
-                                        warn!("[WRTC Server] Handshake processing timed out after 10s for {from_endpoint}");
-                                    }
-                                }
+                                });
                             }
                         }
                         Err(e) => {
@@ -1594,7 +1960,10 @@ pub async fn run_wrtc_server(
                                                                         from_endpoint.clone(),
                                                                         b64,
                                                                     );
-                                                                    let _ = shared_peer.send(msg).await;
+                                                                    let peer_icmp = shared_peer.clone();
+                                                                    tokio::spawn(async move {
+                                                                        let _ = peer_icmp.send(msg).await;
+                                                                    });
                                                                 }
                                                                 continue;
                                                             }
@@ -1630,7 +1999,10 @@ pub async fn run_wrtc_server(
                                                                 from_endpoint.clone(),
                                                                 b64,
                                                             );
-                                                            let _ = shared_peer.send(msg).await;
+                                                            let peer_icmp = shared_peer.clone();
+                                                            tokio::spawn(async move {
+                                                                let _ = peer_icmp.send(msg).await;
+                                                            });
                                                         }
                                                         continue;
                                                     }
@@ -1975,13 +2347,14 @@ pub async fn run_wrtc_server(
 
     video_uplink_task.abort();
     for entry in downlink_tasks_by_tag.iter() {
-        entry.value().abort();
+        entry.value().1.abort();
     }
     downlink_tasks_by_tag.clear();
     for entry in downlink_tasks_by_ep.iter() {
-        entry.value().abort();
+        entry.value().1.abort();
     }
     downlink_tasks_by_ep.clear();
+    handshake_locks.clear();
     let stale_p2ps: Vec<Arc<P2pSession>> = p2p_clients.iter().map(|e| e.value().clone()).collect();
     for p2p in stale_p2ps {
         p2p.close().await;

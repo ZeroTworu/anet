@@ -139,9 +139,38 @@ async fn run_downlink_dispatcher(
             let Some((slot_id, slot_tx)) = pool.pick_downlink_slot(&packet) else {
                 break;
             };
-            match slot_tx.send(packet).await {
+            match slot_tx.try_send(packet) {
                 Ok(()) => break,
-                Err(tokio::sync::mpsc::error::SendError(unsent)) => {
+                Err(mpsc::error::TrySendError::Full(unsent)) => {
+                    let mut forwarded = false;
+                    let other_slots: Vec<(usize, mpsc::Sender<Bytes>)> = pool
+                        .slots
+                        .iter()
+                        .filter(|e| *e.key() != slot_id)
+                        .map(|e| (*e.key(), e.value().clone()))
+                        .collect();
+                    let mut curr = unsent;
+                    for (_, alt_tx) in other_slots {
+                        match alt_tx.try_send(curr) {
+                            Ok(()) => {
+                                forwarded = true;
+                                break;
+                            }
+                            Err(mpsc::error::TrySendError::Full(back))
+                            | Err(mpsc::error::TrySendError::Closed(back)) => {
+                                curr = back;
+                            }
+                        }
+                    }
+                    if !forwarded {
+                        debug!(
+                            "[WebSocket] All pool slot queues full for {}, tail-dropping packet",
+                            pool.client_info.assigned_ip
+                        );
+                    }
+                    break;
+                }
+                Err(mpsc::error::TrySendError::Closed(unsent)) => {
                     pool.slots.remove(&slot_id);
                     packet = unsent;
                 }
@@ -244,19 +273,35 @@ async fn run_uplink_sink(
                 }
                 for packet in ready {
                     let packet_len = packet.len();
-                    if tun_tx.send(packet).await.is_err() {
-                        return;
+                    match tun_tx.try_send(packet) {
+                        Ok(()) => {
+                            registry.record_rx(&client_info, packet_len, "ws");
+                        }
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            debug!(
+                                "[WebSocket] TUN queue full, dropping uplink packet from {}",
+                                client_info.assigned_ip
+                            );
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => return,
                     }
-                    registry.record_rx(&client_info, packet_len, "ws");
                 }
             }
             _ = sleep_fut => {
                 for packet in reassembler.flush_expired() {
                     let packet_len = packet.len();
-                    if tun_tx.send(packet).await.is_err() {
-                        return;
+                    match tun_tx.try_send(packet) {
+                        Ok(()) => {
+                            registry.record_rx(&client_info, packet_len, "ws");
+                        }
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            debug!(
+                                "[WebSocket] TUN queue full, dropping expired uplink packet from {}",
+                                client_info.assigned_ip
+                            );
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => return,
                     }
-                    registry.record_rx(&client_info, packet_len, "ws");
                 }
             }
         }

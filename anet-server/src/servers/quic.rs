@@ -3,7 +3,7 @@ use crate::client_registry::ClientRegistry;
 use crate::config::Config;
 use crate::multikey_udp_socket::{HandshakeData, MultiKeyAnetUdpSocket};
 use anet_common::consts::{
-    CHANNEL_BUFFER_SIZE, QUIC_HANDSHAKE_CONCURRENCY_LIMIT,
+    ASTP_AUTH_TIMEOUT, CHANNEL_BUFFER_SIZE, QUIC_HANDSHAKE_CONCURRENCY_LIMIT,
 };
 use anet_common::jitter::bridge_with_jitter;
 use anet_common::quic_settings::{
@@ -132,9 +132,9 @@ pub async fn run_quic_server(
         let dl_tasks = downlink_tasks.clone();
 
         tokio::spawn(async move {
-            let conn = match incoming.await {
-                Ok(con) => con,
-                Err(_) => return,
+            let conn = match tokio::time::timeout(ASTP_AUTH_TIMEOUT, incoming).await {
+                Ok(Ok(con)) => con,
+                _ => return,
             };
             let addr = conn.remote_address();
             let client_info = match r.get_by_addr(&addr) {
@@ -150,7 +150,9 @@ pub async fn run_quic_server(
             let session_id = client_info.session_id.clone();
             info!("QUIC Connected. Routed IP: {}", client_ip);
 
-            if let Ok((send, mut recv)) = conn.accept_bi().await {
+            if let Ok(Ok((send, mut recv))) =
+                tokio::time::timeout(ASTP_AUTH_TIMEOUT, conn.accept_bi()).await
+            {
                 if let Some((_, (_, old_handle))) = dl_tasks.remove(&client_ip) {
                     old_handle.abort();
                 }

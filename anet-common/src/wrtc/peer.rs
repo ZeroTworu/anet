@@ -608,6 +608,9 @@ impl PeerConnectionEventHandler for PeerEvents {
                             diag.last_video_rx_ssrc.store(pkt.header.ssrc, Ordering::Relaxed);
 
                             let raw_payload = pkt.payload;
+                            if raw_payload.is_empty() {
+                                continue;
+                            }
 
                             if let Some(mut data) = strip_vp8_payload_descriptor(raw_payload) {
                                 if !is_valid_vp8_frame_header(&data) {
@@ -727,7 +730,9 @@ impl PeerConnectionEventHandler for PeerEvents {
                                         set.remove(sender);
                                     }
                                 }
-                                let _ = in_tx.send(c_msg).await;
+                                if let Err(TrySendError::Full(_)) = in_tx.try_send(c_msg) {
+                                    warn!("[WRTC DataChannel] incoming_tx full, dropping EndpointMessage");
+                                }
                             } else if let Ok(text) = from_utf8(&msg.data) {
                                 log_jvb_control_message("JVB DC IN", text);
                             }
@@ -1772,7 +1777,9 @@ impl WrtcPeer {
                                                                 set.remove(sender);
                                                             }
                                                         }
-                                                        let _ = in_tx_ws.send(c_msg).await;
+                                                        if let Err(TrySendError::Full(_)) = in_tx_ws.try_send(c_msg) {
+                                                            warn!("[WRTC WS] incoming_tx full, dropping Text EndpointMessage");
+                                                        }
                                                     } else {
                                                         log_jvb_control_message("JVB WS IN", &text);
                                                     }
@@ -1794,7 +1801,9 @@ impl WrtcPeer {
                                                                 set.remove(sender);
                                                             }
                                                         }
-                                                        let _ = in_tx_ws.send(c_msg).await;
+                                                        if let Err(TrySendError::Full(_)) = in_tx_ws.try_send(c_msg) {
+                                                            warn!("[WRTC WS] incoming_tx full, dropping Binary EndpointMessage");
+                                                        }
                                                     } else if let Ok(text) = from_utf8(&bin) {
                                                         log_jvb_control_message("JVB WS IN", text);
                                                     }
@@ -2428,7 +2437,9 @@ impl WrtcPeer {
                                                             set.remove(sender);
                                                         }
                                                     }
-                                                    let _ = in_tx.send(colibri_msg).await;
+                                                    if let Err(TrySendError::Full(_)) = in_tx.try_send(colibri_msg) {
+                                                        warn!("[WRTC DataChannel] incoming_tx full, dropping EndpointMessage");
+                                                    }
                                                 } else if let Ok(text) = from_utf8(&msg.data) {
                                                     log_jvb_control_message("JVB DC IN", text);
                                                 }
@@ -2687,15 +2698,27 @@ impl WrtcPeer {
                                 }
 
                                 for attempt in 0..WRTC_DC_SEND_MAX_RETRIES {
-                                    match dc_out.send_text(&json_str).await {
-                                        Ok(_) => {
+                                    match timeout(
+                                        Duration::from_millis(250),
+                                        dc_out.send_text(&json_str),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(_)) => {
                                             sent = true;
                                             break;
                                         }
-                                        Err(_) => {
+                                        _ => {
                                             let r_dc_opt = remote_dc_out.lock().await.clone();
                                             if let Some(r_dc) = r_dc_opt {
-                                                if r_dc.send_text(&json_str).await.is_ok() {
+                                                if matches!(
+                                                    timeout(
+                                                        Duration::from_millis(250),
+                                                        r_dc.send_text(&json_str),
+                                                    )
+                                                    .await,
+                                                    Ok(Ok(_))
+                                                ) {
                                                     sent = true;
                                                     break;
                                                 }
@@ -2761,7 +2784,14 @@ impl WrtcPeer {
                                     .await;
                                 }
                                 if dc_is_open_out.load(Ordering::SeqCst)
-                                    && dc_out.send_text(&json_str).await.is_ok()
+                                    && matches!(
+                                        timeout(
+                                            Duration::from_millis(250),
+                                            dc_out.send_text(&json_str),
+                                        )
+                                        .await,
+                                        Ok(Ok(_))
+                                    )
                                 {
                                     sent = true;
                                 }
@@ -3515,7 +3545,11 @@ impl WrtcPeer {
             payload: frozen.clone(),
         };
 
-        if let Err(e) = track.write_rtp(rtp_packet).await {
+        let write_res = timeout(Duration::from_secs(2), track.write_rtp(rtp_packet)).await;
+        if let Err(e) = match write_res {
+            Ok(inner) => inner.map_err(|err| anyhow!("{err}")),
+            Err(_) => Err(anyhow!("write_rtp timed out after 2s")),
+        } {
             self.video_diag.video_tx_errors.fetch_add(1, Ordering::Relaxed);
             let prev = self.video_diag.last_tx_err_log_ms.load(Ordering::Relaxed);
             if elapsed_ms.saturating_sub(prev) >= 5_000
@@ -3574,10 +3608,14 @@ impl WrtcPeer {
             *g = Some(normalized.clone());
         }
         let json = serde_json::to_string(&normalized)?;
-        self.raw_outgoing_tx
-            .send(json)
-            .await
-            .map_err(|_| anyhow!("WebRTC DataChannel write channel closed"))
+        match self.raw_outgoing_tx.try_send(json) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => {
+                warn!("[WRTC] Raw outgoing queue full; dropping ReceiverVideoConstraints update");
+                Ok(())
+            }
+            Err(TrySendError::Closed(_)) => Err(anyhow!("WebRTC DataChannel write channel closed")),
+        }
     }
 
     pub async fn recv_video_frame(&self) -> Option<Bytes> {
@@ -3605,11 +3643,14 @@ impl WrtcPeer {
                     Err(anyhow!("WebRTC DataChannel write channel closed"))
                 }
             },
-            _ => self
-                .ctrl_outgoing_tx
-                .send(msg)
-                .await
-                .map_err(|_| anyhow!("WebRTC DataChannel control channel closed")),
+            _ => match timeout(Duration::from_millis(250), self.ctrl_outgoing_tx.send(msg)).await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(_)) => Err(anyhow!("WebRTC DataChannel control channel closed")),
+                Err(_) => {
+                    warn!("[WRTC] Control outgoing queue stalled; dropping control frame");
+                    Err(anyhow!("WebRTC DataChannel control channel stalled"))
+                }
+            },
         }
     }
 
