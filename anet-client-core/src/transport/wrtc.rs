@@ -1190,6 +1190,7 @@ impl ClientTransport for WrtcTransport {
             let uplink_started_at = TokioInstant::now();
             let mut last_stall_check_at = TokioInstant::now();
             let mut last_sender_limit_refresh_at: Option<TokioInstant> = None;
+            let mut sender_advisory_refresh_attempts: u8 = 0;
             let mut last_bwe_report_bps = 0u64;
             let mut last_bwe_report_at: Option<TokioInstant> = None;
             let mut stall_check_interval = interval(Duration::from_millis(500));
@@ -1272,22 +1273,34 @@ impl ClientTransport for WrtcTransport {
                                 )
                                 .await;
                                 let sender_h = peer_tx.sender_video_height_limit();
-                                if sender_h < 720
-                                    && last_sender_limit_refresh_at
-                                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
-                                {
-                                    last_sender_limit_refresh_at = Some(TokioInstant::now());
-                                    let _ = peer_tx
-                                        .send(ColibriMessage::video_constraints_refresh(
-                                            target_srv_tx.clone(),
-                                        ))
-                                        .await;
-                                    peer_tx.force_next_keyframe();
-                                    info!(
-                                        "[WRTC Client] JVB lowered sender video limit to {}p; requesting ReceiverVideoConstraints refresh from server {}",
-                                        sender_h,
-                                        target_srv_tx
-                                    );
+                                if sender_h >= 720 {
+                                    sender_advisory_refresh_attempts = 0;
+                                } else {
+                                    let sender_blocked = sender_h == 0;
+                                    let need_advisory_refresh =
+                                        !sender_blocked && sender_advisory_refresh_attempts < 2;
+                                    if (sender_blocked || need_advisory_refresh)
+                                        && last_sender_limit_refresh_at
+                                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+                                    {
+                                        last_sender_limit_refresh_at = Some(TokioInstant::now());
+                                        let _ = peer_tx
+                                            .send(ColibriMessage::video_constraints_refresh(
+                                                target_srv_tx.clone(),
+                                            ))
+                                            .await;
+                                        if sender_blocked {
+                                            peer_tx.force_next_keyframe();
+                                        } else {
+                                            sender_advisory_refresh_attempts =
+                                                sender_advisory_refresh_attempts.saturating_add(1);
+                                        }
+                                        info!(
+                                            "[WRTC Client] JVB lowered sender video limit to {}p; requesting ReceiverVideoConstraints refresh from server {}",
+                                            sender_h,
+                                            target_srv_tx
+                                        );
+                                    }
                                 }
                             }
                         } else if dl_video_stalled {

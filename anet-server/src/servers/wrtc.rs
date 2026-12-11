@@ -64,6 +64,7 @@ async fn handle_wrtc_warmup_tick(
     client_last_video_rx_dl: &DashMap<u16, u64>,
     uplink_video_stalled: &mut bool,
     last_constraints_sent_ms: &mut u64,
+    sender_advisory_refresh_attempts: &mut u8,
     last_bwe_report_bps: &mut u64,
     last_bwe_report_ms: &mut u64,
     c_info: &ClientTransportInfo,
@@ -115,9 +116,18 @@ async fn handle_wrtc_warmup_tick(
             }
         }
         let sender_h = peer_downlink.sender_video_height_limit();
-        let sender_degraded = sender_h < 720;
+        if sender_h >= 720 {
+            *sender_advisory_refresh_attempts = 0;
+        }
+        // `sender_h == 0` означает реальную блокировку исходящего видео в JVB;
+        // ненулевой лимит (например `maxHeight: 180`) носит рекомендательный характер
+        // и не режет RTP-пропускную способность, поэтому для него делаем не более 2 одноразовых
+        // попыток обновления без бесконечного 5-секундного спама и лишних force_next_keyframe().
+        let sender_blocked = sender_h == 0;
+        let need_advisory_refresh =
+            sender_h > 0 && sender_h < 720 && *sender_advisory_refresh_attempts < 2;
         let is_warmed = !dl_stalled && uplink_video_ok;
-        if !is_warmed || sender_degraded {
+        if !is_warmed || sender_blocked || need_advisory_refresh {
             if *last_constraints_sent_ms == 0
                 || now_ms.saturating_sub(*last_constraints_sent_ms) >= 5_000
             {
@@ -132,12 +142,16 @@ async fn handle_wrtc_warmup_tick(
                     );
                     let _ = peer_downlink.send_video_constraints(&constraints).await;
                 }
-                if sender_degraded {
+                if sender_blocked || need_advisory_refresh {
                     let _ = peer_downlink
                         .send(ColibriMessage::video_constraints_refresh(
                             target_client_id.to_string(),
                         ))
                         .await;
+                    if need_advisory_refresh {
+                        *sender_advisory_refresh_attempts =
+                            sender_advisory_refresh_attempts.saturating_add(1);
+                    }
                     info!(
                         "[WRTC Server] JVB lowered sender video limit to {}p; requesting ReceiverVideoConstraints refresh from client {} ({target_client_id})",
                         sender_h,
@@ -146,7 +160,9 @@ async fn handle_wrtc_warmup_tick(
                 }
                 *last_constraints_sent_ms = now_ms.max(1);
             }
-            peer_downlink.force_next_keyframe();
+            if !is_warmed || sender_blocked {
+                peer_downlink.force_next_keyframe();
+            }
         }
         if peer_downlink.has_ws.load(Ordering::Relaxed)
             || peer_downlink.dc_is_open.load(Ordering::Relaxed)
@@ -1496,6 +1512,7 @@ pub async fn run_wrtc_server(
                                                     );
                                                     let mut uplink_video_stalled = false;
                                                     let mut last_constraints_sent_ms = 0u64;
+                                                    let mut sender_advisory_refresh_attempts = 0u8;
                                                     let mut last_bwe_report_bps = 0u64;
                                                     let mut last_bwe_report_ms = 0u64;
                                                     let mut router_closed = false;
@@ -1582,6 +1599,7 @@ pub async fn run_wrtc_server(
                                                                         &client_last_video_rx_dl,
                                                                         &mut uplink_video_stalled,
                                                                         &mut last_constraints_sent_ms,
+                                                                        &mut sender_advisory_refresh_attempts,
                                                                         &mut last_bwe_report_bps,
                                                                         &mut last_bwe_report_ms,
                                                                         &c_info,
@@ -1619,6 +1637,7 @@ pub async fn run_wrtc_server(
                                                                         &client_last_video_rx_dl,
                                                                         &mut uplink_video_stalled,
                                                                         &mut last_constraints_sent_ms,
+                                                                        &mut sender_advisory_refresh_attempts,
                                                                         &mut last_bwe_report_bps,
                                                                         &mut last_bwe_report_ms,
                                                                         &c_info,
