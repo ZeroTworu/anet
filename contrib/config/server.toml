@@ -642,8 +642,9 @@ uplink_burst_max_packets = 64
 # uplink_burst_max_packets = 32 # для CF WARP
 
 # Максимальный размер пачки пакетов (в байтах) для резервного батчера `Colibri-WS` и `DataChannel` (используется в режимах `jvb_datachannel`, `ws` и при стартовом прогреве видео).
-ws_batcher_max_bytes = 12288
-# ws_batcher_max_bytes = 4096 # для CF WARP (компактные фреймы WebSocket быстрее проходят через TCP внутри wgcf-profile)
+# 4096 байт исключает HOL-задержку управляющих сообщений (`video-rx-stall`, `bwe-report`) и стабильно работает через CF WARP.
+ws_batcher_max_bytes = 4096
+# ws_batcher_max_bytes = 12288 # для чистого режима `ws` на прямом канале без потерь
 
 # Максимальная задержка накопления пачки в резервном батчере `Colibri-WS` (в миллисекундах).
 ws_batcher_max_delay_ms = 2
@@ -653,6 +654,13 @@ ws_batcher_max_delay_ms = 2
 # Необходим, чтобы медиа-мост Jitsi (JVB) не замораживал и не отключал видео-трек.
 video_keepalive_interval_ms = 1000
 # video_keepalive_interval_ms = 500 # для CF WARP (частый прогрев UDP-сессии на JVB и в таблице NAT Cloudflare WARP)
+
+# --- EDT micro-pacer для media_video (адаптивный пейсер, 0 = выкл) ---
+# Рекомендованные стартовые значения: 80/90 (~100/89 Мбит/с потолок, мягкий старт 32 Мбит/с и адаптация по BweReport);
+# для трансграничных/WARP каналов с узким плечом можно ограничить потолок до 200/350 (~40/23 Мбит/с).
+downlink_pacing_ns_per_byte = 80
+uplink_pacing_ns_per_byte = 90
+pacing_horizon_ns = 1500000
 
 # Глобальная политика RTCP / BWE для WebRTC по умолчанию (переопределяется полем `wrtc_bwe` в [server]):
 #   - "twcc"      — (по умолчанию) полный двусторонний transport-cc (TWCC, 20 мс) и RTCP SR/RR; исключает 5-секундные стопы JVB.

@@ -464,8 +464,9 @@ uplink_burst_max_packets = 64
 # uplink_burst_max_packets = 32 # для CF WARP (более плавная отправка пакетов без переполнения буфера очереди wgcf-profile)
 
 # Максимальный размер пачки в байтах для резервного WebSocket-батчера (Colibri-WS / DataChannel / прогрев сессии до старта видеопотока)
-ws_batcher_max_bytes = 12288
-# ws_batcher_max_bytes = 4096 # для CF WARP (компактные WS-фреймы быстрее проходят через TCP-стек внутри туннеля WARP)
+# 4096 байт исключает HOL-задержку управляющих сообщений (`video-rx-stall`, `bwe-report`) и стабильно работает через CF WARP.
+ws_batcher_max_bytes = 4096
+# ws_batcher_max_bytes = 12288 # для чистого режима `ws` на прямом канале без потерь
 
 # Максимальная задержка накопления пачки в резервном WebSocket-батчере (в миллисекундах)
 ws_batcher_max_delay_ms = 2
@@ -474,6 +475,13 @@ ws_batcher_max_delay_ms = 2
 # Интервал отправки фоновых холостых ключевых кадров VP8 при отсутствии трафика для удержания видео-трека на JVB (в миллисекундах)
 video_keepalive_interval_ms = 1000
 # video_keepalive_interval_ms = 500 # для CF WARP (более частый прогрев медиа-тракта через NAT WARP)
+
+# --- EDT micro-pacer для media_video (адаптивный пейсер, 0 = выкл) ---
+# Рекомендованные стартовые значения: 80/90 (~100/89 Мбит/с потолок, мягкий старт 32 Мбит/с и адаптация по BweReport);
+# для трансграничных/WARP каналов с узким плечом можно ограничить потолок до 200/350 (~40/23 Мбит/с).
+downlink_pacing_ns_per_byte = 80
+uplink_pacing_ns_per_byte = 90
+pacing_horizon_ns = 1500000
 
 # Глобальная политика RTCP / BWE для WebRTC по умолчанию (переопределяется полем `wrtc_bwe` в [[servers]]
 # или параметром `?bwe=...` в DSN):

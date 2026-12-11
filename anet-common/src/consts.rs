@@ -135,8 +135,9 @@ pub const WRTC_XMPP_RAW_WS_CHANNEL_CAPACITY: usize = 32;
 pub const WRTC_DUPLEX_BUFFER_SIZE: usize = 4 * 1024 * 1024;
 
 /// Параметры микро-батчирования и коалесценции пакетов в WebRTC.
-/// 12 КБ — оптимум пропускной способности Colibri-WS на чистом канале (для WARP можно задать 4096 через `ws_batcher_max_bytes` в конфиге).
-pub const WRTC_BATCHER_MAX_BYTES: usize = 12288;
+/// 4 КБ — безопасный дефолт Colibri-WS без HOL-задержек control-кадров (video-rx-stall, bwe-report) и с устойчивой работой через WARP/DPI.
+/// Для чистого режима `ws` на прямом канале без потерь можно поднять до 12288 через `ws_batcher_max_bytes`.
+pub const WRTC_BATCHER_MAX_BYTES: usize = 4096;
 pub const WRTC_BATCHER_MAX_DELAY_MS: u64 = 2;
 pub const WRTC_VIDEO_BATCH_MAX_PACKETS: usize = 16;
 pub const WRTC_UPLINK_BURST_MAX_PACKETS: usize = 64;
