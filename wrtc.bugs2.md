@@ -350,7 +350,7 @@
    - В `server.rs:170` заменить блокирующий `tun_writer.send(packet).await` на non-blocking `try_send` с rate-limited `warn!` (симметрично `client_registry.rs:1105` из `b32822e`).
    - В `servers/wrtc.rs:578, 594, 615` заменить немой `Err(TrySendError::Full(_)) => {}` на rate-limited `warn!`.
    - В `client.rs:1204` (`t2 -> tx_to_tun`) перевести запись в `tx_to_tun` на non-blocking `try_send` (tail-drop с rate-limited `warn!`), чтобы переполнение клиентского TUN никогда не блокировало `t2` и `video_rx_task`.
-3. **Защита от «зомби-сессий»**:
+3. **Защита от «зомби-сессий»** — ✅ исправлено в `@3a0777b`:
    - Не маскировать зависание TUN успешным прохождением userspace `PROBE_IDENTIFIER`; при атомарном teardown в `cleanup_running_session` гарантировать освобождение старого `TunManager` до старта новой сессии.
 
 #### Блок 2 — WRTC `twcc` / `AdaptiveVideoPacer` / JVB constraints
