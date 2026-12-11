@@ -20,7 +20,7 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use ed25519_dalek::SigningKey;
 use futures::future::join_all;
-use log::{error, info};
+use log::{error, info, warn};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -157,6 +157,8 @@ impl ANetServer {
         let probe_registry = self.registry.clone();
         let tun_writer = tx_tun.clone();
         tokio::spawn(async move {
+            let mut last_tun_drop_log: Option<tokio::time::Instant> = None;
+            let mut tun_drop_count: u64 = 0;
             while let Some(first_pkt) = client_pkt_rx.recv().await {
                 let mut current_pkt = Some(first_pkt);
                 let mut batch = 0usize;
@@ -167,8 +169,28 @@ impl ANetServer {
                                 .route_packet_to_ipv4(dst_ip, reply)
                                 .await;
                         }
-                    } else if tun_writer.send(packet).await.is_err() {
-                        return;
+                    } else {
+                        match tun_writer.try_send(packet) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                tun_drop_count += 1;
+                                if last_tun_drop_log
+                                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+                                {
+                                    warn!(
+                                        "[Server] TUN write queue full ({}), tail-dropped {} uplink packet(s)",
+                                        CHANNEL_BUFFER_SIZE,
+                                        tun_drop_count
+                                    );
+                                    last_tun_drop_log = Some(tokio::time::Instant::now());
+                                    tun_drop_count = 0;
+                                }
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                error!("[Server] TUN writer channel closed, stopping client_pkt_rx dispatcher.");
+                                return;
+                            }
+                        }
                     }
                     batch += 1;
                     if batch >= 64 {

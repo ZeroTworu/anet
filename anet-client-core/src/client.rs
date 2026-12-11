@@ -1050,6 +1050,8 @@ impl AnetClient {
         let route_manager_rx = self.route_manager.clone();
         let t2 = spawn(async move {
             let mut frame_reader = FrameReader::new();
+            let mut last_tun_drop_log: Option<Instant> = None;
+            let mut tun_drop_count: u64 = 0;
             'rx_loop: loop {
                 select! {
                     res = frame_reader.read_next_packet(&mut stream_reader) => {
@@ -1201,11 +1203,27 @@ impl AnetClient {
                                         }
                                     }
 
-                                    if tx_to_tun.send(packet).await.is_err() {
-                                        warn!("[Tunnel/Rx] Failed to send packet to TUN channel (channel closed or dropped).");
-                                        *reason_t2.lock().unwrap() = "Failed to send packet to TUN channel (channel closed or dropped)".to_string();
-                                        sig_t2.notify_one();
-                                        break 'rx_loop;
+                                    match tx_to_tun.try_send(packet) {
+                                        Ok(()) => {}
+                                        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                            tun_drop_count += 1;
+                                            if last_tun_drop_log
+                                                .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+                                            {
+                                                warn!(
+                                                    "[Tunnel/Rx] Client TUN write queue full, tail-dropped {} downlink packet(s)",
+                                                    tun_drop_count
+                                                );
+                                                last_tun_drop_log = Some(Instant::now());
+                                                tun_drop_count = 0;
+                                            }
+                                        }
+                                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                            warn!("[Tunnel/Rx] Failed to send packet to TUN channel (channel closed or dropped).");
+                                            *reason_t2.lock().unwrap() = "Failed to send packet to TUN channel (channel closed or dropped)".to_string();
+                                            sig_t2.notify_one();
+                                            break 'rx_loop;
+                                        }
                                     }
 
                                     match frame_reader.try_next_packet() {

@@ -477,6 +477,8 @@ pub async fn run_wrtc_server(
         let client_last_video_rx_rx = client_last_video_rx_ms.clone();
         let client_dl_video_stalled: Arc<DashMap<u16, u64>> = Arc::new(DashMap::new());
         let video_uplink_task = tokio::spawn(async move {
+            let mut last_tun_full_log: Option<tokio::time::Instant> = None;
+            let mut tun_full_drops: u64 = 0;
             while let Some(first_frame) = peer_video_rx.recv_video_frame().await {
                 let mut current_frame = Some(first_frame);
                 let mut drained = 0usize;
@@ -583,7 +585,20 @@ pub async fn run_wrtc_server(
                                                 "wrtc_video",
                                             );
                                         }
-                                        Err(mpsc::error::TrySendError::Full(_)) => {}
+                                        Err(mpsc::error::TrySendError::Full(_)) => {
+                                            tun_full_drops += 1;
+                                            if last_tun_full_log
+                                                .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+                                            {
+                                                warn!(
+                                                    "[WRTC Server Video IN] TUN uplink queue full for {}, tail-dropped {} packet(s)",
+                                                    client_info.assigned_ip,
+                                                    tun_full_drops
+                                                );
+                                                last_tun_full_log = Some(tokio::time::Instant::now());
+                                                tun_full_drops = 0;
+                                            }
+                                        }
                                         Err(mpsc::error::TrySendError::Closed(_)) => {
                                             return;
                                         }
@@ -620,7 +635,20 @@ pub async fn run_wrtc_server(
                                             "wrtc_video",
                                         );
                                     }
-                                    Err(mpsc::error::TrySendError::Full(_)) => {}
+                                    Err(mpsc::error::TrySendError::Full(_)) => {
+                                        tun_full_drops += 1;
+                                        if last_tun_full_log
+                                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+                                        {
+                                            warn!(
+                                                "[WRTC Server Video IN] TUN uplink queue full for {}, tail-dropped {} packet(s)",
+                                                client_info.assigned_ip,
+                                                tun_full_drops
+                                            );
+                                            last_tun_full_log = Some(tokio::time::Instant::now());
+                                            tun_full_drops = 0;
+                                        }
+                                    }
                                     Err(mpsc::error::TrySendError::Closed(_)) => {
                                         return;
                                     }
