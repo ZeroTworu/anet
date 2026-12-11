@@ -262,3 +262,101 @@
 > **Следующий шаг для проверки пропускной способности:** убрать `wrtc_bwe = "off"` из `server.toml` и `client.toml` (или выставить **`wrtc_bwe = "twcc"`** с обеих сторон), чтобы реально задействовать `AdaptiveVideoPacer` + `TwccSender`/`TwccReceiver` на Ktalk JVB.
 
 
+
+---
+
+## 9. Проверка `wrtc_bwe = "twcc"` на `v0.7.2-561-g22b5d67`: обвал `-R`, зависание TUN (общий баг QUIC + WRTC) и план исправлений
+
+Проведён прогон с явным `wrtc_bwe = "twcc"` на обеих сторонах (`09:47:53Z – 09:50:44Z`, бинарник `v0.7.2-561-g22b5d67`, т.е. до фикса инверсии гистерезиса `8d27400`, но сам гистерезис в этом прогоне не срабатывал).
+
+**Наблюдаемый симптом (воспроизводится также на stress test локального QUIC):**
+- На `iperf3 -P 4 -t 30` (upload): `6.50 Mbps` sender / `4.92 Mbps` receiver (`595 Retr`, на `09:48:35Z` сервер ловил `ForwardedSources: []` на 3 с, BWE проседал `19417 → 4318 kbps`, затем восстановился до `19561 kbps` к `09:49:04Z`).
+- На `iperf3 -P 4 -t 30 -R` (download, старт `09:49:21Z`):
+  - `0–1s`: `38.8 Mbps`
+  - `1–2s`: **`73.4 Mbps`**
+  - `2–3s`: `12.6 Mbps`
+  - `3.00–58.54s`: **полный `0.00 bits/sec` навсегда** (всего принято `14.9 MBytes`).
+- После реконнекта: **аутентификация проходит успешно, сессия поднимается, но пользовательского трафика нет**.
+
+---
+
+### 9.1. Факты из логов (`09:49:21Z – 09:50:44Z`), доказывающие локализацию
+
+1. `09:49:24Z`: клиент получает `ForwardedSources: []`, на сервере `estimatedDownlinkBandwidth` обваливается **`19561 → 3806 kbps`** и остаётся замороженным на `3806 kbps` до конца лога (`09:50:44Z`).
+2. `09:49:25Z → 09:49:29Z`: клиент выставляет `video-rx-stall: true`, сервер временно уходит в Colibri-WS, и уже через 4 секунды (`09:49:29Z`) JVB **возвращает видеопоток**:
+   - клиент: `ForwardedSources: ["72536a47-v0"]`, `Downlink VP8 video recovered` (`valid_v_rx=24153 (+2)`, `v_tx=26997 (+66)`);
+   - сервер: снимает `VideoRxStall` (`valid_v_rx=26505 (+66)`, `v_tx=24345 (+12)`).
+3. `09:50:10Z` (**через 46 секунд полного блэкаута трафика**):
+   - клиентский `[STATS]` печатает свежий **`RTT: 65.69ms`** (обновился с `65.95ms` на `09:49:10Z`), `Total Rx: 24.63 MiB (27551 pkts)`, `Total Tx: 24.51 MiB (31427 pkts)`;
+   - клиентский `health_task` (15s watchdog по отсутствию RX) **не срабатывает**;
+   - серверный `cleanup_inactive_clients(30)` **не выкидывает** `172.112.222.5` более 75 секунд;
+   - на сервере **ноль** предупреждений `[Registry] Downlink queue full` (`client_registry.rs:1105`) и **ноль** ошибок `Failed to write to TUN`.
+
+**Ключевой вывод:** сам транспорт между клиентом и сервером оставался живым — внутритуннельный `PROBE_IDENTIFIER` (ICMP `0x414E`) продолжал ходить с RTT `65.69ms`, поскольку перехватывается в userspace **до TUN** (`anet-server/src/servers/wrtc.rs:557` и `anet-client-core/src/client.rs:1070`). Замёрзла именно **граница TUN ↔ data-plane**, через которую ходит весь пользовательский трафик, но не ходит `PROBE`. (Этот же эффект ранее отмечался в `twcc` Run 1 — «клиентский TUN-tx перестал отправлять пакеты при живом PROBE RTT».)
+
+---
+
+### 9.2. Первопричины общего бага QUIC + WRTC (TUN / data-plane)
+
+В общем для всех транспортов слое (`anet-common/src/atun.rs`, `anet-server/src/server.rs`, `anet-client-core/src/client.rs`) сошлись три дефекта:
+
+1. **`anet-common/src/atun.rs:118, 128–202` — `device.split()` на `tun 0.8.14` + жадный `writer_task` без квоты (регрессия `fe1fe37`)**
+   - В `fe1fe37` `tokio::io::split(device)` заменён на `let (mut writer, mut reader) = device.split()?;` (`tun 0.8.14`), а `writer_task` переписан в цикл `writer.write_all(&packet).await` + `rx_to_tun.try_recv()` без лимита батча и без `yield_now()`.
+   - В `tun 0.8` разделённые `DeviceReader`/`DeviceWriter` работают поверх одного underlying Linux TUN fd / `AsyncFd`. Под тяжёлым двунаправленным `-R` (высокий поток данных в одну сторону + плотный поток TCP ACK в обратную — как в stress test QUIC, так и при `73.4 Mbps` burst в WRTC) две независимые задачи конкурентно поллят один fd, что приводит к потере/перезаписи readiness waker'а (`epoll` miss): **либо `reader_task`, либо `writer_task` навсегда зависает в `Poll::Pending` без ошибок в логе**.
+   - **Почему после реконнекта «auth прошёл, трафика нет»:**
+     - Серверный TUN (`anet-test64`) создаётся один раз на процесс `anet-server` (`server.rs:76`) и **переживает реконнекты клиентов**.
+     - Если завис серверный `reader_task`: пакеты из сети перестают читаться из `anet-test64` (`route_packet_to_ipv4` вообще не вызывается → 0 логов `Downlink queue full`), `PROBE` продолжает отвечать, любой реконнект клиента проходит ASTP auth, но трафика `0`.
+     - Если завис серверный `writer_task`: переполняется `tx_tun` → см. пункт 2.
+
+2. **`anet-server/src/server.rs:170` — блокирующий `tun_writer.send(packet).await` в едином глобальном диспетчере + немой дроп в WRTC**
+   - В `b32822e` убрали блокировку на выходе из TUN (`route_packet_to_ipv4` перевели на non-blocking `try_send`), **но на обратном пути (client → TUN) в `server.rs:170` остался блокирующий `tun_writer.send(packet).await`** (из `965a720`) внутри единственной глобальной задачи `client_pkt_rx`, обслуживающей все транспорты сразу.
+   - При подвисании `atun::writer_task` задача `client_pkt_rx` блокируется навсегда, `client_pkt_tx` (`4096`) заполняется:
+     - В **WRTC** (`servers/wrtc.rs:506, 557, 578, 594, 615`): `last_activity` обновляется до `try_send`, `PROBE_IDENTIFIER` отвечает до `try_send`, а реальные uplink-пакеты попадают в `Err(TrySendError::Full(_)) => {}` (**молча дропаются без единого лога**). В итоге RTT живой, `cleanup_inactive_clients` молчит, `iperf3 -R` не получает ACK и встаёт в `0.00 bits/sec`.
+     - В **QUIC** (`servers/quic.rs:189`): `t_tx.try_send(pkt)` забивается в `Full`, но `ServerAuthHandler` и `finalize_client` работают мимо TUN → после реконнекта auth успешен, маршрут зарегистрирован, трафика нет.
+
+3. **Неатомарный teardown клиентского TUN при реконнекте (`anet-common/src/atun.rs:128, 174` + `anet-client-core/src/client.rs:1204, 1771–1804`)**
+   - `reader_task` и `writer_task` в `atun.rs` запускаются как detached `tokio::spawn` без `JoinHandle` и без `CancellationToken`. При реконнекте `cleanup_running_session` ждёт `main_task` максимум `150ms`, абортит `t1`/`t2` и сразу сносит/пересоздаёт маршруты и новый `anet-client`, не дожидаясь освобождения старого TUN fd.
+   - В `client.rs:1204` (`t2`) стоит блокирующий `tx_to_tun.send(packet).await`: если залипает клиентский `writer_task`, останавливается `t2` → забиваются `duplex` и `tun_inject_tx` в WRTC (`transport/wrtc.rs:1922, 1933`).
+
+> **Экспресс-проверка (сервер vs клиент при воспроизведении):** при зависании трафика сравнить счётчики `ip -s link show anet-test64` (сервер) и `ip -s link show anet-client` (клиент), а также проверить, лечит ли перезапуск одного только клиента или требуется рестарт `anet-server`. Поскольку `atun.rs` общий, исправление нужно применять с обеих сторон.
+
+---
+
+### 9.3. WRTC-специфичные причины обвала в режиме `wrtc_bwe = "twcc"`
+
+1. **Конфликт `AdaptiveVideoPacer` (`anet-common/src/wrtc/colibri.rs:574–644`) с реальным JVB BWE и `SO_RCVBUF = 416 KiB`:**
+   - В `peer.rs:2423–2432` двусторонний TWCC (`TwccSender` + `TwccReceiver 20ms`) + NACK + RTCP SR/RR включены и работают.
+   - Однако `AdaptiveVideoPacer` из `dfff359` имеет:
+     - `min_ns = 64` (~125 Mbps), `initial = 100` (~80 Mbps), и **жёсткий пол `max_ns = 160` (~50 Mbps)** — пейсер физически **не может** замедлиться ниже `50 Mbps` даже при `stall` или обвале BWE;
+     - фильтр `jvb_bwe_bps.filter(|&b| b >= 50_000_000)` (`colibri.rs:634`), который был добавлен, чтобы номинальные `20 Mbps` на простое не резали чистый канал, но в результате **игнорирует и падение BWE (`19561 → 3806 kbps`)**.
+   - На `1–2s` теста `-R` сервер выстреливает **`73.4 Mbps`** в JVB (где `estimatedDownlinkBandwidth = 19.5 Mbps`) и клиентский сокет `SO_RCVBUF = 416 KiB` (переполнение буфера ядра за ~45 мс) → массовые UDP-потери → на `09:49:24Z` JVB выдаёт `ForwardedSources: []` и роняет BWE до `3806 kbps`, откуда тот уже не поднимается. Этот же `73.4 Mbps` burst триггерит зависание `atun.rs`.
+
+2. **Перелив на клиентском upload (`6.50 / 4.92 Mbps`, `595 Retr`):**
+   - На клиентском uplink (`transport/wrtc.rs:1162`) стоит тот же `AdaptiveVideoPacer` с полом `50 Mbps`, что на `09:48:35Z` вызывает `595 Retr`, 3-секундный `ForwardedSources: []` на сервере и просадку BWE `19417 → 4318 kbps`.
+
+3. **Понижение `SenderSourceConstraints maxHeight: 180` при уходе старого участника (`09:48:30Z`):**
+   - После выхода старой сессии сервера `5d546a47` из MUC мост JVB пересчитал ограничения и прислал активному серверу `72536a47` команду `SenderSourceConstraints { sourceName: "72536a47-v0", maxHeight: 180 }`. Клиент шлёт `ReceiverVideoConstraints (maxHeight: 1080)` однократно при подключении (`09:48:10Z`) и не переподтверждает его после таких событий.
+
+---
+
+### 9.4. План исправлений (кроссплатформенно, без клиентского `sysctl`)
+
+#### Блок 1 — Общий слой TUN и data-plane (чинит QUIC и WRTC)
+1. **`anet-common/src/atun.rs`**:
+   - Убрать `device.split()` на `tun 0.8.14` и detached `tokio::spawn`.
+   - Перевести `TunManager` на единый actor-loop, эксклюзивно владеющий `device`, с честным чередованием `read_buf` и bounded-батча записи (до 32–64 пакетов за итерацию с возвратом в `select!`).
+   - Добавить явный механизм остановки (`CancellationToken` / `shutdown`) и ожидание завершения actor-таски (закрытие TUN fd) перед `restore_routes()` и пересозданием интерфейса при реконнекте.
+2. **`anet-server/src/server.rs:170` & `anet-server/src/servers/wrtc.rs:578, 594, 615` & `anet-client-core/src/client.rs:1204`**:
+   - В `server.rs:170` заменить блокирующий `tun_writer.send(packet).await` на non-blocking `try_send` с rate-limited `warn!` (симметрично `client_registry.rs:1105` из `b32822e`).
+   - В `servers/wrtc.rs:578, 594, 615` заменить немой `Err(TrySendError::Full(_)) => {}` на rate-limited `warn!`.
+   - В `client.rs:1204` (`t2 -> tx_to_tun`) перевести запись в `tx_to_tun` на non-blocking `try_send` (tail-drop с rate-limited `warn!`), чтобы переполнение клиентского TUN никогда не блокировало `t2` и `video_rx_task`.
+3. **Защита от «зомби-сессий»**:
+   - Не маскировать зависание TUN успешным прохождением userspace `PROBE_IDENTIFIER`; при атомарном teardown в `cleanup_running_session` гарантировать освобождение старого `TunManager` до старта новой сессии.
+
+#### Блок 2 — WRTC `twcc` / `AdaptiveVideoPacer` / JVB constraints
+4. **`anet-common/src/wrtc/colibri.rs` (`AdaptiveVideoPacer`)**:
+   - Снять жёсткий пол `max_ns = 160` (`50 Mbps`) — расширить диапазон back-off (например до `~2 Mbps`), чтобы при `stall` или обвале BWE пейсер действительно мог снизить темп и дать JVB / клиентскому `SO_RCVBUF = 416 KiB` разгрузиться.
+   - Учитывать реальные сигналы JVB BWE и резкое падение `estimatedDownlinkBandwidth` (например, `19561 → 3806 kbps`) вместо полного игнорирования всего ниже `50 Mbps`, с мягким пробингом вверх при стабильном приёме (чтобы не душить чистый канал выше `20 Mbps`, но и не взрывать `416 KiB` сокет мгновенным burst `73+ Mbps`).
+   - Применить корректный диапазон back-off и для клиентского `ul_pacer` (`transport/wrtc.rs:1162`).
+5. **Восстановление видеоограничений (`SenderSourceConstraints maxHeight < 720`)**:
+   - При получении сервером пониженных `SenderSourceConstraints` (например `maxHeight: 180` после ухода старого участника) или смене состава MUC переподтверждать клиентские `ReceiverVideoConstraints (maxHeight: 1080)`.
