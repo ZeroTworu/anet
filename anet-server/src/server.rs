@@ -164,10 +164,13 @@ impl ANetServer {
                 let mut batch = 0usize;
                 while let Some(packet) = current_pkt.take() {
                     if let Some(reply) = handle_in_tunnel_icmp_probe(&packet) {
-                        if let Some(dst_ip) = extract_ip_dst(&reply) {
-                            probe_registry
-                                .route_packet_to_ipv4(dst_ip, reply)
-                                .await;
+                        // Не маскируем переполненный/зависший TUN фальшивыми PROBE-ответами
+                        if tun_writer.capacity() > 0 {
+                            if let Some(dst_ip) = extract_ip_dst(&reply) {
+                                probe_registry
+                                    .route_packet_to_ipv4(dst_ip, reply)
+                                    .await;
+                            }
                         }
                     } else {
                         match tun_writer.try_send(packet) {

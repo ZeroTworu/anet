@@ -1,3 +1,7 @@
+#[cfg(not(target_os = "windows"))]
+use anet_common::atun::TunShutdownHandle;
+use std::sync::Mutex;
+
 /// Единая фабрика TUN-интерфейса для десктопных платформ (`anet-client-cli` и `anet-client-gui`).
 ///
 /// - **Windows**: прямая реализация поверх `wintun.dll` + `netsh` (`CREATE_NO_WINDOW`).
@@ -10,6 +14,10 @@ pub struct DesktopTunFactory {
     tun_name: String,
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     per_app_mode: bool,
+    #[cfg(not(target_os = "windows"))]
+    active_shutdown: Mutex<Option<TunShutdownHandle>>,
+    #[cfg(target_os = "windows")]
+    active_done: Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
 }
 
 impl DesktopTunFactory {
@@ -17,6 +25,10 @@ impl DesktopTunFactory {
         Self {
             tun_name,
             per_app_mode,
+            #[cfg(not(target_os = "windows"))]
+            active_shutdown: Mutex::new(None),
+            #[cfg(target_os = "windows")]
+            active_done: Mutex::new(None),
         }
     }
 }
@@ -128,6 +140,7 @@ mod windows_impl {
             &self,
             auth: &AuthResponse,
         ) -> Result<(mpsc::Sender<Bytes>, mpsc::Receiver<Bytes>, String)> {
+            self.shutdown_active_tun().await;
             let dll_path = Self::resolve_wintun_dll_path()?;
             info!(
                 "Step 1: Loading '{}' & creating adapter '{}'...",
@@ -329,6 +342,9 @@ mod windows_impl {
             // Асинхронный монитор жизни адаптера:
             // Ждет закрытия канала tx_from_tun (когда клиент завершает сессию),
             // останавливает сессию Wintun, дожидается выхода reader/writer потоков и удаляет адаптер из ОС.
+            let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+            *self.active_done.lock().unwrap() = Some(done_rx);
+
             let tx_monitor = tx_from_tun.clone();
             tokio::spawn(async move {
                 tx_monitor.closed().await;
@@ -358,9 +374,29 @@ mod windows_impl {
                 })
                 .await
                 .ok();
+                let _ = done_tx.send(true);
             });
 
             Ok((tx_to_tun, rx_from_tun, target_name))
+        }
+
+        async fn shutdown_active_tun(&self) {
+            let rx_opt = {
+                let mut guard = self.active_done.lock().unwrap();
+                guard.take()
+            };
+            if let Some(mut rx) = rx_opt {
+                if !*rx.borrow() {
+                    let _ = tokio::time::timeout(Duration::from_millis(1200), async {
+                        while rx.changed().await.is_ok() {
+                            if *rx.borrow() {
+                                break;
+                            }
+                        }
+                    })
+                    .await;
+                }
+            }
         }
     }
 }
@@ -377,6 +413,7 @@ mod portable_impl {
     use anet_common::tun_params::TunParams;
     use anyhow::Result;
     use bytes::Bytes;
+    use std::time::Duration;
     use tokio::sync::mpsc;
 
     #[async_trait::async_trait]
@@ -385,10 +422,22 @@ mod portable_impl {
             &self,
             auth: &AuthResponse,
         ) -> Result<(mpsc::Sender<Bytes>, mpsc::Receiver<Bytes>, String)> {
+            self.shutdown_active_tun().await;
             let params = TunParams::from_auth_response(auth, &self.tun_name);
             let mut manager = TunManager::new(params)?;
             let result = manager.run_with_name().await?;
+            *self.active_shutdown.lock().unwrap() = Some(result.shutdown_handle);
             Ok((result.tx, result.rx, result.interface_name))
+        }
+
+        async fn shutdown_active_tun(&self) {
+            let handle_opt = {
+                let mut guard = self.active_shutdown.lock().unwrap();
+                guard.take()
+            };
+            if let Some(handle) = handle_opt {
+                handle.shutdown_and_wait(Duration::from_millis(800)).await;
+            }
         }
     }
 }

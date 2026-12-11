@@ -775,6 +775,8 @@ impl AnetClient {
 
         let last_rx_time = Arc::new(AtomicU64::new(0));
         let last_tx_time = Arc::new(AtomicU64::new(0));
+        let last_data_rx_time = Arc::new(AtomicU64::new(0));
+        let last_data_tx_time = Arc::new(AtomicU64::new(0));
 
         let total_rx_bytes = Arc::new(AtomicU64::new(0));
         let total_tx_bytes = Arc::new(AtomicU64::new(0));
@@ -883,6 +885,7 @@ impl AnetClient {
         let (mut stream_reader, mut stream_writer) = io_split(result.vpn_stream);
 
         let tx_time = last_tx_time.clone();
+        let data_tx_time = last_data_tx_time.clone();
         let tx_start = session_start;
         let tx_bytes = total_tx_bytes.clone();
         let tx_packets = total_tx_packets.clone();
@@ -993,6 +996,7 @@ impl AnetClient {
                 };
 
                 write_buf.clear();
+                let mut has_user_tx = false;
                 if is_probe {
                     frame_packet_into(&mut write_buf, &packet);
                 } else if should_forward_to_tunnel(&packet) {
@@ -1000,6 +1004,7 @@ impl AnetClient {
                     let len = packet.len() as u64;
                     tx_bytes.fetch_add(len, Ordering::Relaxed);
                     tx_packets.fetch_add(1, Ordering::Relaxed);
+                    has_user_tx = true;
                     frame_packet_into(&mut write_buf, &packet);
                 }
 
@@ -1015,6 +1020,7 @@ impl AnetClient {
                                 let len = p.len() as u64;
                                 tx_bytes.fetch_add(len, Ordering::Relaxed);
                                 tx_packets.fetch_add(1, Ordering::Relaxed);
+                                has_user_tx = true;
                                 frame_packet_into(&mut write_buf, &p);
                             }
                         }
@@ -1025,7 +1031,11 @@ impl AnetClient {
                 if write_buf.is_empty() {
                     continue;
                 }
-                tx_time.store(tx_start.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let now_tx_us = tx_start.elapsed().as_micros() as u64;
+                tx_time.store(now_tx_us, Ordering::Relaxed);
+                if has_user_tx {
+                    data_tx_time.store(now_tx_us, Ordering::Relaxed);
+                }
 
                 // ВНИМАНИЕ: ЗДЕСЬ УДАЛЁН flush().await, ИНАЧЕ QUIC И SSH РАБОТАЮЮТ КАК STOP-AND-WAIT
                 if let Err(e) = stream_writer.write_all(&write_buf).await {
@@ -1042,6 +1052,7 @@ impl AnetClient {
         let rx_packets = total_rx_packets.clone();
         let sig_t2 = reconnect_signal.clone();
         let reason_t2 = disconnect_reason.clone();
+        let data_rx_time = last_data_rx_time.clone();
         let last_rtt_rx = last_rtt_us.clone();
         let last_reply_rx = last_reply_us.clone();
         let probe_start_rx = session_start;
@@ -1058,7 +1069,6 @@ impl AnetClient {
                         match res {
                             Ok(Some(first_packet)) => {
                                 let batch_rx_us = probe_start_rx.elapsed().as_micros() as u64;
-                                rx_time.store(batch_rx_us, Ordering::Relaxed);
                                 let mut current_pkt = Some(first_packet);
                                 while let Some(packet) = current_pkt.take() {
                                     // Перехватываем внутритуннельные ICMP Echo Reply:
@@ -1087,6 +1097,9 @@ impl AnetClient {
 
                                             last_rtt_rx.store(smoothed_us.max(100), Ordering::Relaxed);
                                             last_reply_rx.store(batch_rx_us, Ordering::Relaxed);
+                                            if tx_to_tun.capacity() > 0 {
+                                                rx_time.store(batch_rx_us, Ordering::Relaxed);
+                                            }
                                             ConnectivityMonitor::update_tunnel_rtt_ms(
                                                 Some((smoothed_us / 1000).max(1)),
                                             );
@@ -1111,6 +1124,10 @@ impl AnetClient {
                                         ) {
                                             let rtt_ms = (batch_rx_us.saturating_sub(sent_ts_us) / 1000).max(1);
                                             let idx = seq_idx.saturating_sub(1) as usize;
+                                            if tx_to_tun.capacity() > 0 {
+                                                rx_time.store(batch_rx_us, Ordering::Relaxed);
+                                            }
+                                            data_rx_time.store(batch_rx_us, Ordering::Relaxed);
                                             ConnectivityMonitor::record_in_tunnel_global_probe(idx, rtt_ms);
                                             match frame_reader.try_next_packet() {
                                                 Ok(next_opt) => {
@@ -1133,6 +1150,10 @@ impl AnetClient {
                                         ) {
                                             let rtt_ms = (batch_rx_us.saturating_sub(sent_ts_us) / 1000).max(1);
                                             let idx = seq_idx.saturating_sub(1) as usize;
+                                            if tx_to_tun.capacity() > 0 {
+                                                rx_time.store(batch_rx_us, Ordering::Relaxed);
+                                            }
+                                            data_rx_time.store(batch_rx_us, Ordering::Relaxed);
                                             ConnectivityMonitor::record_in_tunnel_domestic_probe(idx, rtt_ms);
                                             match frame_reader.try_next_packet() {
                                                 Ok(next_opt) => {
@@ -1174,6 +1195,10 @@ impl AnetClient {
                                             let rm_bg = route_manager_rx.clone();
                                             let tun_tx_bg = tx_to_tun.clone();
                                             let pkt_bg = packet.clone();
+                                            if tx_to_tun.capacity() > 0 {
+                                                rx_time.store(batch_rx_us, Ordering::Relaxed);
+                                            }
+                                            data_rx_time.store(batch_rx_us, Ordering::Relaxed);
                                             let dns_rx_task = spawn(async move {
                                                 let _ = rm_bg.add_bypass_routes(&routes).await;
                                                 info!(
@@ -1204,7 +1229,10 @@ impl AnetClient {
                                     }
 
                                     match tx_to_tun.try_send(packet) {
-                                        Ok(()) => {}
+                                        Ok(()) => {
+                                            rx_time.store(batch_rx_us, Ordering::Relaxed);
+                                            data_rx_time.store(batch_rx_us, Ordering::Relaxed);
+                                        }
                                         Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                                             tun_drop_count += 1;
                                             if last_tun_drop_log
@@ -1330,6 +1358,9 @@ impl AnetClient {
         let monitor_reconnect = reconnect_signal.clone();
         let rx_check = last_rx_time.clone();
         let tx_check = last_tx_time.clone();
+        let data_rx_check = last_data_rx_time.clone();
+        let data_tx_check = last_data_tx_time.clone();
+        let tx_pkts_check = total_tx_packets.clone();
         let health_start = session_start;
         let quic_conn = result.connection.clone();
         let reason_health = disconnect_reason.clone();
@@ -1341,6 +1372,8 @@ impl AnetClient {
             let has_probes = client_ip_opt.is_some() && gateway_ip_opt.is_some();
             let mut is_initial_phase = true;
             let mut stalled_counter: u32 = 0;
+            let mut last_seen_data_rx_us: u64 = 0;
+            let mut tx_pkts_at_last_data_rx: u64 = 0;
             let mut probe_seq: u16 = 50000;
             let mut last_wall_clock = SystemTime::now();
             let mut last_mono_instant = Instant::now();
@@ -1365,6 +1398,8 @@ impl AnetClient {
                     let now_us = health_start.elapsed().as_micros() as u64;
                     rx_check.store(now_us, Ordering::Relaxed);
                     tx_check.store(now_us, Ordering::Relaxed);
+                    data_rx_check.store(now_us, Ordering::Relaxed);
+                    data_tx_check.store(now_us, Ordering::Relaxed);
                     stalled_counter = 0;
                     continue;
                 }
@@ -1519,6 +1554,44 @@ impl AnetClient {
                         }
                     } else {
                         stalled_counter = 0;
+                        // Защита от «зомби-сессии»: userspace PROBE_IDENTIFIER может отвечать,
+                        // даже если реальный TUN/data-plane завис. Если идут активные исходящие
+                        // пользовательские пакеты (>= 20), а ни payload, ни внешние ICMP-зонды
+                        // (WORLD/DOMESTIC, идущие через серверный TUN) не отвечают > 20с — реконнект.
+                        let data_rx_us = data_rx_check.load(Ordering::Relaxed);
+                        let data_tx_us = data_tx_check.load(Ordering::Relaxed);
+                        let current_tx_pkts = tx_pkts_check.load(Ordering::Relaxed);
+                        if data_rx_us != last_seen_data_rx_us {
+                            last_seen_data_rx_us = data_rx_us;
+                            tx_pkts_at_last_data_rx = current_tx_pkts;
+                        }
+                        let elapsed_data_rx = Duration::from_micros(now_us.saturating_sub(data_rx_us));
+                        let elapsed_data_tx = Duration::from_micros(now_us.saturating_sub(data_tx_us));
+                        let new_tx_pkts_without_rx = current_tx_pkts.saturating_sub(tx_pkts_at_last_data_rx);
+                        if data_tx_us > 0
+                            && elapsed_data_tx < Duration::from_secs(6)
+                            && new_tx_pkts_without_rx >= 20
+                            && elapsed_data_rx > Duration::from_secs(20)
+                        {
+                            warn!(
+                                "[Health] TUN data-plane blackhole detected: {} user TX pkts with 0 payload/external RX for {:.1}s despite live PROBE. Triggering reconnect...",
+                                new_tx_pkts_without_rx,
+                                elapsed_data_rx.as_secs_f64()
+                            );
+                            status("[Health] TUN data-plane stalled. Reconnecting...");
+                            *reason_health.lock().unwrap() = format!(
+                                "TUN data-plane blackhole: {} TX pkts with 0 payload/external RX for {:.1}s",
+                                new_tx_pkts_without_rx,
+                                elapsed_data_rx.as_secs_f64()
+                            );
+                            client_state(
+                                ClientState::Reconnecting,
+                                "TUN data-plane stalled; reconnecting".to_string(),
+                                None,
+                            );
+                            monitor_reconnect.notify_one();
+                            break;
+                        }
                     }
                 }
             }
@@ -1817,6 +1890,10 @@ impl AnetClient {
             let _ = timeout(Duration::from_millis(100), &mut running.main_task).await;
         }
 
+        // Гарантируем закрытие старого TUN fd / удаление адаптера до восстановления маршрутов
+        // и повторного создания интерфейса при реконнекте.
+        self.tun_factory.shutdown_active_tun().await;
+
         let _ = self.dns_manager.restore_dns(&running.iface_name);
         let _ = self.route_manager.restore_routes().await;
     }
@@ -1856,6 +1933,7 @@ impl AnetClient {
             info!("[Core] Stopping VPN (cancelling active connection attempt)...");
             status("[Core] Stopping VPN...");
             client_state(ClientState::Stopping, "Stopping VPN", None);
+            self.tun_factory.shutdown_active_tun().await;
             let _ = self.route_manager.restore_routes().await;
         } else {
             info!("[Core] VPN Stopped (no active session).");

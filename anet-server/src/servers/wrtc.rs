@@ -501,11 +501,13 @@ pub async fn run_wrtc_server(
                     if let Ok(decrypted) = unwrap_packet_bytes(&client_info.cipher, raw_astp) {
                         let now_ms = peer_video_rx.start_instant.elapsed().as_millis() as u64;
                         client_last_video_rx_rx.insert(client_tag, now_ms);
-                        let now_epoch = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs();
-                        client_info.last_activity.store(now_epoch, Ordering::Relaxed);
+                        if tun_clone_video.capacity() > 0 {
+                            let now_epoch = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs();
+                            client_info.last_activity.store(now_epoch, Ordering::Relaxed);
+                        }
                         let is_first_rx = client_video_warmed_rx.insert(client_tag);
                         let is_warmup_probe = decrypted.len() == VIDEO_WARMUP_PAYLOAD.len()
                             && decrypted.starts_with(&[
@@ -557,22 +559,24 @@ pub async fn run_wrtc_server(
                                 let pkt_len = sub_pkt.len();
                                 if pkt_len >= WRTC_MIN_IP_PACKET_LEN {
                                     if let Some(reply) = handle_in_tunnel_icmp_probe(&sub_pkt) {
-                                        let seq = client_info
-                                            .sequence
-                                            .fetch_add(1, Ordering::Relaxed);
-                                        if let Ok(enc_buf) = wrap_packet_slice_with_headroom(
-                                            &client_info.cipher,
-                                            &client_info.nonce_prefix,
-                                            seq,
-                                            &reply,
-                                            VP8_ASTP_PREFIX_LEN,
-                                        ) {
-                                            let peer_icmp = peer_video_rx.clone();
-                                            tokio::spawn(async move {
-                                                let _ = peer_icmp
-                                                    .send_video_frame_preallocated(client_tag, enc_buf)
-                                                    .await;
-                                            });
+                                        if tun_clone_video.capacity() > 0 {
+                                            let seq = client_info
+                                                .sequence
+                                                .fetch_add(1, Ordering::Relaxed);
+                                            if let Ok(enc_buf) = wrap_packet_slice_with_headroom(
+                                                &client_info.cipher,
+                                                &client_info.nonce_prefix,
+                                                seq,
+                                                &reply,
+                                                VP8_ASTP_PREFIX_LEN,
+                                            ) {
+                                                let peer_icmp = peer_video_rx.clone();
+                                                tokio::spawn(async move {
+                                                    let _ = peer_icmp
+                                                        .send_video_frame_preallocated(client_tag, enc_buf)
+                                                        .await;
+                                                });
+                                            }
                                         }
                                         continue;
                                     }
@@ -607,22 +611,24 @@ pub async fn run_wrtc_server(
                             }
                         } else if decrypted.len() >= WRTC_MIN_IP_PACKET_LEN {
                             if let Some(reply) = handle_in_tunnel_icmp_probe(&decrypted) {
-                                let seq = client_info
-                                    .sequence
-                                    .fetch_add(1, Ordering::Relaxed);
-                                if let Ok(enc_buf) = wrap_packet_slice_with_headroom(
-                                    &client_info.cipher,
-                                    &client_info.nonce_prefix,
-                                    seq,
-                                    &reply,
-                                    VP8_ASTP_PREFIX_LEN,
-                                ) {
-                                    let peer_icmp = peer_video_rx.clone();
-                                    tokio::spawn(async move {
-                                        let _ = peer_icmp
-                                            .send_video_frame_preallocated(client_tag, enc_buf)
-                                            .await;
-                                    });
+                                if tun_clone_video.capacity() > 0 {
+                                    let seq = client_info
+                                        .sequence
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    if let Ok(enc_buf) = wrap_packet_slice_with_headroom(
+                                        &client_info.cipher,
+                                        &client_info.nonce_prefix,
+                                        seq,
+                                        &reply,
+                                        VP8_ASTP_PREFIX_LEN,
+                                    ) {
+                                        let peer_icmp = peer_video_rx.clone();
+                                        tokio::spawn(async move {
+                                            let _ = peer_icmp
+                                                .send_video_frame_preallocated(client_tag, enc_buf)
+                                                .await;
+                                        });
+                                    }
                                 }
                             } else {
                                 let packet_len = decrypted.len();

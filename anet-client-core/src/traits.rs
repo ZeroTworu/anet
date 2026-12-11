@@ -58,4 +58,8 @@ pub trait TunFactory: Send + Sync {
         auth: &AuthResponse,
     ) -> Result<(mpsc::Sender<Bytes>, mpsc::Receiver<Bytes>, String)>;
     // Возвращает: (Tx Channel, Rx Channel, Interface Name)
+
+    /// Дожидается полного завершения фоновой задачи TUN / удаления адаптера
+    /// перед восстановлением маршрутов и пересозданием интерфейса при реконнекте.
+    async fn shutdown_active_tun(&self) {}
 }
