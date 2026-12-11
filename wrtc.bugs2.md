@@ -354,7 +354,7 @@
    - Не маскировать зависание TUN успешным прохождением userspace `PROBE_IDENTIFIER`; при атомарном teardown в `cleanup_running_session` гарантировать освобождение старого `TunManager` до старта новой сессии.
 
 #### Блок 2 — WRTC `twcc` / `AdaptiveVideoPacer` / JVB constraints
-4. **`anet-common/src/wrtc/colibri.rs` (`AdaptiveVideoPacer`)**:
+4. **`anet-common/src/wrtc/colibri.rs` (`AdaptiveVideoPacer`)** — ✅ исправлено в `@4fafebe`:
    - Снять жёсткий пол `max_ns = 160` (`50 Mbps`) — расширить диапазон back-off (например до `~2 Mbps`), чтобы при `stall` или обвале BWE пейсер действительно мог снизить темп и дать JVB / клиентскому `SO_RCVBUF = 416 KiB` разгрузиться.
    - Учитывать реальные сигналы JVB BWE и резкое падение `estimatedDownlinkBandwidth` (например, `19561 → 3806 kbps`) вместо полного игнорирования всего ниже `50 Mbps`, с мягким пробингом вверх при стабильном приёме (чтобы не душить чистый канал выше `20 Mbps`, но и не взрывать `416 KiB` сокет мгновенным burst `73+ Mbps`).
    - Применить корректный диапазон back-off и для клиентского `ul_pacer` (`transport/wrtc.rs:1162`).
