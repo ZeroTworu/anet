@@ -2094,6 +2094,13 @@ impl WrtcPeer {
                                         let send_res = timeout(
                                             write_timeout_dur,
                                             async {
+                                                // Управляющие кадры (video-rx-stall, bwe-report, ping) всегда уходят
+                                                // в TCP-сокет первыми перед bulk-батчем, исключая HOL-задержку.
+                                                while let Ok(ctrl_text) = ws_ctrl_rx.try_recv() {
+                                                    ws_stream
+                                                        .feed(WsMessage::Text(ctrl_text.into()))
+                                                        .await?;
+                                                }
                                                 ws_stream
                                                     .feed(WsMessage::Text(json_text.into()))
                                                     .await?;

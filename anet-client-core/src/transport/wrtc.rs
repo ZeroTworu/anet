@@ -24,7 +24,8 @@ use anet_common::wrtc::{
     batcher::{flush_wrtc_batcher, is_priority_ip_packet, unpack_batch, PacketBatcher},
     colibri::{
         client_tag_from_ip, compute_server_endpoint_suffix_from_b64, verify_beacon,
-        AdaptiveVideoPacer, ColibriMessage, ReceiverVideoConstraints, WrtcMessage, WrtcMode,
+        AdaptiveVideoPacer, ColibriMessage, ReceiverVideoConstraints, WsFallbackBulkLimiter,
+        WrtcMessage, WrtcMode,
     },
     jingle::{
         filter_p2p_sdp_relay_only, is_valid_jvb_candidate_ip, parse_jingle_session, JingleAction,
@@ -1195,6 +1196,10 @@ impl ClientTransport for WrtcTransport {
             stall_check_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
             let mut ul_pacer = AdaptiveVideoPacer::new(uplink_pacing_ns_per_byte);
             let mut pacing_next_at = TokioInstant::now();
+            let mut ws_stall_bulk_limiter = WsFallbackBulkLimiter::new(
+                4_000,
+                Duration::from_millis(12),
+            );
 
             if wrtc_mode == WrtcMode::MediaVideo || wrtc_mode == WrtcMode::Auto {
                 peer_tx.force_next_keyframe();
@@ -1410,7 +1415,7 @@ impl ClientTransport for WrtcTransport {
                                                         let astp_slice = frozen.slice(VP8_ASTP_PREFIX_LEN..);
                                                         if is_prio_pkt {
                                                             batcher.push_priority(astp_slice);
-                                                        } else {
+                                                        } else if ws_stall_bulk_limiter.allow(astp_slice.len()) {
                                                             batcher.push_bulk(astp_slice);
                                                         }
                                                         if batcher.should_flush() {
@@ -1465,7 +1470,9 @@ impl ClientTransport for WrtcTransport {
                                             if !sent_p2p {
                                                 if is_prio_pkt {
                                                     batcher.push_priority(enc_bytes);
-                                                } else {
+                                                } else if !dl_video_stalled
+                                                    || ws_stall_bulk_limiter.allow(enc_bytes.len())
+                                                {
                                                     batcher.push_bulk(enc_bytes);
                                                 }
                                                 if batcher.should_flush() {

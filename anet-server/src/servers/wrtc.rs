@@ -19,7 +19,8 @@ use anet_common::wrtc::{
     batcher::{flush_wrtc_batcher, is_priority_ip_packet, unpack_batch, PacketBatcher},
     colibri::{
         client_tag_from_ip, compute_server_endpoint_suffix, generate_server_endpoint_id,
-        sign_beacon, AdaptiveVideoPacer, ColibriMessage, ReceiverVideoConstraints, WrtcMessage,
+        sign_beacon, AdaptiveVideoPacer, ColibriMessage, ReceiverVideoConstraints,
+        WsFallbackBulkLimiter, WrtcMessage,
         WrtcMode,
     },
     jingle::{filter_p2p_sdp_relay_only, JingleAction},
@@ -1489,6 +1490,10 @@ pub async fn run_wrtc_server(
                                                     let mut bulk_q: VecDeque<Bytes> = VecDeque::with_capacity(WRTC_DL_BULK_QUEUE_CAP);
                                                     let mut dl_pacer = AdaptiveVideoPacer::new(downlink_pacing_ns_per_byte);
                                                     let mut dl_pacing_next_at = Instant::now();
+                                                    let mut ws_stall_bulk_limiter = WsFallbackBulkLimiter::new(
+                                                        4_000,
+                                                        Duration::from_millis(12),
+                                                    );
                                                     let mut uplink_video_stalled = false;
                                                     let mut last_constraints_sent_ms = 0u64;
                                                     let mut last_bwe_report_bps = 0u64;
@@ -1846,11 +1851,12 @@ pub async fn run_wrtc_server(
                                                                                     && (peer_downlink.has_ws.load(Ordering::Relaxed)
                                                                                         || peer_downlink.dc_is_open.load(Ordering::Relaxed))
                                                                                 {
-                                                                                    // До прогрева видео дублируем ASTP-срез в WS/DC батчер без копирования
+                                                                                    // До прогрева видео дублируем ASTP-срез в WS/DC батчер без копирования;
+                                                                                    // bulk ограничиваем (~2 Мбит/с), чтобы не забивать TCP-буфер Colibri-WS.
                                                                                     let astp_slice = frozen.slice(VP8_ASTP_PREFIX_LEN..);
                                                                                     if is_prio_pkt {
                                                                                         batcher.push_priority(astp_slice);
-                                                                                    } else {
+                                                                                    } else if ws_stall_bulk_limiter.allow(astp_slice.len()) {
                                                                                         batcher.push_bulk(astp_slice);
                                                                                     }
                                                                                     if batcher.should_flush() {
@@ -1979,11 +1985,15 @@ pub async fn run_wrtc_server(
                                                                             }
                                                                         }
 
-                                                                        // 2. Если P2P и Video не сработали (или пакет > server_tun_mtu / клиент в WS режиме), шлем через батчер (Colibri-WS/DC)
+                                                                        // 2. Если P2P и Video не сработали (или пакет > server_tun_mtu / клиент в WS режиме), шлем через батчер (Colibri-WS/DC).
+                                                                        // Во время dl_stalled ограничиваем bulk-поток в WS (~2 Мбит/с), чтобы control-кадры
+                                                                        // (video-rx-stall: false, bwe-report) и priority ACK/DNS проходили без многосекундного HOL.
                                                                         if !sent {
                                                                             if is_prio_pkt {
                                                                                 batcher.push_priority(enc_bytes);
-                                                                            } else {
+                                                                            } else if !dl_stalled
+                                                                                || ws_stall_bulk_limiter.allow(enc_bytes.len())
+                                                                            {
                                                                                 batcher.push_bulk(enc_bytes);
                                                                             }
                                                                             if batcher.should_flush() {

@@ -837,3 +837,41 @@ impl AdaptiveVideoPacer {
         self.current_ns_per_byte
     }
 }
+
+/// Лёгкий неблокирующий ограничитель темпа bulk-трафика для резервного `Colibri-WS/DC`
+/// во время `video-rx-stall` или прогрева видеоканала.
+/// Приоритетные пакеты (TCP ACK, DNS, управляющие кадры) всегда проходят без ограничений,
+/// а bulk-трафик удерживается в безопасном коридоре (~2 Мбит/с с горизонтом 12 мс),
+/// исключая многосекундную HOL-блокировку `video-rx-stall: false` и `bwe-report` в TCP-буфере WS.
+#[derive(Debug, Clone)]
+pub struct WsFallbackBulkLimiter {
+    ns_per_byte: u64,
+    max_burst_horizon: Duration,
+    next_at: Instant,
+}
+
+impl WsFallbackBulkLimiter {
+    pub fn new(ns_per_byte: u64, max_burst_horizon: Duration) -> Self {
+        Self {
+            ns_per_byte,
+            max_burst_horizon,
+            next_at: Instant::now(),
+        }
+    }
+
+    /// Возвращает `true`, если bulk-пакет длиной `bytes` можно поставить в WS-батчер без раздувания буфера.
+    #[inline]
+    pub fn allow(&mut self, bytes: usize) -> bool {
+        if self.ns_per_byte == 0 {
+            return true;
+        }
+        let now = Instant::now();
+        if self.next_at > now + self.max_burst_horizon {
+            return false;
+        }
+        let start = self.next_at.max(now);
+        self.next_at =
+            start + Duration::from_nanos((bytes as u64).saturating_mul(self.ns_per_byte));
+        true
+    }
+}
