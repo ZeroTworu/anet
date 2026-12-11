@@ -549,15 +549,22 @@ pub fn verify_beacon(
 }
 
 /// Адаптивный микро-пейсер EDT для видеоканала WRTC: защищает штатный клиентский `SO_RCVBUF`
-/// (416 KiB без `sysctl`) от резких всплесков, реагирует на обвал `estimatedDownlinkBandwidth`
-/// от JVB (включая диапазон 3–25 Мбит/с) и плавно пробирует пропускную способность вверх.
+/// (416 KiB без `sysctl`) от резких всплесков, разделяет реакцию на реальный `stall`
+/// и на шумные провалы `estimatedDownlinkBandwidth` от JVB, запоминает «потолок срыва»
+/// (`stall_ceiling_ns`) и использует адаптивный порог пробинга без дедлока на низких скоростях.
 #[derive(Debug, Clone)]
 pub struct AdaptiveVideoPacer {
     min_ns_per_byte: u64,
     max_ns_per_byte: u64,
+    initial_ns_per_byte: u64,
+    /// Потолок отката (~6.4 Мбит/с) при падении BWE *без* подтверждённого stall.
+    bwe_only_max_ns: u64,
     current_ns_per_byte: u64,
+    /// Безопасный коридор (~83% от скорости, вызвавшей реальный stall), постепенно ослабляемый на чистой серии.
+    stall_ceiling_ns: Option<u64>,
     last_adjust_at: Instant,
     window_bytes: u64,
+    clean_windows: u32,
     prev_tx_errors: u64,
     was_stalled: bool,
     prev_jvb_bwe_bps: Option<u64>,
@@ -571,9 +578,13 @@ impl AdaptiveVideoPacer {
             return Self {
                 min_ns_per_byte: 0,
                 max_ns_per_byte: 0,
+                initial_ns_per_byte: 0,
+                bwe_only_max_ns: 0,
                 current_ns_per_byte: 0,
+                stall_ceiling_ns: None,
                 last_adjust_at: Instant::now(),
                 window_bytes: 0,
+                clean_windows: 0,
                 prev_tx_errors: 0,
                 was_stalled: false,
                 prev_jvb_bwe_bps: None,
@@ -583,18 +594,23 @@ impl AdaptiveVideoPacer {
         // Безопасный потолок <= 125 Мбит/с (min_ns >= 64 нс/Б) защищает штатный SO_RCVBUF (416 KiB)
         // от мгновенных 200+ Мбит/с всплесков даже при агрессивных значениях (18/22) в старых конфигах.
         let min_ns = configured_ns_per_byte.max(64);
-        // Полный диапазон отката до ~2 Мбит/с (4000 нс/Б), чтобы при обвале BWE или stall
-        // пейсер реально разгружал JVB и SO_RCVBUF вместо зависания на 50 Мбит/с.
+        // Полный диапазон отката до ~2 Мбит/с (4000 нс/Б) при реальном stall или ошибках сокета.
         let max_ns = min_ns.max(4_000);
         // Мягкий старт ~32 Мбит/с (250 нс/Б): не срывает JVB и 416 KiB SO_RCVBUF в первую секунду,
         // а на чистом канале плавно разгоняется до min_ns.
         let initial_ns = min_ns.max(250).min(max_ns);
+        // При провале JVB BWE *без* реального stall не душим живой канал глубже ~6.4 Мбит/с (1250 нс/Б).
+        let bwe_only_max_ns = min_ns.max(1_250).min(max_ns);
         Self {
             min_ns_per_byte: min_ns,
             max_ns_per_byte: max_ns,
+            initial_ns_per_byte: initial_ns,
+            bwe_only_max_ns,
             current_ns_per_byte: initial_ns,
+            stall_ceiling_ns: None,
             last_adjust_at: Instant::now(),
             window_bytes: 0,
+            clean_windows: 0,
             prev_tx_errors: 0,
             was_stalled: false,
             prev_jvb_bwe_bps: None,
@@ -608,6 +624,35 @@ impl AdaptiveVideoPacer {
         (8_000_000_000u64 / clamped_bps)
             .max(self.min_ns_per_byte)
             .min(self.max_ns_per_byte)
+    }
+
+    #[inline]
+    fn effective_floor_ns(
+        &self,
+        valid_bwe: Option<u64>,
+        bwe_depressed: bool,
+        is_stalled_now: bool,
+    ) -> u64 {
+        let mut floor_ns = self.min_ns_per_byte;
+        if let Some(ceil_ns) = self.stall_ceiling_ns {
+            floor_ns = floor_ns.max(ceil_ns);
+        }
+        // JVB ограничивает отчёт estimatedDownlinkBandwidth потолком 20_000_000 bps (20 Мбит/с).
+        // Значения >= 19 Мбит/с означают отсутствие затора по оценке JVB — не ограничиваем разгон сверху.
+        // Значения < 19 Мбит/с (или просадка bwe_depressed) дают мягкий запас 125% для пробинга TWCC,
+        // а без реального stall ограничиваются снизу bwe_only_max_ns (~6.4 Мбит/с).
+        if let Some(bps) = valid_bwe {
+            if bwe_depressed || bps < 19_000_000 {
+                let bwe_ns = self.bps_to_ns_per_byte(bps.saturating_mul(125) / 100);
+                let bounded_bwe_ns = if is_stalled_now {
+                    bwe_ns
+                } else {
+                    bwe_ns.min(self.bwe_only_max_ns)
+                };
+                floor_ns = floor_ns.max(bounded_bwe_ns);
+            }
+        }
+        floor_ns.min(self.max_ns_per_byte)
     }
 
     /// Фиксирует отправку кадра и обновляет AIMD/BWE-оценку.
@@ -643,8 +688,7 @@ impl AdaptiveVideoPacer {
                 self.peak_jvb_bwe_bps = bps;
             }
             if let Some(prev) = self.prev_jvb_bwe_bps {
-                // Резкое падение оценки JVB (>= 25%, например 19561 -> 3806 kbps) —
-                // явный сигнал перегрузки, требующий немедленного отката темпа.
+                // Резкое падение оценки JVB (>= 25%, например 19561 -> 3806 kbps).
                 if bps < prev.saturating_mul(75) / 100 {
                     sharp_bwe_drop = true;
                 }
@@ -657,28 +701,50 @@ impl AdaptiveVideoPacer {
             self.prev_jvb_bwe_bps = Some(bps);
         }
 
-        if entered_stall || new_tx_err || sharp_bwe_drop {
-            let backed_off = self
-                .current_ns_per_byte
+        if entered_stall || new_tx_err {
+            // Реальный stall или ошибка отправки: запоминаем потолок срыва (~83% от текущей скорости),
+            // чтобы после восстановления не биться каждые 10 секунд в повторный 5-секундный бан JVB.
+            let pre_ns = self.current_ns_per_byte;
+            let candidate_ceil = pre_ns
+                .saturating_mul(120)
+                .saturating_div(100)
+                .max(pre_ns.saturating_add(40))
+                .min(self.max_ns_per_byte);
+            self.stall_ceiling_ns = Some(
+                self.stall_ceiling_ns
+                    .map_or(candidate_ceil, |prev_ceil| prev_ceil.max(candidate_ceil)),
+            );
+
+            self.current_ns_per_byte = pre_ns
                 .saturating_mul(150)
                 .saturating_div(100)
-                .max(self.current_ns_per_byte.saturating_add(40))
+                .max(pre_ns.saturating_add(40))
                 .min(self.max_ns_per_byte);
-            self.current_ns_per_byte = backed_off;
-
-            if sharp_bwe_drop {
-                if let Some(bps) = valid_bwe {
-                    let target_bps = bps.saturating_mul(85) / 100;
-                    let drop_ns = self.bps_to_ns_per_byte(target_bps);
-                    if drop_ns > self.current_ns_per_byte {
-                        self.current_ns_per_byte = drop_ns;
-                    }
+            self.clean_windows = 0;
+            self.window_bytes = 0;
+            self.last_adjust_at = now;
+        } else if sharp_bwe_drop {
+            // Резкое падение BWE *без* реального stall: умеренный откат, ограниченный
+            // bwe_only_max_ns (~6.4 Мбит/с), чтобы ложный шум GCC не ронял поток в 1–2 Мбит/с.
+            let mut target_ns = self
+                .current_ns_per_byte
+                .saturating_mul(130)
+                .saturating_div(100)
+                .max(self.current_ns_per_byte.saturating_add(30));
+            if let Some(bps) = valid_bwe {
+                let drop_ns = self.bps_to_ns_per_byte(bps.saturating_mul(90) / 100);
+                if drop_ns > target_ns {
+                    target_ns = drop_ns;
                 }
             }
-
+            let bounded = target_ns.min(self.bwe_only_max_ns);
+            if bounded > self.current_ns_per_byte {
+                self.current_ns_per_byte = bounded;
+            }
             self.window_bytes = 0;
             self.last_adjust_at = now;
         } else if now.duration_since(self.last_adjust_at) >= Duration::from_millis(300) {
+            let elapsed = now.duration_since(self.last_adjust_at);
             if is_stalled_now {
                 // Продолжительный stall: дополнительно разгружаем JVB/сокет вплоть до max_ns.
                 self.current_ns_per_byte = self
@@ -686,40 +752,68 @@ impl AdaptiveVideoPacer {
                     .saturating_mul(115)
                     .saturating_div(100)
                     .min(self.max_ns_per_byte);
-            } else if self.window_bytes >= 64 * 1024 {
-                // Плавный пробинг вверх (~8% за 300 мс) без резкого перелива SO_RCVBUF.
-                let dec = (self.current_ns_per_byte / 12).max(2);
-                let eff_min_ns = if bwe_depressed {
-                    // Во время просадки BWE даём мягкий запас 125% от текущего BWE,
-                    // чтобы JVB TWCC видел чистую доставку и восстанавливал оценку вверх.
-                    valid_bwe
-                        .map(|bps| self.bps_to_ns_per_byte(bps.saturating_mul(125) / 100))
-                        .unwrap_or(self.min_ns_per_byte)
-                } else if let Some(bps) = valid_bwe.filter(|&b| b >= 25_000_000) {
-                    self.bps_to_ns_per_byte(bps.saturating_mul(90) / 100)
-                } else {
-                    self.min_ns_per_byte
-                };
+                self.clean_windows = 0;
+            } else {
+                let prev_clean = self.clean_windows;
+                let ticks = (elapsed.as_millis() / 300).clamp(1, 20) as u32;
+                self.clean_windows = self.clean_windows.saturating_add(ticks);
 
-                self.current_ns_per_byte = self
-                    .current_ns_per_byte
-                    .saturating_sub(dec)
-                    .max(eff_min_ns);
+                // Раз в 10 чистых 300-мс окон (~3 сек без stall) мягко ослабляем потолок срыва (~5%),
+                // позволяя каналу постепенно восстановить прежний максимум после ухода помехи.
+                if self.clean_windows / 10 > prev_clean / 10 {
+                    if let Some(ceil_ns) = self.stall_ceiling_ns {
+                        let relaxed = ceil_ns.saturating_sub((ceil_ns / 20).max(4));
+                        if relaxed <= self.min_ns_per_byte {
+                            self.stall_ceiling_ns = None;
+                        } else {
+                            self.stall_ceiling_ns = Some(relaxed);
+                        }
+                    }
+                }
+
+                // Адаптивный порог пробинга: 25% от теоретического бюджета 300-мс окна текущей
+                // скорости, зажатый в [4 KiB, 64 KiB]. Исключает дедлок на 4000 нс/Б (бюджет 73.2 KiB).
+                let window_budget_bytes = 300_000_000u64 / self.current_ns_per_byte.max(1);
+                let probe_threshold_bytes = (window_budget_bytes / 4).clamp(4 * 1024, 64 * 1024);
+                let eff_floor_ns = self.effective_floor_ns(valid_bwe, bwe_depressed, false);
+
+                if self.window_bytes >= probe_threshold_bytes {
+                    // Активный поток: плавный пробинг вверх (~10% за 300 мс) до eff_floor_ns.
+                    let dec = (self.current_ns_per_byte / 10).max(2);
+                    self.current_ns_per_byte = self
+                        .current_ns_per_byte
+                        .saturating_sub(dec)
+                        .max(eff_floor_ns);
+                } else if self.clean_windows >= 5 {
+                    // Низкий трафик / простой (например, после TCP RTO): мягкий decay к безопасному
+                    // стартовому темпу, чтобы пейсер не залипал на 4000 нс/Б после паузы.
+                    let decay_target = eff_floor_ns.max(self.initial_ns_per_byte);
+                    if self.current_ns_per_byte > decay_target {
+                        let dec = if elapsed >= Duration::from_secs(3) {
+                            (self.current_ns_per_byte / 2).max(2)
+                        } else {
+                            (self.current_ns_per_byte / 16).max(2)
+                        };
+                        self.current_ns_per_byte = self
+                            .current_ns_per_byte
+                            .saturating_sub(dec)
+                            .max(decay_target);
+                    }
+                }
             }
             self.window_bytes = 0;
             self.last_adjust_at = now;
         }
 
-        if let Some(bps) = valid_bwe {
-            if bwe_depressed {
-                let probe_floor_ns = self.bps_to_ns_per_byte(bps.saturating_mul(125) / 100);
-                if probe_floor_ns > self.current_ns_per_byte {
-                    self.current_ns_per_byte = probe_floor_ns;
-                }
-            } else if bps >= 25_000_000 {
-                let bwe_ns = self.bps_to_ns_per_byte(bps.saturating_mul(90) / 100);
-                if bwe_ns > self.current_ns_per_byte {
-                    self.current_ns_per_byte = bwe_ns;
+        if !is_stalled_now {
+            if let Some(bps) = valid_bwe {
+                if bwe_depressed || bps < 19_000_000 {
+                    let probe_floor_ns = self
+                        .bps_to_ns_per_byte(bps.saturating_mul(125) / 100)
+                        .min(self.bwe_only_max_ns);
+                    if probe_floor_ns > self.current_ns_per_byte {
+                        self.current_ns_per_byte = probe_floor_ns;
+                    }
                 }
             }
         }
