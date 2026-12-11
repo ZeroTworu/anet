@@ -101,9 +101,9 @@ async fn evaluate_dl_video_stall(
     let rx_age_ms = peer_tx.video_rx_age_ms();
     let age = rx_age_ms.unwrap_or(u64::MAX);
     let next_stalled = if *dl_video_stalled {
-        age >= 1_500
+        age >= 800 || (fwd_state == Some(false) && age >= 300)
     } else {
-        (fwd_state == Some(false) && age >= 1_200) || age >= 3_000
+        (fwd_state == Some(false) && age >= 1_500) || age >= 3_000
     };
     if next_stalled != *dl_video_stalled {
         *dl_video_stalled = next_stalled;
