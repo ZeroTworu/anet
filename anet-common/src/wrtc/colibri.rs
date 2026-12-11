@@ -539,11 +539,9 @@ pub fn verify_beacon(
     Ok(verifying_key.verify(&message, &signature).is_ok())
 }
 
-/// Адаптивный AIMD + BWE-pacer для исходящего RTP-видеопотока (`media_video`).
-/// Предотвращает мгновенные всплески (>400 Мбит/с), переполняющие клиентские буферы
-/// сокетов `SO_RCVBUF` (~416 KiB без root `sysctl` на Linux/Windows/Android),
-/// подстраивается под оценку `estimatedDownlinkBandwidth` от JVB и быстро восстанавливает
-/// скорость выше 50 Мбит/с после сетевых просадок.
+/// Адаптивный микро-пейсер EDT для видеоканала WRTC: защищает штатный клиентский `SO_RCVBUF`
+/// (416 KiB без `sysctl`) от резких всплесков, реагирует на обвал `estimatedDownlinkBandwidth`
+/// от JVB (включая диапазон 3–25 Мбит/с) и плавно пробирует пропускную способность вверх.
 #[derive(Debug, Clone)]
 pub struct AdaptiveVideoPacer {
     min_ns_per_byte: u64,
@@ -553,6 +551,8 @@ pub struct AdaptiveVideoPacer {
     window_bytes: u64,
     prev_tx_errors: u64,
     was_stalled: bool,
+    prev_jvb_bwe_bps: Option<u64>,
+    peak_jvb_bwe_bps: u64,
 }
 
 impl AdaptiveVideoPacer {
@@ -567,15 +567,19 @@ impl AdaptiveVideoPacer {
                 window_bytes: 0,
                 prev_tx_errors: 0,
                 was_stalled: false,
+                prev_jvb_bwe_bps: None,
+                peak_jvb_bwe_bps: 0,
             };
         }
         // Безопасный потолок <= 125 Мбит/с (min_ns >= 64 нс/Б) защищает штатный SO_RCVBUF (416 KiB)
-        // от мгновенных 230+ Мбит/с всплесков даже при агрессивных значениях (18/22) в старых конфигах.
+        // от мгновенных 200+ Мбит/с всплесков даже при агрессивных значениях (18/22) в старых конфигах.
         let min_ns = configured_ns_per_byte.max(64);
-        // Нижний порог отката ~50 Мбит/с (160 нс/Б) предотвращает зажимание канала в 20 Мбит/с.
-        let max_ns = min_ns.max(160);
-        // Стартуем плавно с ~100 нс/Б (~80 Мбит/с) и при чистом канале выходим к min_ns.
-        let initial_ns = min_ns.max(100).min(max_ns);
+        // Полный диапазон отката до ~2 Мбит/с (4000 нс/Б), чтобы при обвале BWE или stall
+        // пейсер реально разгружал JVB и SO_RCVBUF вместо зависания на 50 Мбит/с.
+        let max_ns = min_ns.max(4_000);
+        // Мягкий старт ~32 Мбит/с (250 нс/Б): не срывает JVB и 416 KiB SO_RCVBUF в первую секунду,
+        // а на чистом канале плавно разгоняется до min_ns.
+        let initial_ns = min_ns.max(250).min(max_ns);
         Self {
             min_ns_per_byte: min_ns,
             max_ns_per_byte: max_ns,
@@ -584,7 +588,17 @@ impl AdaptiveVideoPacer {
             window_bytes: 0,
             prev_tx_errors: 0,
             was_stalled: false,
+            prev_jvb_bwe_bps: None,
+            peak_jvb_bwe_bps: 0,
         }
+    }
+
+    #[inline]
+    fn bps_to_ns_per_byte(&self, target_bps: u64) -> u64 {
+        let clamped_bps = target_bps.max(500_000);
+        (8_000_000_000u64 / clamped_bps)
+            .max(self.min_ns_per_byte)
+            .min(self.max_ns_per_byte)
     }
 
     /// Фиксирует отправку кадра и обновляет AIMD/BWE-оценку.
@@ -607,39 +621,97 @@ impl AdaptiveVideoPacer {
         if new_tx_err {
             self.prev_tx_errors = tx_errors;
         }
-        let entered_stall = (stalled || sender_suppressed) && !self.was_stalled;
-        self.was_stalled = stalled || sender_suppressed;
+        let is_stalled_now = stalled || sender_suppressed;
+        let entered_stall = is_stalled_now && !self.was_stalled;
+        self.was_stalled = is_stalled_now;
 
-        if entered_stall || new_tx_err {
-            self.current_ns_per_byte = self
+        // Игнорируем артефактные значения BWE < 500 кбит/с (например 30 кбит/с при bwe=off).
+        let valid_bwe = jvb_bwe_bps.filter(|&b| b >= 500_000);
+        let mut sharp_bwe_drop = false;
+        let mut bwe_depressed = false;
+        if let Some(bps) = valid_bwe {
+            if bps > self.peak_jvb_bwe_bps {
+                self.peak_jvb_bwe_bps = bps;
+            }
+            if let Some(prev) = self.prev_jvb_bwe_bps {
+                // Резкое падение оценки JVB (>= 25%, например 19561 -> 3806 kbps) —
+                // явный сигнал перегрузки, требующий немедленного отката темпа.
+                if bps < prev.saturating_mul(75) / 100 {
+                    sharp_bwe_drop = true;
+                }
+            }
+            if self.peak_jvb_bwe_bps >= 5_000_000
+                && bps < self.peak_jvb_bwe_bps.saturating_mul(75) / 100
+            {
+                bwe_depressed = true;
+            }
+            self.prev_jvb_bwe_bps = Some(bps);
+        }
+
+        if entered_stall || new_tx_err || sharp_bwe_drop {
+            let backed_off = self
                 .current_ns_per_byte
-                .saturating_mul(125)
+                .saturating_mul(150)
                 .saturating_div(100)
-                .max(self.min_ns_per_byte.max(115))
+                .max(self.current_ns_per_byte.saturating_add(40))
                 .min(self.max_ns_per_byte);
+            self.current_ns_per_byte = backed_off;
+
+            if sharp_bwe_drop {
+                if let Some(bps) = valid_bwe {
+                    let target_bps = bps.saturating_mul(85) / 100;
+                    let drop_ns = self.bps_to_ns_per_byte(target_bps);
+                    if drop_ns > self.current_ns_per_byte {
+                        self.current_ns_per_byte = drop_ns;
+                    }
+                }
+            }
+
             self.window_bytes = 0;
             self.last_adjust_at = now;
-        } else if now.duration_since(self.last_adjust_at) >= Duration::from_millis(200) {
-            if !stalled && !sender_suppressed && self.window_bytes >= 32 * 1024 {
-                let dec = (self.current_ns_per_byte / 8).max(4);
+        } else if now.duration_since(self.last_adjust_at) >= Duration::from_millis(300) {
+            if is_stalled_now {
+                // Продолжительный stall: дополнительно разгружаем JVB/сокет вплоть до max_ns.
+                self.current_ns_per_byte = self
+                    .current_ns_per_byte
+                    .saturating_mul(115)
+                    .saturating_div(100)
+                    .min(self.max_ns_per_byte);
+            } else if self.window_bytes >= 64 * 1024 {
+                // Плавный пробинг вверх (~8% за 300 мс) без резкого перелива SO_RCVBUF.
+                let dec = (self.current_ns_per_byte / 12).max(2);
+                let eff_min_ns = if bwe_depressed {
+                    // Во время просадки BWE даём мягкий запас 125% от текущего BWE,
+                    // чтобы JVB TWCC видел чистую доставку и восстанавливал оценку вверх.
+                    valid_bwe
+                        .map(|bps| self.bps_to_ns_per_byte(bps.saturating_mul(125) / 100))
+                        .unwrap_or(self.min_ns_per_byte)
+                } else if let Some(bps) = valid_bwe.filter(|&b| b >= 25_000_000) {
+                    self.bps_to_ns_per_byte(bps.saturating_mul(90) / 100)
+                } else {
+                    self.min_ns_per_byte
+                };
+
                 self.current_ns_per_byte = self
                     .current_ns_per_byte
                     .saturating_sub(dec)
-                    .max(self.min_ns_per_byte);
+                    .max(eff_min_ns);
             }
             self.window_bytes = 0;
             self.last_adjust_at = now;
         }
 
-        if let Some(bps) = jvb_bwe_bps.filter(|&b| b >= 50_000_000) {
-            // Ориентируемся на 95% оценки JVB только когда она >= 50 Мбит/с; низкая стартовая оценка JVB
-            // (например 20 Мбит/с) не должна искусственно ограничивать туннель ниже целевых 50+ Мбит/с.
-            let target_bps = (bps.saturating_mul(95) / 100).max(50_000_000);
-            let bwe_ns = (8_000_000_000u64 / target_bps)
-                .max(self.min_ns_per_byte)
-                .min(self.max_ns_per_byte);
-            if bwe_ns > self.current_ns_per_byte {
-                self.current_ns_per_byte = bwe_ns;
+        if let Some(bps) = valid_bwe {
+            if bwe_depressed {
+                let probe_floor_ns = self.bps_to_ns_per_byte(bps.saturating_mul(125) / 100);
+                if probe_floor_ns > self.current_ns_per_byte {
+                    self.current_ns_per_byte = probe_floor_ns;
+                }
+            } else if bps >= 25_000_000 {
+                let bwe_ns = self.bps_to_ns_per_byte(bps.saturating_mul(90) / 100);
+                if bwe_ns > self.current_ns_per_byte {
+                    self.current_ns_per_byte = bwe_ns;
+                }
             }
         }
 
@@ -651,4 +723,3 @@ impl AdaptiveVideoPacer {
         self.current_ns_per_byte
     }
 }
-
