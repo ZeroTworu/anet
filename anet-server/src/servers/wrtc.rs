@@ -111,8 +111,10 @@ async fn handle_wrtc_warmup_tick(
                 }
             }
         }
+        let sender_h = peer_downlink.sender_video_height_limit();
+        let sender_degraded = sender_h < 720;
         let is_warmed = !dl_stalled && uplink_video_ok;
-        if !is_warmed {
+        if !is_warmed || sender_degraded {
             if *last_constraints_sent_ms == 0
                 || now_ms.saturating_sub(*last_constraints_sent_ms) >= 5_000
             {
@@ -126,8 +128,20 @@ async fn handle_wrtc_warmup_tick(
                         WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
                     );
                     let _ = peer_downlink.send_video_constraints(&constraints).await;
-                    *last_constraints_sent_ms = now_ms.max(1);
                 }
+                if sender_degraded {
+                    let _ = peer_downlink
+                        .send(ColibriMessage::video_constraints_refresh(
+                            target_client_id.to_string(),
+                        ))
+                        .await;
+                    info!(
+                        "[WRTC Server] JVB lowered sender video limit to {}p; requesting ReceiverVideoConstraints refresh from client {} ({target_client_id})",
+                        sender_h,
+                        c_info.assigned_ip
+                    );
+                }
+                *last_constraints_sent_ms = now_ms.max(1);
             }
             peer_downlink.force_next_keyframe();
         }
@@ -1076,6 +1090,33 @@ pub async fn run_wrtc_server(
                                     );
                                 }
                                 shared_peer.force_next_keyframe();
+                            }
+                        }
+                    }
+                }
+                WrtcMessage::VideoConstraintsRefresh => {
+                    if let Some(client_info) = clients_map.get(&from_endpoint) {
+                        if reg_clone.is_session_active(&client_info.session_id) {
+                            let video_eps: Vec<String> = client_video_endpoints
+                                .iter()
+                                .map(|e| e.key().clone())
+                                .collect();
+                            if !video_eps.is_empty() {
+                                let constraints = ReceiverVideoConstraints::for_endpoints(
+                                    &video_eps,
+                                    WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
+                                );
+                                let peer_ref = shared_peer.clone();
+                                let client_ip = client_info.assigned_ip.clone();
+                                tokio::spawn(async move {
+                                    let _ = peer_ref.send_video_constraints(&constraints).await;
+                                    peer_ref.force_next_keyframe();
+                                    info!(
+                                        "[WRTC Server] Re-asserted ReceiverVideoConstraints ({}p) on client {} refresh request",
+                                        WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
+                                        client_ip
+                                    );
+                                });
                             }
                         }
                     }

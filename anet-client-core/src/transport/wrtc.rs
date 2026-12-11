@@ -1157,6 +1157,7 @@ impl ClientTransport for WrtcTransport {
             let mut direct_udp_confirmed = false;
             let uplink_started_at = TokioInstant::now();
             let mut last_stall_check_at = TokioInstant::now();
+            let mut last_sender_limit_refresh_at: Option<TokioInstant> = None;
             let mut stall_check_interval = interval(Duration::from_millis(500));
             stall_check_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
             let mut ul_pacer = AdaptiveVideoPacer::new(uplink_pacing_ns_per_byte);
@@ -1225,6 +1226,24 @@ impl ClientTransport for WrtcTransport {
                                     &mut dl_video_stalled,
                                 )
                                 .await;
+                                let sender_h = peer_tx.sender_video_height_limit();
+                                if sender_h < 720
+                                    && last_sender_limit_refresh_at
+                                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+                                {
+                                    last_sender_limit_refresh_at = Some(TokioInstant::now());
+                                    let _ = peer_tx
+                                        .send(ColibriMessage::video_constraints_refresh(
+                                            target_srv_tx.clone(),
+                                        ))
+                                        .await;
+                                    peer_tx.force_next_keyframe();
+                                    info!(
+                                        "[WRTC Client] JVB lowered sender video limit to {}p; requesting ReceiverVideoConstraints refresh from server {}",
+                                        sender_h,
+                                        target_srv_tx
+                                    );
+                                }
                             }
                         } else if dl_video_stalled {
                             dl_video_stalled = false;
@@ -1583,11 +1602,13 @@ impl ClientTransport for WrtcTransport {
         });
 
         let peer_rx = shared_peer.clone();
+        let target_srv_rx = target_server_id.clone();
         let cipher_rx = cipher.clone();
         let tun_inject_ws = tun_inject_tx.clone();
         let p2p_sig = p2p_session_opt.clone();
 
         let ws_rx_task = tokio::spawn(async move {
+            let mut last_constraints_refresh_at: Option<TokioInstant> = None;
             loop {
                 let msg_opt = peer_rx.recv().await;
                 match msg_opt {
@@ -1699,6 +1720,24 @@ impl ClientTransport for WrtcTransport {
                             }
                             WrtcMessage::Pong => {
                                 last_pong.store(current_timestamp_secs(), Ordering::Relaxed);
+                            }
+                            WrtcMessage::VideoConstraintsRefresh => {
+                                if last_constraints_refresh_at
+                                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+                                {
+                                    last_constraints_refresh_at = Some(TokioInstant::now());
+                                    let constraints = ReceiverVideoConstraints::for_endpoint(
+                                        &target_srv_rx,
+                                        WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
+                                    );
+                                    let _ = peer_rx.send_video_constraints(&constraints).await;
+                                    peer_rx.force_next_keyframe();
+                                    info!(
+                                        "[WRTC Client] Re-asserted ReceiverVideoConstraints ({}p) for server {} on server request",
+                                        WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
+                                        target_srv_rx
+                                    );
+                                }
                             }
                             _ => {}
                         }

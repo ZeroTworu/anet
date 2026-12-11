@@ -333,6 +333,8 @@ pub enum WrtcMessage {
     VideoRxStall {
         stalled: bool,
     },
+    #[serde(rename = "video-constraints-refresh", alias = "anet_constraints_refresh")]
+    VideoConstraintsRefresh,
     #[serde(rename = "keepalive", alias = "anet_ping")]
     Ping,
     #[serde(rename = "keepalive-ack", alias = "anet_pong")]
@@ -475,6 +477,13 @@ impl ColibriMessage {
         Self::new_endpoint_message(
             Some(to),
             WrtcMessage::VideoRxStall { stalled },
+        )
+    }
+
+    pub fn video_constraints_refresh(to: String) -> Self {
+        Self::new_endpoint_message(
+            Some(to),
+            WrtcMessage::VideoConstraintsRefresh,
         )
     }
 

@@ -652,8 +652,9 @@ fn handle_jvb_control_message(jvb_ctrl: &JvbControlState, source: &str, text: &s
                 }
             }
             "SenderVideoConstraints" | "SenderSourceConstraints" => {
-                let ideal_h = val
+                let target_h = val
                     .get("idealHeight")
+                    .or_else(|| val.get("maxHeight"))
                     .and_then(|v| v.as_u64())
                     .or_else(|| {
                         val.get("constraints")
@@ -661,12 +662,14 @@ fn handle_jvb_control_message(jvb_ctrl: &JvbControlState, source: &str, text: &s
                             .and_then(|arr| {
                                 arr.iter()
                                     .filter_map(|item| {
-                                        item.get("idealHeight").and_then(|h| h.as_u64())
+                                        item.get("idealHeight")
+                                            .or_else(|| item.get("maxHeight"))
+                                            .and_then(|h| h.as_u64())
                                     })
                                     .max()
                             })
                     });
-                if let Some(h) = ideal_h {
+                if let Some(h) = target_h {
                     jvb_ctrl
                         .sender_ideal_height
                         .store(h.min(u32::MAX as u64) as u32, Ordering::Relaxed);
@@ -2831,7 +2834,7 @@ impl WrtcPeer {
                                                 | WrtcMessage::P2pAnswer { .. }
                                                 | WrtcMessage::P2pCandidate { .. }
                                         );
-                                        let is_video_stall = matches!(msg.msg_payload, WrtcMessage::VideoRxStall { .. });
+                                        let is_video_stall = matches!(msg.msg_payload, WrtcMessage::VideoRxStall { .. } | WrtcMessage::VideoConstraintsRefresh);
                                         let msg_to_opt = msg.to.clone();
                                         let Ok(json_str) = serde_json::to_string(&msg) else { continue; };
                                         (json_str, msg_to_opt, is_batch, is_astp, is_keepalive, is_probe, is_discovery, is_p2p_sig, is_video_stall)
@@ -2862,7 +2865,7 @@ impl WrtcPeer {
                                                 | WrtcMessage::P2pAnswer { .. }
                                                 | WrtcMessage::P2pCandidate { .. }
                                         );
-                                        let is_video_stall = matches!(msg.msg_payload, WrtcMessage::VideoRxStall { .. });
+                                        let is_video_stall = matches!(msg.msg_payload, WrtcMessage::VideoRxStall { .. } | WrtcMessage::VideoConstraintsRefresh);
                                         let msg_to_opt = msg.to.clone();
                                         let Ok(json_str) = serde_json::to_string(&msg) else { continue; };
                                         (json_str, msg_to_opt, is_batch, is_astp, is_keepalive, is_probe, is_discovery, is_p2p_sig, is_video_stall)
@@ -3619,6 +3622,12 @@ impl WrtcPeer {
     /// Возвращает `true`, если JVB явно ограничил исходящее видео до 0px (`SenderVideoConstraints idealHeight=0`).
     pub fn is_sender_video_suppressed(&self) -> bool {
         self.jvb_ctrl.sender_ideal_height.load(Ordering::Relaxed) == 0
+    }
+
+    /// Возвращает текущее ограничение высоты исходящего видео от JVB
+    /// (`SenderVideoConstraints`/`SenderSourceConstraints`, по умолчанию `u32::MAX`).
+    pub fn sender_video_height_limit(&self) -> u32 {
+        self.jvb_ctrl.sender_ideal_height.load(Ordering::Relaxed)
     }
 
     pub fn video_tx_errors(&self) -> u64 {
