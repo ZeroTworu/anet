@@ -335,6 +335,10 @@ pub enum WrtcMessage {
     },
     #[serde(rename = "video-constraints-refresh", alias = "anet_constraints_refresh")]
     VideoConstraintsRefresh,
+    #[serde(rename = "bwe-report", alias = "anet_bwe_report")]
+    BweReport {
+        estimated_dl_bps: u64,
+    },
     #[serde(rename = "keepalive", alias = "anet_ping")]
     Ping,
     #[serde(rename = "keepalive-ack", alias = "anet_pong")]
@@ -484,6 +488,13 @@ impl ColibriMessage {
         Self::new_endpoint_message(
             Some(to),
             WrtcMessage::VideoConstraintsRefresh,
+        )
+    }
+
+    pub fn bwe_report(to: String, estimated_dl_bps: u64) -> Self {
+        Self::new_endpoint_message(
+            Some(to),
+            WrtcMessage::BweReport { estimated_dl_bps },
         )
     }
 

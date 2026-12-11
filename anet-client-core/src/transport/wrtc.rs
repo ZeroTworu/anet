@@ -133,6 +133,34 @@ async fn evaluate_dl_video_stall(
     }
 }
 
+async fn maybe_send_client_bwe_report(
+    peer_tx: &WrtcPeer,
+    target_srv_tx: &str,
+    last_bwe_report_bps: &mut u64,
+    last_bwe_report_at: &mut Option<TokioInstant>,
+) {
+    if !(peer_tx.has_ws.load(Ordering::Relaxed) || peer_tx.dc_is_open.load(Ordering::Relaxed)) {
+        return;
+    }
+    let Some(bps) = peer_tx.jvb_estimated_dl_bps().filter(|&b| b >= 500_000) else {
+        return;
+    };
+    let min_interval_ok = last_bwe_report_at
+        .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
+    let changed_enough = *last_bwe_report_bps == 0
+        || bps.abs_diff(*last_bwe_report_bps).saturating_mul(100)
+            >= (*last_bwe_report_bps).max(1).saturating_mul(15);
+    let periodic_refresh = last_bwe_report_at
+        .is_some_and(|t| t.elapsed() >= Duration::from_secs(5));
+    if min_interval_ok && (changed_enough || periodic_refresh) {
+        let _ = peer_tx
+            .send(ColibriMessage::bwe_report(target_srv_tx.to_string(), bps))
+            .await;
+        *last_bwe_report_bps = bps;
+        *last_bwe_report_at = Some(TokioInstant::now());
+    }
+}
+
 fn current_timestamp_secs() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -1139,6 +1167,9 @@ impl ClientTransport for WrtcTransport {
         let last_pong_tx = last_pong.clone();
         let last_pong_p2p = last_pong.clone();
         let last_pong_video = last_pong.clone();
+        let remote_bwe_bps = Arc::new(AtomicU64::new(0));
+        let remote_bwe_tx = remote_bwe_bps.clone();
+        let remote_bwe_rx = remote_bwe_bps.clone();
         let mut batcher = PacketBatcher::new(ws_batcher_max_bytes, ws_batcher_max_delay_ms);
 
         let uplink_pacing_ns_per_byte = self.config.wrtc.uplink_pacing_ns_per_byte;
@@ -1158,6 +1189,8 @@ impl ClientTransport for WrtcTransport {
             let uplink_started_at = TokioInstant::now();
             let mut last_stall_check_at = TokioInstant::now();
             let mut last_sender_limit_refresh_at: Option<TokioInstant> = None;
+            let mut last_bwe_report_bps = 0u64;
+            let mut last_bwe_report_at: Option<TokioInstant> = None;
             let mut stall_check_interval = interval(Duration::from_millis(500));
             stall_check_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
             let mut ul_pacer = AdaptiveVideoPacer::new(uplink_pacing_ns_per_byte);
@@ -1224,6 +1257,13 @@ impl ClientTransport for WrtcTransport {
                                     &first_client_rx_tx,
                                     uplink_started_at,
                                     &mut dl_video_stalled,
+                                )
+                                .await;
+                                maybe_send_client_bwe_report(
+                                    &peer_tx,
+                                    &target_srv_tx,
+                                    &mut last_bwe_report_bps,
+                                    &mut last_bwe_report_at,
                                 )
                                 .await;
                                 let sender_h = peer_tx.sender_video_height_limit();
@@ -1327,11 +1367,15 @@ impl ClientTransport for WrtcTransport {
                                         VP8_ASTP_PREFIX_LEN,
                                     ) {
                                         Ok(enc_buf) => {
+                                            let remote_ul_bwe = match remote_bwe_tx.load(Ordering::Relaxed) {
+                                                0 => None,
+                                                v => Some(v),
+                                            };
                                             let eff_ns = ul_pacer.update_and_get_ns_per_byte(
                                                 enc_buf.len() as u64,
                                                 dl_video_stalled,
                                                 peer_tx.is_sender_video_suppressed(),
-                                                peer_tx.jvb_estimated_dl_bps(),
+                                                remote_ul_bwe,
                                                 peer_tx.video_tx_errors(),
                                             );
                                             if eff_ns > 0 {
@@ -1506,6 +1550,13 @@ impl ClientTransport for WrtcTransport {
                                     &mut dl_video_stalled,
                                 )
                                 .await;
+                                maybe_send_client_bwe_report(
+                                    &peer_tx,
+                                    &target_srv_tx,
+                                    &mut last_bwe_report_bps,
+                                    &mut last_bwe_report_at,
+                                )
+                                .await;
                             }
                         }
                     }
@@ -1574,6 +1625,13 @@ impl ClientTransport for WrtcTransport {
                                     &first_client_rx_tx,
                                     uplink_started_at,
                                     &mut dl_video_stalled,
+                                )
+                                .await;
+                                maybe_send_client_bwe_report(
+                                    &peer_tx,
+                                    &target_srv_tx,
+                                    &mut last_bwe_report_bps,
+                                    &mut last_bwe_report_at,
                                 )
                                 .await;
                             }
@@ -1737,6 +1795,11 @@ impl ClientTransport for WrtcTransport {
                                         WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
                                         target_srv_rx
                                     );
+                                }
+                            }
+                            WrtcMessage::BweReport { estimated_dl_bps } => {
+                                if estimated_dl_bps >= 500_000 {
+                                    remote_bwe_rx.store(estimated_dl_bps, Ordering::Relaxed);
                                 }
                             }
                             _ => {}

@@ -2815,6 +2815,7 @@ impl WrtcPeer {
                             is_discovery,
                             is_p2p_sig,
                             is_video_stall,
+                            is_bwe_report,
                         ) = tokio::select! {
                             biased;
                             ctrl_opt = ctrl_outgoing_rx.recv() => {
@@ -2835,16 +2836,17 @@ impl WrtcPeer {
                                                 | WrtcMessage::P2pCandidate { .. }
                                         );
                                         let is_video_stall = matches!(msg.msg_payload, WrtcMessage::VideoRxStall { .. } | WrtcMessage::VideoConstraintsRefresh);
+                                        let is_bwe_report = matches!(msg.msg_payload, WrtcMessage::BweReport { .. });
                                         let msg_to_opt = msg.to.clone();
                                         let Ok(json_str) = serde_json::to_string(&msg) else { continue; };
-                                        (json_str, msg_to_opt, is_batch, is_astp, is_keepalive, is_probe, is_discovery, is_p2p_sig, is_video_stall)
+                                        (json_str, msg_to_opt, is_batch, is_astp, is_keepalive, is_probe, is_discovery, is_p2p_sig, is_video_stall, is_bwe_report)
                                     }
                                     None => break,
                                 }
                             }
                             raw_opt = raw_outgoing_rx.recv() => {
                                 match raw_opt {
-                                    Some(raw) => (raw, None, false, false, false, false, false, false, false),
+                                    Some(raw) => (raw, None, false, false, false, false, false, false, false, false),
                                     None => break,
                                 }
                             }
@@ -2866,9 +2868,10 @@ impl WrtcPeer {
                                                 | WrtcMessage::P2pCandidate { .. }
                                         );
                                         let is_video_stall = matches!(msg.msg_payload, WrtcMessage::VideoRxStall { .. } | WrtcMessage::VideoConstraintsRefresh);
+                                        let is_bwe_report = matches!(msg.msg_payload, WrtcMessage::BweReport { .. });
                                         let msg_to_opt = msg.to.clone();
                                         let Ok(json_str) = serde_json::to_string(&msg) else { continue; };
-                                        (json_str, msg_to_opt, is_batch, is_astp, is_keepalive, is_probe, is_discovery, is_p2p_sig, is_video_stall)
+                                        (json_str, msg_to_opt, is_batch, is_astp, is_keepalive, is_probe, is_discovery, is_p2p_sig, is_video_stall, is_bwe_report)
                                     }
                                     None => break,
                                 }
@@ -2906,7 +2909,7 @@ impl WrtcPeer {
                             && is_connected_out.load(Ordering::SeqCst)
                         {
                             if let Some(ref dc_out) = dc_opt_out {
-                                if is_batch || is_astp || is_keepalive {
+                                if is_batch || is_astp || is_keepalive || is_bwe_report {
                                     trace!("[JVB DC OUT]: {json_str}");
                                 } else {
                                     info!("[JVB DC OUT]: {json_str}");
@@ -2954,7 +2957,7 @@ impl WrtcPeer {
                         let constraints_copy = if is_constraints { Some(json_str.clone()) } else { None };
 
                         if !sent && !target_is_xmpp_only && has_ws_out.load(Ordering::SeqCst) {
-                            if is_astp || is_batch || is_keepalive {
+                            if is_astp || is_batch || is_keepalive || is_bwe_report {
                                 trace!("[JVB WS OUT]: {json_str}");
                             } else {
                                 info!("[JVB WS OUT]: {json_str}");
@@ -3023,6 +3026,7 @@ impl WrtcPeer {
                                     && dc_is_open_out.load(Ordering::SeqCst)
                                     && is_connected_out.load(Ordering::SeqCst)));
                         let allow_xmpp_fallback = !is_constraints
+                            && !is_bwe_report
                             && (!is_bulk_data || (!has_fast_text_channel && mode != WrtcMode::MediaVideo));
                         if !sent && allow_xmpp_fallback {
                             if is_astp || is_batch || is_keepalive {
@@ -3917,6 +3921,16 @@ impl WrtcPeer {
                 }
                 Err(TrySendError::Closed(_)) => {
                     Err(anyhow!("WebRTC DataChannel write channel closed"))
+                }
+            },
+            WrtcMessage::BweReport { .. } => match self.ctrl_outgoing_tx.try_send(msg) {
+                Ok(()) => Ok(()),
+                Err(TrySendError::Full(_)) => {
+                    trace!("[WRTC] Control outgoing queue full; dropping BweReport");
+                    Ok(())
+                }
+                Err(TrySendError::Closed(_)) => {
+                    Err(anyhow!("WebRTC DataChannel control channel closed"))
                 }
             },
             _ => match timeout(Duration::from_millis(250), self.ctrl_outgoing_tx.send(msg)).await {

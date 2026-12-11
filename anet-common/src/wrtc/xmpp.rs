@@ -1069,6 +1069,7 @@ impl XmppSession {
                                                             | crate::wrtc::colibri::WrtcMessage::P2pCandidate { .. }
                                                             | crate::wrtc::colibri::WrtcMessage::VideoRxStall { .. }
                                                             | crate::wrtc::colibri::WrtcMessage::VideoConstraintsRefresh
+                                                            | crate::wrtc::colibri::WrtcMessage::BweReport { .. }
                                                             | crate::wrtc::colibri::WrtcMessage::Ping
                                                             | crate::wrtc::colibri::WrtcMessage::Pong
                                                     );

@@ -63,6 +63,8 @@ async fn handle_wrtc_warmup_tick(
     client_last_video_rx_dl: &DashMap<u16, u64>,
     uplink_video_stalled: &mut bool,
     last_constraints_sent_ms: &mut u64,
+    last_bwe_report_bps: &mut u64,
+    last_bwe_report_ms: &mut u64,
     c_info: &ClientTransportInfo,
 ) {
     let client_pref_mode = client_modes_dl
@@ -144,6 +146,31 @@ async fn handle_wrtc_warmup_tick(
                 *last_constraints_sent_ms = now_ms.max(1);
             }
             peer_downlink.force_next_keyframe();
+        }
+        if peer_downlink.has_ws.load(Ordering::Relaxed)
+            || peer_downlink.dc_is_open.load(Ordering::Relaxed)
+        {
+            if let Some(bps) = peer_downlink
+                .jvb_estimated_dl_bps()
+                .filter(|&b| b >= 500_000)
+            {
+                let min_interval_ok = *last_bwe_report_ms == 0
+                    || now_ms.saturating_sub(*last_bwe_report_ms) >= 2_000;
+                let changed_enough = *last_bwe_report_bps == 0
+                    || bps.abs_diff(*last_bwe_report_bps).saturating_mul(100)
+                        >= (*last_bwe_report_bps).max(1).saturating_mul(15);
+                let periodic_refresh = now_ms.saturating_sub(*last_bwe_report_ms) >= 5_000;
+                if min_interval_ok && (changed_enough || periodic_refresh) {
+                    let _ = peer_downlink
+                        .send(ColibriMessage::bwe_report(
+                            target_client_id.to_string(),
+                            bps,
+                        ))
+                        .await;
+                    *last_bwe_report_bps = bps;
+                    *last_bwe_report_ms = now_ms.max(1);
+                }
+            }
         }
         let probe_payload = if uplink_video_ok {
             &VIDEO_WARMUP_ACK_PAYLOAD
@@ -490,6 +517,7 @@ pub async fn run_wrtc_server(
         let client_last_video_rx_ms: Arc<DashMap<u16, u64>> = Arc::new(DashMap::new());
         let client_last_video_rx_rx = client_last_video_rx_ms.clone();
         let client_dl_video_stalled: Arc<DashMap<u16, u64>> = Arc::new(DashMap::new());
+        let client_remote_bwe_bps: Arc<DashMap<u16, u64>> = Arc::new(DashMap::new());
         let video_uplink_task = tokio::spawn(async move {
             let mut last_tun_full_log: Option<tokio::time::Instant> = None;
             let mut tun_full_drops: u64 = 0;
@@ -898,6 +926,7 @@ pub async fn run_wrtc_server(
                                             client_video_warmed_up.remove(&old_tag);
                                             client_last_video_rx_ms.remove(&old_tag);
                                             client_dl_video_stalled.remove(&old_tag);
+                                            client_remote_bwe_bps.remove(&old_tag);
                                             Some(dead_client)
                                         } else {
                                             None
@@ -1121,6 +1150,16 @@ pub async fn run_wrtc_server(
                         }
                     }
                 }
+                WrtcMessage::BweReport { estimated_dl_bps } => {
+                    if estimated_dl_bps >= 500_000 {
+                        if let Some(client_info) = clients_map.get(&from_endpoint) {
+                            if reg_clone.is_session_active(&client_info.session_id) {
+                                let c_tag = client_tag_from_ip(&client_info.assigned_ip);
+                                client_remote_bwe_bps.insert(c_tag, estimated_dl_bps);
+                            }
+                        }
+                    }
+                }
                 WrtcMessage::Astp { data } => {
                     match BASE64_STANDARD.decode(&data) {
                         Ok(raw_bytes) => {
@@ -1241,6 +1280,7 @@ pub async fn run_wrtc_server(
                                 let client_video_warmed_hs = client_video_warmed_up.clone();
                                 let client_last_video_rx_hs = client_last_video_rx_ms.clone();
                                 let client_dl_stalled_hs = client_dl_video_stalled.clone();
+                                let client_remote_bwe_hs = client_remote_bwe_bps.clone();
                                 let p2p_clients_hs = p2p_clients.clone();
                                 let pending_p2p_hs = pending_p2p_candidates.clone();
                                 let last_ufrag_hs = last_p2p_offer_ufrag.clone();
@@ -1338,6 +1378,7 @@ pub async fn run_wrtc_server(
                                                         client_video_warmed_hs.remove(&old_tag);
                                                         client_last_video_rx_hs.remove(&old_tag);
                                                         client_dl_stalled_hs.remove(&old_tag);
+                                                        client_remote_bwe_hs.remove(&old_tag);
                                                         reg_hs.remove_client(&old_ep_client).await;
                                                     }
                                                 }
@@ -1366,6 +1407,7 @@ pub async fn run_wrtc_server(
                                                     client_video_warmed_hs.remove(&old_tag);
                                                     client_last_video_rx_hs.remove(&old_tag);
                                                     client_dl_stalled_hs.remove(&old_tag);
+                                                    client_remote_bwe_hs.remove(&old_tag);
                                                     clients_map_hs.remove(&ep);
                                                     pending_p2p_hs.remove(&ep);
                                                     last_ufrag_hs.remove(&ep);
@@ -1381,6 +1423,7 @@ pub async fn run_wrtc_server(
                                                 client_video_warmed_hs.remove(&client_tag);
                                                 client_last_video_rx_hs.remove(&client_tag);
                                                 client_dl_stalled_hs.remove(&client_tag);
+                                                client_remote_bwe_hs.remove(&client_tag);
                                                 clients_by_tag_hs.insert(client_tag, client_info.clone());
                                                 peer_hs.force_next_keyframe();
 
@@ -1401,6 +1444,7 @@ pub async fn run_wrtc_server(
                                                 let client_video_warmed_dl = client_video_warmed_hs.clone();
                                                 let client_last_video_rx_dl = client_last_video_rx_hs.clone();
                                                 let client_dl_stalled_dl = client_dl_stalled_hs.clone();
+                                                let client_remote_bwe_dl = client_remote_bwe_hs.clone();
                                                 let clients_map_dl = clients_map_hs.clone();
                                                 let clients_by_tag_dl = clients_by_tag_hs.clone();
                                                 let downlink_tasks_ep_dl = downlink_tasks_by_ep_hs.clone();
@@ -1447,6 +1491,8 @@ pub async fn run_wrtc_server(
                                                     let mut dl_pacing_next_at = Instant::now();
                                                     let mut uplink_video_stalled = false;
                                                     let mut last_constraints_sent_ms = 0u64;
+                                                    let mut last_bwe_report_bps = 0u64;
+                                                    let mut last_bwe_report_ms = 0u64;
                                                     let mut router_closed = false;
 
                                                     if (srv_mode == WrtcMode::MediaVideo
@@ -1531,6 +1577,8 @@ pub async fn run_wrtc_server(
                                                                         &client_last_video_rx_dl,
                                                                         &mut uplink_video_stalled,
                                                                         &mut last_constraints_sent_ms,
+                                                                        &mut last_bwe_report_bps,
+                                                                        &mut last_bwe_report_ms,
                                                                         &c_info,
                                                                     )
                                                                     .await;
@@ -1566,6 +1614,8 @@ pub async fn run_wrtc_server(
                                                                         &client_last_video_rx_dl,
                                                                         &mut uplink_video_stalled,
                                                                         &mut last_constraints_sent_ms,
+                                                                        &mut last_bwe_report_bps,
+                                                                        &mut last_bwe_report_ms,
                                                                         &c_info,
                                                                     )
                                                                     .await;
@@ -1719,11 +1769,14 @@ pub async fn run_wrtc_server(
                                                                             payload_slice,
                                                                             VP8_ASTP_PREFIX_LEN,
                                                                         ) {
+                                                                            let remote_dl_bwe = client_remote_bwe_dl
+                                                                                .get(&client_tag)
+                                                                                .map(|v| *v);
                                                                             let eff_ns = dl_pacer.update_and_get_ns_per_byte(
                                                                                 enc_buf.len() as u64,
                                                                                 dl_stalled,
                                                                                 peer_downlink.is_sender_video_suppressed(),
-                                                                                peer_downlink.jvb_estimated_dl_bps(),
+                                                                                remote_dl_bwe,
                                                                                 peer_downlink.video_tx_errors(),
                                                                             );
                                                                             if eff_ns > 0 {
@@ -1758,11 +1811,14 @@ pub async fn run_wrtc_server(
                                                                             &packet,
                                                                             VP8_ASTP_PREFIX_LEN,
                                                                         ) {
+                                                                            let remote_dl_bwe = client_remote_bwe_dl
+                                                                                .get(&client_tag)
+                                                                                .map(|v| *v);
                                                                             let eff_ns = dl_pacer.update_and_get_ns_per_byte(
                                                                                 enc_buf.len() as u64,
                                                                                 dl_stalled,
                                                                                 peer_downlink.is_sender_video_suppressed(),
-                                                                                peer_downlink.jvb_estimated_dl_bps(),
+                                                                                remote_dl_bwe,
                                                                                 peer_downlink.video_tx_errors(),
                                                                             );
                                                                             if eff_ns > 0 {
@@ -1989,6 +2045,7 @@ pub async fn run_wrtc_server(
                                                         client_video_warmed_dl.remove(&client_tag);
                                                         client_last_video_rx_dl.remove(&client_tag);
                                                         client_dl_stalled_dl.remove(&client_tag);
+                                                        client_remote_bwe_dl.remove(&client_tag);
                                                     }
                                                 });
                                                 let abort_handle = downlink_handle.abort_handle();
@@ -2486,6 +2543,7 @@ pub async fn run_wrtc_server(
     client_video_warmed_up.clear();
     client_last_video_rx_ms.clear();
     client_dl_video_stalled.clear();
+    client_remote_bwe_bps.clear();
     client_modes.clear();
     client_video_endpoints.clear();
     known_client_video_ssrcs.clear();
