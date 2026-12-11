@@ -451,7 +451,7 @@
    - Серверный `dl_pacer` (`Server → JVB → Client`) питать **клиентским `JVB → Client` BWE** (`remote_jvb_bwe_bps`).
    - Клиентский `ul_pacer` (`Client → JVB → Server`) питать **серверным `JVB → Server` BWE** (`remote_jvb_bwe_bps`).
 
-3. **Блок 3.3 — Защита `Colibri-WS` от HOL-задержки во время `video-rx-stall` (`servers/wrtc.rs`, `transport/wrtc.rs`, `colibri.rs`):**
+3. **Блок 3.3 — Защита `Colibri-WS` от HOL-задержки во время `video-rx-stall` (`servers/wrtc.rs`, `transport/wrtc.rs`, `colibri.rs`) — ИСПРАВЛЕНО в `cea56d1`:**
    - Во время `dl_stalled` (5-секундное окно восстановления JVB) ограничивать скорость/глубину bulk-записи в `Colibri-WS` fallback (приоритетные пакеты ACK/DNS/control всегда идут без задержки, bulk — с ограничением темпа и без раздувания TCP-буфера), чтобы `video-rx-stall: false` и `bwe-report` всегда доставлялись за ~1 RTT (~65 мс).
 
 4. **Блок 3.4 — Устранение вечного 5-секундного спама `video-constraints-refresh` при `maxHeight: 180` (`servers/wrtc.rs`, `transport/wrtc.rs`):**
