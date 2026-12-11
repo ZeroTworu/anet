@@ -346,7 +346,7 @@
    - Убрать `device.split()` на `tun 0.8.14` и detached `tokio::spawn`.
    - Перевести `TunManager` на единый actor-loop, эксклюзивно владеющий `device`, с честным чередованием `read_buf` и bounded-батча записи (до 32–64 пакетов за итерацию с возвратом в `select!`).
    - Добавить явный механизм остановки (`CancellationToken` / `shutdown`) и ожидание завершения actor-таски (закрытие TUN fd) перед `restore_routes()` и пересозданием интерфейса при реконнекте.
-2. **`anet-server/src/server.rs:170` & `anet-server/src/servers/wrtc.rs:578, 594, 615` & `anet-client-core/src/client.rs:1204`**:
+2. **`anet-server/src/server.rs:170` & `anet-server/src/servers/wrtc.rs:578, 594, 615` & `anet-client-core/src/client.rs:1204`** — ✅ исправлено в `@5e4cefc`:
    - В `server.rs:170` заменить блокирующий `tun_writer.send(packet).await` на non-blocking `try_send` с rate-limited `warn!` (симметрично `client_registry.rs:1105` из `b32822e`).
    - В `servers/wrtc.rs:578, 594, 615` заменить немой `Err(TrySendError::Full(_)) => {}` на rate-limited `warn!`.
    - В `client.rs:1204` (`t2 -> tx_to_tun`) перевести запись в `tx_to_tun` на non-blocking `try_send` (tail-drop с rate-limited `warn!`), чтобы переполнение клиентского TUN никогда не блокировало `t2` и `video_rx_task`.
