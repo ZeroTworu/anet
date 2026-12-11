@@ -327,19 +327,19 @@ pub struct WrtcConfig {
     pub ws_batcher_max_delay_ms: u64,
     /// Интервал отправки фоновых пустых ключевых кадров VP8 во время простоя туннеля (в миллисекундах).
     pub video_keepalive_interval_ms: u64,
-    /// Глобальная политика RTCP / BWE для WebRTC (`"rtcp_only" | "off" | "twcc"`).
-    /// По умолчанию `"rtcp_only"` (RTCP SR/RR без TWCC — максимальная скорость без замираний JVB).
+    /// Глобальная политика RTCP / BWE для WebRTC (`"twcc" | "rtcp_only" | "off"`).
+    /// По умолчанию `"twcc"` (двусторонний `transport-cc` + RTCP SR/RR — предотвращает просадки JVB BWE до 30 кбит/с и 5-секундные стопы).
     /// Может переопределяться индивидуально для каждого узла через `wrtc_bwe`.
     pub bwe_mode: WrtcBweMode,
     /// Значение `assumedBandwidthBps` в `ReceiverVideoConstraints` (бит/с).
-    /// По умолчанию `500_000_000` (500 Мбит/с) для активного видеопотока (`lastN != 0`);
+    /// По умолчанию `100_000_000` (100 Мбит/с) для активного видеопотока (`lastN != 0`);
     /// задайте `0`, чтобы отключить отправку этого поля.
     pub video_assumed_bandwidth_bps: Option<i64>,
-    /// Пейсинг EDT micro-pacer на Downlink сервером (нc/байт; `18` ≈ 444 Мбит/с, `0` — отключить pacing).
+    /// Пейсинг EDT micro-pacer на Downlink сервером (нc/байт; `80` = 100 Мбит/с, `0` — отключить pacing).
     pub downlink_pacing_ns_per_byte: u64,
-    /// Пейсинг EDT micro-pacer на Uplink клиентом (нc/байт; `22` ≈ 363 Мбит/с, `0` — отключить pacing).
+    /// Пейсинг EDT micro-pacer на Uplink клиентом (нc/байт; `90` ≈ 89 Мбит/с, `0` — отключить pacing).
     pub uplink_pacing_ns_per_byte: u64,
-    /// Горизонт накопления EDT micro-pacer в наносекундах (по умолчанию `3_000_000`, т.е. 3 мс).
+    /// Горизонт накопления EDT micro-pacer в наносекундах (по умолчанию `1_500_000`, т.е. 1.5 мс).
     pub pacing_horizon_ns: u64,
 
     /// Время нахождения PeerConnection в состоянии `Disconnected` (в секундах),
@@ -389,7 +389,7 @@ impl Default for WrtcConfig {
             ws_batcher_max_bytes: WRTC_BATCHER_MAX_BYTES,
             ws_batcher_max_delay_ms: WRTC_BATCHER_MAX_DELAY_MS,
             video_keepalive_interval_ms: 1000,
-            bwe_mode: WrtcBweMode::RtcpOnly,
+            bwe_mode: WrtcBweMode::Twcc,
             video_assumed_bandwidth_bps: Some(WRTC_DEFAULT_ASSUMED_BANDWIDTH_BPS),
             downlink_pacing_ns_per_byte: WRTC_DOWNLINK_PACING_NS_PER_BYTE,
             uplink_pacing_ns_per_byte: WRTC_UPLINK_PACING_NS_PER_BYTE,

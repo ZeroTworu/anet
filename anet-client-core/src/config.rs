@@ -345,8 +345,8 @@ pub struct ServerConfig {
     /// WebRTC Data Transport mode: "auto" | "p2p_direct" | "jvb_datachannel" | "ws" | "media_video"
     #[serde(default)]
     pub wrtc_mode: Option<String>,
-    /// Политика RTCP/BWE для данного WRTC-узла (`"off" | "rtcp_only" | "twcc"`).
-    /// Если не задана — используется глобальное значение `[wrtc].bwe_mode` (по умолчанию `"rtcp_only"`).
+    /// Политика RTCP/BWE для данного WRTC-узла (`"twcc" | "rtcp_only" | "off"`).
+    /// Если не задана — используется глобальное значение `[wrtc].bwe_mode` (по умолчанию `"twcc"`).
     /// Также поддерживается query-параметр `?bwe=...` в `dsn`.
     #[serde(default)]
     pub wrtc_bwe: Option<String>,

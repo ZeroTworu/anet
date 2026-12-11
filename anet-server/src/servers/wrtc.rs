@@ -62,6 +62,7 @@ async fn handle_wrtc_warmup_tick(
     client_video_warmed_dl: &DashSet<u16>,
     client_last_video_rx_dl: &DashMap<u16, u64>,
     uplink_video_stalled: &mut bool,
+    last_constraints_sent_ms: &mut u64,
     c_info: &ClientTransportInfo,
 ) {
     let client_pref_mode = client_modes_dl
@@ -76,15 +77,18 @@ async fn handle_wrtc_warmup_tick(
         let now_ms = peer_downlink.start_instant.elapsed().as_millis() as u64;
         let dl_stalled = client_dl_stalled_dl
             .get(&client_tag)
-            .map(|t| now_ms.saturating_sub(*t) <= 12_000)
+            .map(|t| now_ms.saturating_sub(*t) <= 8_000)
             .unwrap_or(false);
         let uplink_ever_warmed = client_video_warmed_dl.contains(&client_tag);
         let fwd_paused = peer_downlink.is_remote_video_forwarded(target_client_id) == Some(false);
         let uplink_rx_age_ms = client_last_video_rx_dl
             .get(&client_tag)
             .map(|t| now_ms.saturating_sub(*t));
+        let uplink_rx_fresh = uplink_rx_age_ms
+            .map(|age| age <= 1_200)
+            .unwrap_or(false);
         let uplink_video_ok = uplink_ever_warmed
-            && !fwd_paused
+            && (!fwd_paused || uplink_rx_fresh)
             && uplink_rx_age_ms
                 .map(|age| age <= 2_500)
                 .unwrap_or(false);
@@ -109,16 +113,21 @@ async fn handle_wrtc_warmup_tick(
         }
         let is_warmed = !dl_stalled && uplink_video_ok;
         if !is_warmed {
-            let video_eps: Vec<String> = client_video_ep_dl
-                .iter()
-                .map(|e| e.key().clone())
-                .collect();
-            if !video_eps.is_empty() {
-                let constraints = ReceiverVideoConstraints::for_endpoints(
-                    &video_eps,
-                    WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
-                );
-                let _ = peer_downlink.send_video_constraints(&constraints).await;
+            if *last_constraints_sent_ms == 0
+                || now_ms.saturating_sub(*last_constraints_sent_ms) >= 5_000
+            {
+                let video_eps: Vec<String> = client_video_ep_dl
+                    .iter()
+                    .map(|e| e.key().clone())
+                    .collect();
+                if !video_eps.is_empty() {
+                    let constraints = ReceiverVideoConstraints::for_endpoints(
+                        &video_eps,
+                        WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
+                    );
+                    let _ = peer_downlink.send_video_constraints(&constraints).await;
+                    *last_constraints_sent_ms = now_ms.max(1);
+                }
             }
             peer_downlink.force_next_keyframe();
         }
@@ -1362,6 +1371,7 @@ pub async fn run_wrtc_server(
                                                     let mut dl_pacer = AdaptiveVideoPacer::new(downlink_pacing_ns_per_byte);
                                                     let mut dl_pacing_next_at = Instant::now();
                                                     let mut uplink_video_stalled = false;
+                                                    let mut last_constraints_sent_ms = 0u64;
                                                     let mut router_closed = false;
 
                                                     if (srv_mode == WrtcMode::MediaVideo
@@ -1445,6 +1455,7 @@ pub async fn run_wrtc_server(
                                                                         &client_video_warmed_dl,
                                                                         &client_last_video_rx_dl,
                                                                         &mut uplink_video_stalled,
+                                                                        &mut last_constraints_sent_ms,
                                                                         &c_info,
                                                                     )
                                                                     .await;
@@ -1479,6 +1490,7 @@ pub async fn run_wrtc_server(
                                                                         &client_video_warmed_dl,
                                                                         &client_last_video_rx_dl,
                                                                         &mut uplink_video_stalled,
+                                                                        &mut last_constraints_sent_ms,
                                                                         &c_info,
                                                                     )
                                                                     .await;
@@ -1513,14 +1525,19 @@ pub async fn run_wrtc_server(
                                                         let dl_stalled = has_text_fallback
                                                             && client_dl_stalled_dl
                                                                 .get(&client_tag)
-                                                                .map(|t| now_ms.saturating_sub(*t) <= 12_000)
+                                                                .map(|t| now_ms.saturating_sub(*t) <= 8_000)
                                                                 .unwrap_or(false);
+                                                        let uplink_rx_age_ms = client_last_video_rx_dl
+                                                            .get(&client_tag)
+                                                            .map(|t| now_ms.saturating_sub(*t));
+                                                        let uplink_rx_fresh = uplink_rx_age_ms
+                                                            .map(|age| age <= 1_200)
+                                                            .unwrap_or(false);
                                                         let video_warmed_up = !dl_stalled
-                                                            && !fwd_paused
+                                                            && (!fwd_paused || uplink_rx_fresh)
                                                             && client_video_warmed_dl.contains(&client_tag)
-                                                            && client_last_video_rx_dl
-                                                                .get(&client_tag)
-                                                                .map(|t| now_ms.saturating_sub(*t) <= 2_500)
+                                                            && uplink_rx_age_ms
+                                                                .map(|age| age <= 2_500)
                                                                 .unwrap_or(false);
 
                                                         let p2p_session = if is_p2p_pref {
@@ -1948,7 +1965,7 @@ pub async fn run_wrtc_server(
                                         .unwrap_or(false);
                                     let dl_stalled = client_dl_video_stalled
                                         .get(&c_tag)
-                                        .map(|ts| now_ms.saturating_sub(*ts) <= 12_000)
+                                        .map(|ts| now_ms.saturating_sub(*ts) <= 8_000)
                                         .unwrap_or(false);
                                     if !video_active || dl_stalled {
                                         for enc_pkt in packets {

@@ -244,25 +244,25 @@ impl FromStr for WrtcMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WrtcBweMode {
-    /// Без TWCC и RTCP-интерсепторов (`LegacyRembOnly` + пустой `Registry`).
-    /// Минимальные накладные расходы; на части медиасерверов JVB без RTCP SR/RR
-    /// возможны периодические замирания входящего видеопотока.
+    /// Без TWCC и RTCP-интерсепторов (`NoFeedback` + пустой `Registry`).
+    /// Диагностический режим: без TWCC JVB может ограничивать downlink BWE до 30 кбит/с
+    /// с периодическим 5-секундным переключением `ForwardedSources`.
     #[serde(alias = "none", alias = "disabled")]
     Off,
     /// Стандартные RTCP SR/RR-отчёты без согласования `transport-cc` (TWCC).
-    /// Режим по умолчанию: предотвращает таймауты и замирания видеопотока на JVB
-    /// без активации троттлинга TWCC BWE.
-    #[serde(alias = "auto", alias = "rtcp", alias = "sr_rr")]
+    /// Промежуточный режим совместимости; на JVB Контур.Толк без TWCC также возможны просадки BWE.
+    #[serde(alias = "rtcp", alias = "sr_rr")]
     RtcpOnly,
     /// Полное двустороннее согласование `transport-cc` (TWCC) и RTCP SR/RR
     /// с маркировкой видеопотока как `desktop` (`allow-oversend-onstage`).
-    #[serde(alias = "full", alias = "bwe", alias = "cc")]
+    /// Режим по умолчанию: удерживает BWE JVB открытым и исключает 5-секундные стопы.
+    #[serde(alias = "auto", alias = "full", alias = "bwe", alias = "cc")]
     Twcc,
 }
 
 impl Default for WrtcBweMode {
     fn default() -> Self {
-        WrtcBweMode::RtcpOnly
+        WrtcBweMode::Twcc
     }
 }
 
@@ -282,8 +282,8 @@ impl FromStr for WrtcBweMode {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Ok(match s.trim().to_lowercase().as_str() {
             "off" | "none" | "disabled" => WrtcBweMode::Off,
-            "twcc" | "full" | "bwe" | "cc" => WrtcBweMode::Twcc,
-            _ => WrtcBweMode::RtcpOnly,
+            "rtcp_only" | "rtcp" | "sr_rr" => WrtcBweMode::RtcpOnly,
+            _ => WrtcBweMode::Twcc,
         })
     }
 }
@@ -558,15 +558,24 @@ pub struct AdaptiveVideoPacer {
 impl AdaptiveVideoPacer {
     /// Создаёт новый адаптивный пейсер. Если `configured_ns_per_byte == 0`, пейсинг отключён.
     pub fn new(configured_ns_per_byte: u64) -> Self {
-        let min_ns = configured_ns_per_byte;
-        let max_ns = 400; // минимум ~20 Мбит/с при деградации
-        // Стартуем безопасно с ~100 нс/Б (~80 Мбит/с), чтобы не переполнять SO_RCVBUF в 416 KiB,
-        // и за ~0.8–1.5с разгоняемся до потолка канала при отсутствии потерь и BWE-ограничений.
-        let initial_ns = if min_ns == 0 {
-            0
-        } else {
-            min_ns.max(100).min(max_ns)
-        };
+        if configured_ns_per_byte == 0 {
+            return Self {
+                min_ns_per_byte: 0,
+                max_ns_per_byte: 0,
+                current_ns_per_byte: 0,
+                last_adjust_at: Instant::now(),
+                window_bytes: 0,
+                prev_tx_errors: 0,
+                was_stalled: false,
+            };
+        }
+        // Безопасный потолок <= 125 Мбит/с (min_ns >= 64 нс/Б) защищает штатный SO_RCVBUF (416 KiB)
+        // от мгновенных 230+ Мбит/с всплесков даже при агрессивных значениях (18/22) в старых конфигах.
+        let min_ns = configured_ns_per_byte.max(64);
+        // Нижний порог отката ~50 Мбит/с (160 нс/Б) предотвращает зажимание канала в 20 Мбит/с.
+        let max_ns = min_ns.max(160);
+        // Стартуем плавно с ~100 нс/Б (~80 Мбит/с) и при чистом канале выходим к min_ns.
+        let initial_ns = min_ns.max(100).min(max_ns);
         Self {
             min_ns_per_byte: min_ns,
             max_ns_per_byte: max_ns,
@@ -604,34 +613,28 @@ impl AdaptiveVideoPacer {
         if entered_stall || new_tx_err {
             self.current_ns_per_byte = self
                 .current_ns_per_byte
-                .saturating_mul(150)
+                .saturating_mul(125)
                 .saturating_div(100)
-                .max(self.min_ns_per_byte.max(120))
+                .max(self.min_ns_per_byte.max(115))
                 .min(self.max_ns_per_byte);
             self.window_bytes = 0;
             self.last_adjust_at = now;
         } else if now.duration_since(self.last_adjust_at) >= Duration::from_millis(200) {
             if !stalled && !sender_suppressed && self.window_bytes >= 32 * 1024 {
-                if self.current_ns_per_byte > 80 {
-                    let dec = (self.current_ns_per_byte / 8).max(4);
-                    self.current_ns_per_byte = self
-                        .current_ns_per_byte
-                        .saturating_sub(dec)
-                        .max(self.min_ns_per_byte);
-                } else {
-                    self.current_ns_per_byte = self
-                        .current_ns_per_byte
-                        .saturating_sub(4)
-                        .max(self.min_ns_per_byte);
-                }
+                let dec = (self.current_ns_per_byte / 8).max(4);
+                self.current_ns_per_byte = self
+                    .current_ns_per_byte
+                    .saturating_sub(dec)
+                    .max(self.min_ns_per_byte);
             }
             self.window_bytes = 0;
             self.last_adjust_at = now;
         }
 
-        if let Some(bps) = jvb_bwe_bps.filter(|&b| b >= 5_000_000) {
-            // Целимся в 90% от оценки JVB downlink BWE, не опуская ползунок ниже safety max_ns_per_byte.
-            let target_bps = (bps.saturating_mul(90) / 100).max(5_000_000);
+        if let Some(bps) = jvb_bwe_bps.filter(|&b| b >= 50_000_000) {
+            // Ориентируемся на 95% оценки JVB только когда она >= 50 Мбит/с; низкая стартовая оценка JVB
+            // (например 20 Мбит/с) не должна искусственно ограничивать туннель ниже целевых 50+ Мбит/с.
+            let target_bps = (bps.saturating_mul(95) / 100).max(50_000_000);
             let bwe_ns = (8_000_000_000u64 / target_bps)
                 .max(self.min_ns_per_byte)
                 .min(self.max_ns_per_byte);

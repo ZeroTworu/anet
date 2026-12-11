@@ -27,8 +27,9 @@ impl ProviderKind {
 
     /// Возвращает политику согласования RTCP-фидбека и RTP header extensions
     /// с учётом выбранного режима `WrtcBweMode`.
-    /// В режимах `Off` и `RtcpOnly` используется `LegacyRembOnly` (без `transport-cc`),
-    /// а в `Twcc` зеркалируется предложенный Jicofo `transport-cc` + `<rtp-hdrext>` TWCC.
+    /// - `Off` -> `NoFeedback` (без RTCP-фидбека и `<rtp-hdrext>`);
+    /// - `RtcpOnly` -> `LegacyRembOnly` (`goog-remb`/`nack`/`pli`/`fir` без `transport-cc`);
+    /// - `Twcc` -> `NegotiateOfferedTwcc` (зеркалирует `transport-cc` + `<rtp-hdrext>` TWCC).
     pub const fn jingle_feedback_policy(self, bwe_mode: WrtcBweMode) -> JingleFeedbackPolicy {
         match bwe_mode {
             WrtcBweMode::Twcc => match self {
@@ -36,7 +37,8 @@ impl ProviderKind {
                     JingleFeedbackPolicy::NegotiateOfferedTwcc
                 }
             },
-            WrtcBweMode::Off | WrtcBweMode::RtcpOnly => JingleFeedbackPolicy::LegacyRembOnly,
+            WrtcBweMode::RtcpOnly => JingleFeedbackPolicy::LegacyRembOnly,
+            WrtcBweMode::Off => JingleFeedbackPolicy::NoFeedback,
         }
     }
 }

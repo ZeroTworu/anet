@@ -76,6 +76,8 @@ pub const RTP_HDREXT_TWCC_URI: &str =
 /// Политика согласования RTCP-фидбека и RTP header extensions в SDP и Jingle `session-accept`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum JingleFeedbackPolicy {
+    /// Без RTCP-фидбека и `<rtp-hdrext>` (`wrtc_bwe = "off"` / пустой `Registry`).
+    NoFeedback,
     /// Консервативный профиль для Контур.Толк (`goog-remb`/`fir`/`nack`/`pli`, без `<rtp-hdrext>`).
     #[default]
     LegacyRembOnly,
@@ -334,7 +336,7 @@ impl JingleSession {
         let mut audio_pts: Vec<u8> = vec![111];
         let mut audio_fmt_lines = String::from("a=rtpmap:111 opus/48000/2\r\n");
         match feedback_policy {
-            JingleFeedbackPolicy::LegacyRembOnly => {}
+            JingleFeedbackPolicy::NoFeedback | JingleFeedbackPolicy::LegacyRembOnly => {}
             JingleFeedbackPolicy::NegotiateOfferedTwcc => {
                 if self.audio_has_transport_cc {
                     audio_fmt_lines.push_str("a=rtcp-fb:111 transport-cc\r\n");
@@ -396,7 +398,7 @@ impl JingleSession {
             }
         }
         match feedback_policy {
-            JingleFeedbackPolicy::LegacyRembOnly => {}
+            JingleFeedbackPolicy::NoFeedback | JingleFeedbackPolicy::LegacyRembOnly => {}
             JingleFeedbackPolicy::NegotiateOfferedTwcc => {
                 if let Some(twcc_id) = self.audio_twcc_ext_id {
                     audio_fmt_lines.push_str(&format!(
@@ -441,6 +443,7 @@ impl JingleSession {
             };
             let mut video_pts: Vec<u8> = vec![pt];
             let mut video_fmt_lines = match feedback_policy {
+                JingleFeedbackPolicy::NoFeedback => format!("a=rtpmap:{pt} VP8/90000\r\n"),
                 JingleFeedbackPolicy::LegacyRembOnly => format!(
                     "a=rtpmap:{pt} VP8/90000\r\n\
                      a=rtcp-fb:{pt} goog-remb\r\n\
@@ -486,6 +489,7 @@ impl JingleSession {
                     video_fmt_lines.push_str(&format!("a=fmtp:{} {}\r\n", vpt.id, vfmtp));
                 }
                 match feedback_policy {
+                    JingleFeedbackPolicy::NoFeedback => {}
                     JingleFeedbackPolicy::LegacyRembOnly => {
                         video_fmt_lines.push_str(&format!(
                             "a=rtcp-fb:{} goog-remb\r\n\
@@ -537,7 +541,7 @@ impl JingleSession {
                 }
             }
             match feedback_policy {
-                JingleFeedbackPolicy::LegacyRembOnly => {}
+                JingleFeedbackPolicy::NoFeedback | JingleFeedbackPolicy::LegacyRembOnly => {}
                 JingleFeedbackPolicy::NegotiateOfferedTwcc => {
                     if let Some(twcc_id) = self.video_twcc_ext_id {
                         video_fmt_lines.push_str(&format!(

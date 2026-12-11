@@ -100,11 +100,11 @@ pub const WRTC_OPUS_SILENCE_FRAME: [u8; 3] = [0xf8, 0xff, 0xfe];
 pub const WRTC_VP8_PRIMARY_PAYLOAD_TYPE: u8 = 100;
 pub const WRTC_VP8_FALLBACK_PAYLOAD_TYPE: u8 = 96;
 pub const WRTC_VP8_CLOCK_RATE: u32 = 90000;
-pub const WRTC_DEFAULT_MAX_VIDEO_HEIGHT: u32 = 2160;
-/// Значение `assumedBandwidthBps` по умолчанию для активного `MediaVideo` (500 Мбит/с).
+pub const WRTC_DEFAULT_MAX_VIDEO_HEIGHT: u32 = 1080;
+/// Значение `assumedBandwidthBps` по умолчанию для активного `MediaVideo` (100 Мбит/с).
 /// Позволяет JVB (включая Контур.Толк) не зажимать видеопоток в пробинг `jvb-v0`;
 /// отключается явным значением `video_assumed_bandwidth_bps = 0` в конфиге.
-pub const WRTC_DEFAULT_ASSUMED_BANDWIDTH_BPS: i64 = 500_000_000;
+pub const WRTC_DEFAULT_ASSUMED_BANDWIDTH_BPS: i64 = 100_000_000;
 
 /// Параметры генерации ключевых кадров VP8 для прохождения фильтрации JVB SFU.
 pub const WRTC_INITIAL_FORCE_KEYFRAMES: u32 = 8;
@@ -114,11 +114,11 @@ pub const WRTC_KEYFRAME_INTERVAL_MASK: u32 = 31;
 pub const WRTC_VIDEO_SSRC_SWITCH_GRACE_MS: u64 = 500;
 
 /// Мягкий EDT micro-pacer для сглаживания мгновенных микровсплесков TUN -> UDP:
-/// предотвращает переполнение буфера приёма клиента (`SO_RCVBUF`) и очереди `wgcf-profile`,
-/// сохраняя высокий потолок пропускной способности (~360–440 Мбит/с).
-pub const WRTC_UPLINK_PACING_NS_PER_BYTE: u64 = 22;
-pub const WRTC_DOWNLINK_PACING_NS_PER_BYTE: u64 = 18;
-pub const WRTC_PACING_HORIZON_NS: u64 = 3_000_000;
+/// предотвращает переполнение штатного буфера приёма клиента (`SO_RCVBUF` ~416 KiB без root `sysctl`)
+/// и очереди `wgcf-profile`, удерживая устойчивый потолок ~89–100 Мбит/с (значительно выше целевых 50+ Мбит/с).
+pub const WRTC_UPLINK_PACING_NS_PER_BYTE: u64 = 90;
+pub const WRTC_DOWNLINK_PACING_NS_PER_BYTE: u64 = 80;
+pub const WRTC_PACING_HORIZON_NS: u64 = 1_500_000;
 
 /// Размеры внутренних очередей и буферов подсистемы WebRTC.
 pub const WRTC_COLIBRI_CHANNEL_CAPACITY: usize = 16384;

@@ -100,12 +100,10 @@ async fn evaluate_dl_video_stall(
     let fwd_state = peer_tx.is_remote_video_forwarded(target_srv_tx);
     let rx_age_ms = peer_tx.video_rx_age_ms();
     let age = rx_age_ms.unwrap_or(u64::MAX);
-    let next_stalled = if fwd_state == Some(false) {
-        true
-    } else if *dl_video_stalled {
+    let next_stalled = if *dl_video_stalled {
         age >= 1_500
     } else {
-        age >= 2_500
+        (fwd_state == Some(false) && age >= 1_200) || age >= 3_000
     };
     if next_stalled != *dl_video_stalled {
         *dl_video_stalled = next_stalled;
@@ -1236,8 +1234,12 @@ impl ClientTransport for WrtcTransport {
                         let last_v_rx = last_video_rx_tx.load(Ordering::Relaxed);
                         let fwd_paused =
                             peer_tx.is_remote_video_forwarded(&target_srv_tx) == Some(false);
+                        let rx_fresh_for_fwd = peer_tx
+                            .video_rx_age_ms()
+                            .map(|age| age <= 1_200)
+                            .unwrap_or(false);
                         let video_warmed_up = !dl_video_stalled
-                            && !fwd_paused
+                            && (!fwd_paused || rx_fresh_for_fwd)
                             && !first_client_rx_tx.load(Ordering::Relaxed)
                             && peer_tx.is_connected.load(Ordering::Relaxed)
                             && (last_v_rx > 0

@@ -1249,6 +1249,13 @@ impl XmppBuilder {
 
         let (audio_payload_xml, audio_hdrext_xml, video_rtcp_fb_xml, video_hdrext_xml) =
             match negotiation.policy {
+                JingleFeedbackPolicy::NoFeedback => (
+                    r#"<payload-type id="111" name="opus" clockrate="48000" channels="2"/>"#
+                        .to_string(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                ),
                 JingleFeedbackPolicy::LegacyRembOnly => (
                     r#"<payload-type id="111" name="opus" clockrate="48000" channels="2"/>"#
                         .to_string(),

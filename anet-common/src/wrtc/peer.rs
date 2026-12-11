@@ -561,6 +561,16 @@ fn build_video_rtcp_feedback(bwe_mode: WrtcBweMode) -> Vec<RTCPFeedback> {
     fb
 }
 
+fn build_audio_rtcp_feedback(bwe_mode: WrtcBweMode) -> Vec<RTCPFeedback> {
+    match bwe_mode {
+        WrtcBweMode::Twcc => vec![RTCPFeedback {
+            typ: "transport-cc".to_owned(),
+            parameter: String::new(),
+        }],
+        WrtcBweMode::Off | WrtcBweMode::RtcpOnly => Vec::new(),
+    }
+}
+
 fn handle_jvb_control_message(jvb_ctrl: &JvbControlState, source: &str, text: &str) {
     let trimmed = text.trim();
     if trimmed.is_empty() || trimmed.contains(r#""EndpointStats""#) {
@@ -2211,13 +2221,14 @@ impl WrtcPeer {
                 mode, effective_bwe_mode, feedback_policy, use_sctp_dc
             );
 
+            let audio_rtcp_fb = build_audio_rtcp_feedback(effective_bwe_mode);
             let audio_codec = RTCRtpCodecParameters {
                 rtp_codec: RTCRtpCodec {
                     mime_type: MIME_TYPE_OPUS.to_owned(),
                     clock_rate: WRTC_OPUS_CLOCK_RATE,
                     channels: WRTC_OPUS_CHANNELS,
                     sdp_fmtp_line: "".to_owned(),
-                    rtcp_feedback: vec![],
+                    rtcp_feedback: audio_rtcp_fb.clone(),
                 },
                 payload_type: WRTC_OPUS_PAYLOAD_TYPE,
                 ..Default::default()
@@ -2282,13 +2293,18 @@ impl WrtcPeer {
                         other => format!("audio/{other}"),
                     };
                     let clock = if pt.clock_rate > 0 { pt.clock_rate } else { 48000 };
+                    let rtcp_feedback = if pt.name.eq_ignore_ascii_case("opus") {
+                        audio_rtcp_fb.clone()
+                    } else {
+                        vec![]
+                    };
                     let param = RTCRtpCodecParameters {
                         rtp_codec: RTCRtpCodec {
                             mime_type: mime,
                             clock_rate: clock,
                             channels: pt.channels,
                             sdp_fmtp_line: pt.effective_sdp_fmtp(),
-                            rtcp_feedback: vec![],
+                            rtcp_feedback,
                         },
                         payload_type: pt.id,
                         ..Default::default()

@@ -140,8 +140,8 @@ pub struct ServerCoreConfig {
     pub wrtc_fallback_jvb_ip: String,
     pub wrtc_fallback_jvb_port: u16,
     pub wrtc_mode: Option<String>,
-    /// Политика RTCP/BWE для WRTC-сервера (`"off" | "rtcp_only" | "twcc"`).
-    /// Если не задана — используется значение `[wrtc].bwe_mode` (по умолчанию `"rtcp_only"`).
+    /// Политика RTCP/BWE для WRTC-сервера (`"twcc" | "rtcp_only" | "off"`).
+    /// Если не задана — используется значение `[wrtc].bwe_mode` (по умолчанию `"twcc"`).
     pub wrtc_bwe: Option<String>,
     pub imap_dsn: Option<String>,
 }
@@ -182,7 +182,7 @@ impl ServerCoreConfig {
     }
 
     /// Возвращает эффективную политику RTCP/BWE для WRTC-сервера
-    /// (`[server].wrtc_bwe` > `[wrtc].bwe_mode`, по умолчанию `"rtcp_only"`).
+    /// (`[server].wrtc_bwe` > `[wrtc].bwe_mode`, по умолчанию `"twcc"`).
     pub fn effective_wrtc_bwe(
         &self,
         wrtc: &anet_common::config::WrtcConfig,
