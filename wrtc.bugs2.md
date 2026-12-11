@@ -454,7 +454,7 @@
 3. **Блок 3.3 — Защита `Colibri-WS` от HOL-задержки во время `video-rx-stall` (`servers/wrtc.rs`, `transport/wrtc.rs`, `colibri.rs`) — ИСПРАВЛЕНО в `cea56d1`:**
    - Во время `dl_stalled` (5-секундное окно восстановления JVB) ограничивать скорость/глубину bulk-записи в `Colibri-WS` fallback (приоритетные пакеты ACK/DNS/control всегда идут без задержки, bulk — с ограничением темпа и без раздувания TCP-буфера), чтобы `video-rx-stall: false` и `bwe-report` всегда доставлялись за ~1 RTT (~65 мс).
 
-4. **Блок 3.4 — Устранение вечного 5-секундного спама `video-constraints-refresh` при `maxHeight: 180` (`servers/wrtc.rs`, `transport/wrtc.rs`):**
+4. **Блок 3.4 — Устранение вечного 5-секундного спама `video-constraints-refresh` при `maxHeight: 180` (`servers/wrtc.rs`, `transport/wrtc.rs`) — ИСПРАВЛЕНО в `e7fa971`:**
    - Периодический `video-constraints-refresh` и `force_next_keyframe()` вызывать **только при `sender_h == 0`** (реальная блокировка источника в JVB).
    - При переходе в `0 < sender_h < 720` (например `180p`) делать не более 1–2 одноразовых попыток обновления без бесконечного 5-секундного цикла и без лишних `force_next_keyframe()`.
 
