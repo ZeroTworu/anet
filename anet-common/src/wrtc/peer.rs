@@ -40,7 +40,7 @@ use rand::random;
 use rtc::interceptor::{Registry, Slot, TwccReceiverBuilder};
 use rtc::media_stream::MediaStreamTrack;
 use rtc::peer_connection::configuration::interceptor_registry::{
-    configure_rtcp_reports, configure_twcc_sender_only, register_default_interceptors,
+    configure_nack, configure_rtcp_reports, configure_twcc_sender_only, register_default_interceptors,
 };
 use rtc::peer_connection::configuration::media_engine::{MediaEngine, MIME_TYPE_OPUS, MIME_TYPE_VP8};
 use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
@@ -51,8 +51,8 @@ use rtc::peer_connection::sdp::RTCSessionDescription;
 use rtc::peer_connection::transport::RTCDtlsRole;
 use rtc::rtp::{Header as RtpHeader, Packet as RtpPacket};
 use rtc::rtp_transceiver::rtp_sender::{
-    RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
-    RtpCodecKind,
+    RTCPFeedback, RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters,
+    RTCRtpEncodingParameters, RtpCodecKind,
 };
 use socket2::{SockRef, TcpKeepalive};
 use std::collections::{HashMap, HashSet};
@@ -501,11 +501,185 @@ pub struct VideoDiagCounters {
     pub last_audio_rx_ms: AtomicU64,
 }
 
-fn log_jvb_control_message(source: &str, text: &str) {
+pub struct JvbControlState {
+    pub start_instant: Instant,
+    pub local_endpoint_id: String,
+    pub last_forwarded_sources_ms: AtomicU64,
+    pub any_remote_video_forwarded: AtomicBool,
+    pub forwarded_sources: StdMutex<Vec<String>>,
+    pub jvb_estimated_dl_bps: AtomicU64,
+    pub last_jvb_bwe_ms: AtomicU64,
+    pub sender_ideal_height: AtomicU32,
+    pub last_bwe_log_ms: AtomicU64,
+}
+
+impl JvbControlState {
+    pub fn new(start_instant: Instant, local_endpoint_id: String) -> Self {
+        Self {
+            start_instant,
+            local_endpoint_id,
+            last_forwarded_sources_ms: AtomicU64::new(0),
+            any_remote_video_forwarded: AtomicBool::new(false),
+            forwarded_sources: StdMutex::new(Vec::new()),
+            jvb_estimated_dl_bps: AtomicU64::new(0),
+            last_jvb_bwe_ms: AtomicU64::new(0),
+            sender_ideal_height: AtomicU32::new(u32::MAX),
+            last_bwe_log_ms: AtomicU64::new(0),
+        }
+    }
+}
+
+fn build_video_rtcp_feedback(bwe_mode: WrtcBweMode) -> Vec<RTCPFeedback> {
+    if bwe_mode == WrtcBweMode::Off {
+        return Vec::new();
+    }
+    let mut fb = vec![
+        RTCPFeedback {
+            typ: "nack".to_owned(),
+            parameter: String::new(),
+        },
+        RTCPFeedback {
+            typ: "nack".to_owned(),
+            parameter: "pli".to_owned(),
+        },
+        RTCPFeedback {
+            typ: "ccm".to_owned(),
+            parameter: "fir".to_owned(),
+        },
+    ];
+    match bwe_mode {
+        WrtcBweMode::Twcc => fb.push(RTCPFeedback {
+            typ: "transport-cc".to_owned(),
+            parameter: String::new(),
+        }),
+        WrtcBweMode::RtcpOnly => fb.push(RTCPFeedback {
+            typ: "goog-remb".to_owned(),
+            parameter: String::new(),
+        }),
+        WrtcBweMode::Off => {}
+    }
+    fb
+}
+
+fn handle_jvb_control_message(jvb_ctrl: &JvbControlState, source: &str, text: &str) {
     let trimmed = text.trim();
     if trimmed.is_empty() || trimmed.contains(r#""EndpointStats""#) {
         return;
     }
+
+    let now_ms = (jvb_ctrl.start_instant.elapsed().as_millis() as u64).max(1);
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        let colibri_class = val
+            .get("colibriClass")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        match colibri_class {
+            "ForwardedSources" => {
+                if let Some(arr) = val.get("forwardedSources").and_then(|v| v.as_array()) {
+                    let remote_sources: Vec<String> = arr
+                        .iter()
+                        .filter_map(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .filter(|s| {
+                            if jvb_ctrl.local_endpoint_id.is_empty() {
+                                true
+                            } else {
+                                let base = s.strip_suffix("-v0").unwrap_or(s.as_str());
+                                base != jvb_ctrl.local_endpoint_id
+                            }
+                        })
+                        .collect();
+                    jvb_ctrl
+                        .last_forwarded_sources_ms
+                        .store(now_ms, Ordering::Relaxed);
+                    jvb_ctrl
+                        .any_remote_video_forwarded
+                        .store(!remote_sources.is_empty(), Ordering::Relaxed);
+                    let changed = if let Ok(mut guard) = jvb_ctrl.forwarded_sources.lock() {
+                        if *guard != remote_sources {
+                            *guard = remote_sources.clone();
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        true
+                    };
+                    if changed {
+                        info!("[{source}] ForwardedSources updated: {:?}", remote_sources);
+                    }
+                    return;
+                }
+            }
+            "ConnectionStats" => {
+                if let Some(bps) = val
+                    .get("estimatedDownlinkBandwidth")
+                    .and_then(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_f64().map(|f| f.max(0.0) as u64))
+                    })
+                {
+                    if bps > 0 {
+                        jvb_ctrl
+                            .jvb_estimated_dl_bps
+                            .store(bps, Ordering::Relaxed);
+                        jvb_ctrl.last_jvb_bwe_ms.store(now_ms, Ordering::Relaxed);
+                    }
+                    let prev_log = jvb_ctrl.last_bwe_log_ms.load(Ordering::Relaxed);
+                    if now_ms.saturating_sub(prev_log) >= 10_000
+                        && jvb_ctrl
+                            .last_bwe_log_ms
+                            .compare_exchange(prev_log, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                            .is_ok()
+                    {
+                        info!(
+                            "[{source}] ConnectionStats estimatedDownlinkBandwidth={} kbps",
+                            bps / 1000
+                        );
+                    }
+                    return;
+                }
+            }
+            "SenderVideoConstraints" | "SenderSourceConstraints" => {
+                let ideal_h = val
+                    .get("idealHeight")
+                    .and_then(|v| v.as_u64())
+                    .or_else(|| {
+                        val.get("constraints")
+                            .and_then(|v| v.as_array())
+                            .and_then(|arr| {
+                                arr.iter()
+                                    .filter_map(|item| {
+                                        item.get("idealHeight").and_then(|h| h.as_u64())
+                                    })
+                                    .max()
+                            })
+                    });
+                if let Some(h) = ideal_h {
+                    jvb_ctrl
+                        .sender_ideal_height
+                        .store(h.min(u32::MAX as u64) as u32, Ordering::Relaxed);
+                }
+            }
+            _ => {
+                if let Some(bps) = val
+                    .get("estimatedDownlinkBandwidth")
+                    .and_then(|v| {
+                        v.as_u64()
+                            .or_else(|| v.as_f64().map(|f| f.max(0.0) as u64))
+                    })
+                    .filter(|&b| b > 0)
+                {
+                    jvb_ctrl
+                        .jvb_estimated_dl_bps
+                        .store(bps, Ordering::Relaxed);
+                    jvb_ctrl.last_jvb_bwe_ms.store(now_ms, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
     if trimmed.len() <= 512 {
         info!("[{source}]: {trimmed}");
     } else {
@@ -536,6 +710,7 @@ struct PeerEvents {
     first_video_rx: Arc<AtomicBool>,
     last_video_rx_ms: Arc<AtomicU64>,
     video_diag: Arc<VideoDiagCounters>,
+    jvb_ctrl: Arc<JvbControlState>,
     local_video_ssrc: u32,
     bg_tasks: Arc<StdMutex<Vec<AbortHandle>>>,
     xmpp_endpoints: Arc<StdMutex<HashSet<String>>>,
@@ -709,6 +884,7 @@ impl PeerConnectionEventHandler for PeerEvents {
         let dc_is_open_c = self.dc_is_open.clone();
         let dc_poll = Arc::clone(&data_channel);
         let xmpp_eps_dc = self.xmpp_endpoints.clone();
+        let jvb_ctrl_dc = self.jvb_ctrl.clone();
 
         let t = tokio::spawn(async move {
             while let Some(event) = dc_poll.poll().await {
@@ -734,10 +910,10 @@ impl PeerConnectionEventHandler for PeerEvents {
                                     warn!("[WRTC DataChannel] incoming_tx full, dropping EndpointMessage");
                                 }
                             } else if let Ok(text) = from_utf8(&msg.data) {
-                                log_jvb_control_message("JVB DC IN", text);
+                                handle_jvb_control_message(&jvb_ctrl_dc, "JVB DC IN", text);
                             }
                         } else if let Ok(text) = from_utf8(&msg.data) {
-                            log_jvb_control_message("JVB DC IN", text);
+                            handle_jvb_control_message(&jvb_ctrl_dc, "JVB DC IN", text);
                         }
                     }
                     _ => {}
@@ -1406,6 +1582,7 @@ pub struct WrtcPeer {
     pub last_video_rx_ms: Arc<AtomicU64>,
     pub last_video_tx_ms: Arc<AtomicU64>,
     pub video_diag: Arc<VideoDiagCounters>,
+    pub jvb_ctrl: Arc<JvbControlState>,
     pub force_keyframe_remaining: Arc<AtomicU32>,
     pub video_write_lock: Arc<Mutex<u32>>,
     pub remote_sdp: Mutex<String>,
@@ -1489,6 +1666,8 @@ impl WrtcPeer {
         let last_video_rx_ms = Arc::new(AtomicU64::new(0));
         let last_video_tx_ms = Arc::new(AtomicU64::new(0));
         let video_diag = Arc::new(VideoDiagCounters::default());
+        let local_ep = xmpp_opt.map(|x| x.endpoint_id.clone()).unwrap_or_default();
+        let jvb_ctrl = Arc::new(JvbControlState::new(start_instant, local_ep.clone()));
         let force_keyframe_remaining = Arc::new(AtomicU32::new(WRTC_INITIAL_FORCE_KEYFRAMES));
         let video_write_lock = Arc::new(Mutex::new(0u32));
         let mut initial_remote_sdp = String::new();
@@ -1513,6 +1692,8 @@ impl WrtcPeer {
         if let Some(session) = session_opt {
             if let Some(ref ws_url) = session.transport.colibri_ws_url {
                 let ws_url_c = ws_url.clone();
+                let local_ep_ws = local_ep.clone();
+                let jvb_ctrl_ws = jvb_ctrl.clone();
                 let ws_profile = xmpp_opt
                     .map(|x| x.profile.clone())
                     .unwrap_or_else(BrowserProfile::random);
@@ -1714,6 +1895,17 @@ impl WrtcPeer {
                                 )),
                             )
                             .await;
+                            if has_video_flag && !local_ep_ws.is_empty() {
+                                let vtype_msg = format!(
+                                    r#"{{"colibriClass":"SourceVideoTypeMessage","sourceName":"{}-v0","videoType":"desktop"}}"#,
+                                    local_ep_ws
+                                );
+                                let _ = timeout(
+                                    Duration::from_secs(ws_write_timeout),
+                                    ws_stream.send(WsMessage::Text(vtype_msg.into())),
+                                )
+                                .await;
+                            }
 
                             let initial_constraints = if has_video_flag {
                                 active_constraints_ws
@@ -1781,10 +1973,10 @@ impl WrtcPeer {
                                                             warn!("[WRTC WS] incoming_tx full, dropping Text EndpointMessage");
                                                         }
                                                     } else {
-                                                        log_jvb_control_message("JVB WS IN", &text);
+                                                        handle_jvb_control_message(&jvb_ctrl_ws, "JVB WS IN", &text);
                                                     }
                                                 } else {
-                                                    log_jvb_control_message("JVB WS IN", &text);
+                                                    handle_jvb_control_message(&jvb_ctrl_ws, "JVB WS IN", &text);
                                                 }
                                             }
                                             Some(Ok(WsMessage::Binary(bin))) => {
@@ -1805,10 +1997,10 @@ impl WrtcPeer {
                                                             warn!("[WRTC WS] incoming_tx full, dropping Binary EndpointMessage");
                                                         }
                                                     } else if let Ok(text) = from_utf8(&bin) {
-                                                        log_jvb_control_message("JVB WS IN", text);
+                                                        handle_jvb_control_message(&jvb_ctrl_ws, "JVB WS IN", text);
                                                     }
                                                 } else if let Ok(text) = from_utf8(&bin) {
-                                                    log_jvb_control_message("JVB WS IN", text);
+                                                    handle_jvb_control_message(&jvb_ctrl_ws, "JVB WS IN", text);
                                                 }
                                             }
                                             Some(Ok(WsMessage::Ping(data))) => {
@@ -2031,13 +2223,14 @@ impl WrtcPeer {
                 ..Default::default()
             };
 
+            let video_rtcp_fb = build_video_rtcp_feedback(effective_bwe_mode);
             let video_codec = RTCRtpCodecParameters {
                 rtp_codec: RTCRtpCodec {
                     mime_type: MIME_TYPE_VP8.to_owned(),
                     clock_rate: WRTC_VP8_CLOCK_RATE,
                     channels: 0,
                     sdp_fmtp_line: "".to_owned(),
-                    rtcp_feedback: vec![],
+                    rtcp_feedback: video_rtcp_fb.clone(),
                 },
                 payload_type: video_pt,
                 ..Default::default()
@@ -2153,7 +2346,7 @@ impl WrtcPeer {
                             clock_rate: clock,
                             channels: 0,
                             sdp_fmtp_line: pt.effective_sdp_fmtp(),
-                            rtcp_feedback: vec![],
+                            rtcp_feedback: video_rtcp_fb.clone(),
                         },
                         payload_type: pt.id,
                         ..Default::default()
@@ -2207,9 +2400,13 @@ impl WrtcPeer {
                 // - Twcc: RTCP SR/RR + двусторонний TWCC (TwccSender + TwccReceiver с интервалом 20 мс).
                 let registry = match effective_bwe_mode {
                     WrtcBweMode::Off => Registry::new(),
-                    WrtcBweMode::RtcpOnly => configure_rtcp_reports(Registry::new()),
+                    WrtcBweMode::RtcpOnly => {
+                        let registry = configure_rtcp_reports(Registry::new());
+                        configure_nack(registry, &mut media_engine)
+                    }
                     WrtcBweMode::Twcc => {
                         let registry = configure_rtcp_reports(Registry::new());
+                        let registry = configure_nack(registry, &mut media_engine);
                         configure_twcc_sender_only(registry, &mut media_engine)?.with(
                             Slot::TwccReceiver,
                             TwccReceiverBuilder::new()
@@ -2258,6 +2455,7 @@ impl WrtcPeer {
                     first_video_rx: first_video_rx.clone(),
                     last_video_rx_ms: last_video_rx_ms.clone(),
                     video_diag: video_diag.clone(),
+                    jvb_ctrl: jvb_ctrl.clone(),
                     local_video_ssrc,
                     bg_tasks: bg_tasks.clone(),
                     xmpp_endpoints: xmpp_endpoints.clone(),
@@ -2360,7 +2558,8 @@ impl WrtcPeer {
                     .await;
 
                 let mut data_channel_res = None;
-                let local_ep_for_dc = xmpp_opt.map(|x| x.endpoint_id.clone()).unwrap_or_default();
+                let local_ep_for_dc = local_ep.clone();
+                let jvb_ctrl_dc_in = jvb_ctrl.clone();
                 if session.has_data_channel && use_sctp_dc {
                     let dc_init = RTCDataChannelInit {
                         ordered: true,
@@ -2389,10 +2588,7 @@ impl WrtcPeer {
                                                 .send_text(r#"{"colibriClass":"ClientHello"}"#)
                                                 .await;
                                             if has_video_flag {
-                                                let send_source_video_type = effective_bwe_mode
-                                                    == WrtcBweMode::Twcc
-                                                    || provider_kind == ProviderKind::StandardJitsi;
-                                                if send_source_video_type && !local_ep_for_dc.is_empty() {
+                                                if !local_ep_for_dc.is_empty() {
                                                     let vtype_msg = format!(
                                                         r#"{{"colibriClass":"SourceVideoTypeMessage","sourceName":"{}-v0","videoType":"desktop"}}"#,
                                                         local_ep_for_dc
@@ -2441,10 +2637,10 @@ impl WrtcPeer {
                                                         warn!("[WRTC DataChannel] incoming_tx full, dropping EndpointMessage");
                                                     }
                                                 } else if let Ok(text) = from_utf8(&msg.data) {
-                                                    log_jvb_control_message("JVB DC IN", text);
+                                                    handle_jvb_control_message(&jvb_ctrl_dc_in, "JVB DC IN", text);
                                                 }
                                             } else if let Ok(text) = from_utf8(&msg.data) {
-                                                log_jvb_control_message("JVB DC IN", text);
+                                                handle_jvb_control_message(&jvb_ctrl_dc_in, "JVB DC IN", text);
                                             }
                                         }
                                         _ => {}
@@ -3032,6 +3228,7 @@ impl WrtcPeer {
                                     wall_ts
                                 };
                                 *last_ts_guard = ts;
+                                last_video_tx_c.store(elapsed_ms, Ordering::Relaxed);
 
                                 let mut keepalive_payload =
                                     BytesMut::with_capacity(4 + VP8_KEYFRAME_1080P_HEADER.len());
@@ -3059,7 +3256,15 @@ impl WrtcPeer {
                                     },
                                     payload: keepalive_payload.freeze(),
                                 };
-                                if let Err(e) = video_track_keepalive.write_rtp(rtp_packet).await {
+                                let write_res = timeout(
+                                    Duration::from_millis(250),
+                                    video_track_keepalive.write_rtp(rtp_packet),
+                                )
+                                .await;
+                                if let Err(e) = match write_res {
+                                    Ok(inner) => inner.map_err(|err| anyhow!("{err}")),
+                                    Err(_) => Err(anyhow!("keepalive write_rtp timed out after 250ms")),
+                                } {
                                     video_diag_ka.video_tx_errors.fetch_add(1, Ordering::Relaxed);
                                     let now_ms = start_instant_c.elapsed().as_millis() as u64;
                                     let prev = video_diag_ka.last_tx_err_log_ms.load(Ordering::Relaxed);
@@ -3132,6 +3337,7 @@ impl WrtcPeer {
             last_video_rx_ms,
             last_video_tx_ms,
             video_diag,
+            jvb_ctrl,
             force_keyframe_remaining,
             video_write_lock,
             remote_sdp: Mutex::new(initial_remote_sdp),
@@ -3358,6 +3564,51 @@ impl WrtcPeer {
         }
     }
 
+    /// Проверяет, форвардит ли JVB видеопоток указанного пира согласно последнему `ForwardedSources`.
+    /// Возвращает `None`, если JVB ещё ни разу не присылал `ForwardedSources`.
+    pub fn is_remote_video_forwarded(&self, remote_ep: &str) -> Option<bool> {
+        if self.jvb_ctrl.last_forwarded_sources_ms.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        if remote_ep.is_empty() {
+            return Some(self.jvb_ctrl.any_remote_video_forwarded.load(Ordering::Relaxed));
+        }
+        let target_src = format!("{remote_ep}-v0");
+        if let Ok(guard) = self.jvb_ctrl.forwarded_sources.lock() {
+            Some(
+                guard
+                    .iter()
+                    .any(|s| s == remote_ep || s == &target_src),
+            )
+        } else {
+            Some(self.jvb_ctrl.any_remote_video_forwarded.load(Ordering::Relaxed))
+        }
+    }
+
+    /// Возвращает актуальную оценку JVB downlink BWE (бит/с), если она получена за последние 15 секунд.
+    pub fn jvb_estimated_dl_bps(&self) -> Option<u64> {
+        let bps = self.jvb_ctrl.jvb_estimated_dl_bps.load(Ordering::Relaxed);
+        let ts = self.jvb_ctrl.last_jvb_bwe_ms.load(Ordering::Relaxed);
+        if bps == 0 || ts == 0 {
+            return None;
+        }
+        let now_ms = self.start_instant.elapsed().as_millis() as u64;
+        if now_ms.saturating_sub(ts) <= 15_000 {
+            Some(bps)
+        } else {
+            None
+        }
+    }
+
+    /// Возвращает `true`, если JVB явно ограничил исходящее видео до 0px (`SenderVideoConstraints idealHeight=0`).
+    pub fn is_sender_video_suppressed(&self) -> bool {
+        self.jvb_ctrl.sender_ideal_height.load(Ordering::Relaxed) == 0
+    }
+
+    pub fn video_tx_errors(&self) -> u64 {
+        self.video_diag.video_tx_errors.load(Ordering::Relaxed)
+    }
+
     pub fn mark_video_rx_verified(&self) {
         let now_ms = (self.start_instant.elapsed().as_millis() as u64).max(1);
         let prev = self.last_video_rx_ms.swap(now_ms, Ordering::Relaxed);
@@ -3545,10 +3796,10 @@ impl WrtcPeer {
             payload: frozen.clone(),
         };
 
-        let write_res = timeout(Duration::from_secs(2), track.write_rtp(rtp_packet)).await;
+        let write_res = timeout(Duration::from_millis(250), track.write_rtp(rtp_packet)).await;
         if let Err(e) = match write_res {
             Ok(inner) => inner.map_err(|err| anyhow!("{err}")),
-            Err(_) => Err(anyhow!("write_rtp timed out after 2s")),
+            Err(_) => Err(anyhow!("write_rtp timed out after 250ms")),
         } {
             self.video_diag.video_tx_errors.fetch_add(1, Ordering::Relaxed);
             let prev = self.video_diag.last_tx_err_log_ms.load(Ordering::Relaxed);

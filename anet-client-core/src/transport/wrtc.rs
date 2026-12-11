@@ -24,7 +24,7 @@ use anet_common::wrtc::{
     batcher::{flush_wrtc_batcher, is_priority_ip_packet, unpack_batch, PacketBatcher},
     colibri::{
         client_tag_from_ip, compute_server_endpoint_suffix_from_b64, verify_beacon,
-        ColibriMessage, ReceiverVideoConstraints, WrtcMessage, WrtcMode,
+        AdaptiveVideoPacer, ColibriMessage, ReceiverVideoConstraints, WrtcMessage, WrtcMode,
     },
     jingle::{
         filter_p2p_sdp_relay_only, is_valid_jvb_candidate_ip, parse_jingle_session, JingleAction,
@@ -43,10 +43,10 @@ use http::Uri;
 use log::{info, trace, warn};
 use rand::random;
 use rtc::peer_connection::sdp::RTCSessionDescription;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, SystemTime};
 use tokio::io::{duplex, split, AsyncWriteExt};
 use tokio::net::lookup_host;
@@ -55,6 +55,85 @@ use tokio::task::{yield_now, AbortHandle};
 use tokio::time::{
     interval, sleep, sleep_until, timeout, Instant as TokioInstant, MissedTickBehavior,
 };
+
+const AUTO_TURNS_TTL_SECS: u64 = 600;
+static AUTO_TURNS_DOMAINS: OnceLock<StdMutex<HashMap<String, TokioInstant>>> = OnceLock::new();
+
+fn auto_turns_map() -> &'static StdMutex<HashMap<String, TokioInstant>> {
+    AUTO_TURNS_DOMAINS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn should_auto_enable_turns(domain: &str) -> bool {
+    let key = domain.trim().to_ascii_lowercase();
+    if let Ok(mut guard) = auto_turns_map().lock() {
+        guard.retain(|_, ts| ts.elapsed() < Duration::from_secs(AUTO_TURNS_TTL_SECS));
+        return guard.contains_key(&key);
+    }
+    false
+}
+
+fn mark_auto_turns(domain: &str) {
+    let key = domain.trim().to_ascii_lowercase();
+    if let Ok(mut guard) = auto_turns_map().lock() {
+        guard.insert(key, TokioInstant::now());
+    }
+}
+
+fn clear_auto_turns(domain: &str) {
+    let key = domain.trim().to_ascii_lowercase();
+    if let Ok(mut guard) = auto_turns_map().lock() {
+        guard.remove(&key);
+    }
+}
+
+async fn evaluate_dl_video_stall(
+    peer_tx: &WrtcPeer,
+    target_srv_tx: &str,
+    first_client_rx_tx: &AtomicBool,
+    uplink_started_at: TokioInstant,
+    dl_video_stalled: &mut bool,
+) {
+    let warmed_ever = !first_client_rx_tx.load(Ordering::Relaxed);
+    if !(warmed_ever || uplink_started_at.elapsed() >= Duration::from_secs(6)) {
+        return;
+    }
+    let fwd_state = peer_tx.is_remote_video_forwarded(target_srv_tx);
+    let rx_age_ms = peer_tx.video_rx_age_ms();
+    let age = rx_age_ms.unwrap_or(u64::MAX);
+    let next_stalled = if fwd_state == Some(false) {
+        true
+    } else if *dl_video_stalled {
+        age >= 1_500
+    } else {
+        age >= 2_500
+    };
+    if next_stalled != *dl_video_stalled {
+        *dl_video_stalled = next_stalled;
+        if *dl_video_stalled {
+            warn!(
+                "[WRTC Client] Downlink VP8 video stalled (age={rx_age_ms:?} ms, fwd={fwd_state:?}); reporting stall to fallback downlink to Colibri-WS/DC | {}",
+                peer_tx.video_diag_summary()
+            );
+            let constraints = ReceiverVideoConstraints::for_endpoint(
+                target_srv_tx,
+                WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
+            );
+            let _ = peer_tx.send_video_constraints(&constraints).await;
+        } else {
+            info!(
+                "[WRTC Client] Downlink VP8 video recovered (fwd={fwd_state:?}); clearing stall state | {}",
+                peer_tx.video_diag_summary()
+            );
+            peer_tx.force_next_keyframe();
+        }
+        let _ = peer_tx
+            .send(ColibriMessage::video_rx_stall(
+                target_srv_tx.to_string(),
+                *dl_video_stalled,
+            ))
+            .await;
+    }
+}
 
 fn current_timestamp_secs() -> u64 {
     SystemTime::now()
@@ -115,12 +194,33 @@ impl ClientTransport for WrtcTransport {
         let browser_profile = BrowserProfile::with_tls_config(tls_cfg);
         let guest_name = generate_random_guest_name();
 
+        let wrtc_mode = self.server.wrtc_transport_mode();
+        let use_desktop_video = matches!(wrtc_mode, WrtcMode::MediaVideo | WrtcMode::Auto);
         let mut wrtc_cfg = self.config.wrtc.clone();
         if let Some(use_turn) = self.server.wrtc_use_turn {
             wrtc_cfg.jvb_use_turn = use_turn;
         }
         if let Some(turns_prio) = self.server.wrtc_turns_priority {
             wrtc_cfg.turns_proxy_priority = turns_prio;
+        }
+        let mut auto_turns_applied = false;
+        if !wrtc_cfg.jvb_use_turn
+            && !wrtc_cfg.turns_proxy_priority
+            && self.server.wrtc_use_turn != Some(false)
+            && self.server.wrtc_turns_priority != Some(false)
+            && should_auto_enable_turns(&domain)
+        {
+            wrtc_cfg.jvb_use_turn = true;
+            wrtc_cfg.turns_proxy_priority = true;
+            auto_turns_applied = true;
+            info!(
+                "[WRTC] Auto-enabling TURNS TCP:443 proxy fallback for '{}' after prior UDP ICE timeout",
+                domain
+            );
+            status(format!(
+                "[WRTC] Auto-enabling TURNS TCP:443 proxy fallback for '{}'",
+                domain
+            ));
         }
         wrtc_cfg.bwe_mode = self.server.effective_wrtc_bwe(&wrtc_cfg);
 
@@ -141,13 +241,14 @@ impl ClientTransport for WrtcTransport {
         .context("Failed to bootstrap WRTC conference room")?;
 
         let ping_secs = self.server.wrtc_ping_interval_secs.unwrap_or(30);
-        let mut xmpp = XmppSession::connect_from_bootstrap(
+        let mut xmpp = XmppSession::connect_from_bootstrap_ext(
             &bootstrap,
             Some(&guest_name),
             None,
             &browser_profile,
             ping_secs,
             &wrtc_cfg,
+            use_desktop_video,
         )
         .await
         .context("Failed to establish XMPP session and join conference MUC")?;
@@ -303,8 +404,12 @@ impl ClientTransport for WrtcTransport {
             }
         }
 
+        let extdisco_list = xmpp.get_ice_servers();
+        let has_turns_candidate = extdisco_list
+            .iter()
+            .any(|ice| ice.is_turn && ice.is_tcp_or_tls);
         let mut extdisco_bypass_log: Vec<String> = Vec::new();
-        for ice in xmpp.get_ice_servers() {
+        for ice in extdisco_list {
             let mut host_ips = Vec::new();
             if let Ok(ip) = ice.host.parse::<IpAddr>() {
                 if ip.is_ipv4() && !ip.is_loopback() {
@@ -345,7 +450,6 @@ impl ClientTransport for WrtcTransport {
         info!("[WRTC] Discovered media bypass IPs: {:?}", bypass_ips);
         status(format!("[WRTC] Discovered media bypass IPs: {:?}", bypass_ips));
 
-        let wrtc_mode = self.server.wrtc_transport_mode();
         info!(
             "[WRTC] Selected WebRTC transport mode: {:?} (bwe={:?})",
             wrtc_mode, wrtc_cfg.bwe_mode
@@ -1041,6 +1145,10 @@ impl ClientTransport for WrtcTransport {
 
         let uplink_pacing_ns_per_byte = self.config.wrtc.uplink_pacing_ns_per_byte;
         let pacing_horizon = Duration::from_nanos(self.config.wrtc.pacing_horizon_ns);
+        let domain_for_fallback = domain.clone();
+        let turns_already_enabled = wrtc_cfg.jvb_use_turn || wrtc_cfg.turns_proxy_priority;
+        let can_auto_turns_opt_in = self.server.wrtc_use_turn != Some(false)
+            && self.server.wrtc_turns_priority != Some(false);
 
         let uplink_task = tokio::spawn(async move {
             let mut frame_reader = FrameReader::new();
@@ -1048,8 +1156,12 @@ impl ClientTransport for WrtcTransport {
             let mut video_batch_buf = BytesMut::with_capacity(max_video_batch_bytes + 64);
             let mut cached_p2p: Option<Arc<P2pSession>> = None;
             let mut dl_video_stalled = false;
+            let mut direct_udp_confirmed = false;
             let uplink_started_at = TokioInstant::now();
             let mut last_stall_check_at = TokioInstant::now();
+            let mut stall_check_interval = interval(Duration::from_millis(500));
+            stall_check_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            let mut ul_pacer = AdaptiveVideoPacer::new(uplink_pacing_ns_per_byte);
             let mut pacing_next_at = TokioInstant::now();
 
             if wrtc_mode == WrtcMode::MediaVideo || wrtc_mode == WrtcMode::Auto {
@@ -1107,44 +1219,14 @@ impl ClientTransport for WrtcTransport {
                         {
                             if last_stall_check_at.elapsed() >= Duration::from_millis(500) {
                                 last_stall_check_at = TokioInstant::now();
-                                let rx_age_ms = peer_tx.video_rx_age_ms();
-                                let warmed_ever = !first_client_rx_tx.load(Ordering::Relaxed);
-                                let next_stalled = if warmed_ever || uplink_started_at.elapsed() >= Duration::from_secs(6) {
-                                    let age = rx_age_ms.unwrap_or(u64::MAX);
-                                    if dl_video_stalled {
-                                        age >= 3_000
-                                    } else {
-                                        age >= 10_000
-                                    }
-                                } else {
-                                    false
-                                };
-                                if next_stalled != dl_video_stalled {
-                                    dl_video_stalled = next_stalled;
-                                    if dl_video_stalled {
-                                        warn!(
-                                            "[WRTC Client] Downlink VP8 video stalled (age={rx_age_ms:?} ms); reporting stall to fallback downlink to Colibri-WS/DC | {}",
-                                            peer_tx.video_diag_summary()
-                                        );
-                                        let constraints = ReceiverVideoConstraints::for_endpoint(
-                                            &target_srv_tx,
-                                            WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
-                                        );
-                                        let _ = peer_tx.send_video_constraints(&constraints).await;
-                                    } else {
-                                        info!(
-                                            "[WRTC Client] Downlink VP8 video recovered; clearing stall state | {}",
-                                            peer_tx.video_diag_summary()
-                                        );
-                                        peer_tx.force_next_keyframe();
-                                    }
-                                    let _ = peer_tx
-                                        .send(ColibriMessage::video_rx_stall(
-                                            target_srv_tx.clone(),
-                                            dl_video_stalled,
-                                        ))
-                                        .await;
-                                }
+                                evaluate_dl_video_stall(
+                                    &peer_tx,
+                                    &target_srv_tx,
+                                    &first_client_rx_tx,
+                                    uplink_started_at,
+                                    &mut dl_video_stalled,
+                                )
+                                .await;
                             }
                         } else if dl_video_stalled {
                             dl_video_stalled = false;
@@ -1152,10 +1234,14 @@ impl ClientTransport for WrtcTransport {
                         let can_video_mode = !p2p_active
                             && (wrtc_mode == WrtcMode::MediaVideo || wrtc_mode == WrtcMode::Auto);
                         let last_v_rx = last_video_rx_tx.load(Ordering::Relaxed);
-                        let video_warmed_up = !first_client_rx_tx.load(Ordering::Relaxed)
+                        let fwd_paused =
+                            peer_tx.is_remote_video_forwarded(&target_srv_tx) == Some(false);
+                        let video_warmed_up = !dl_video_stalled
+                            && !fwd_paused
+                            && !first_client_rx_tx.load(Ordering::Relaxed)
                             && peer_tx.is_connected.load(Ordering::Relaxed)
                             && (last_v_rx > 0
-                                && current_timestamp_secs().saturating_sub(last_v_rx) <= 10);
+                                && current_timestamp_secs().saturating_sub(last_v_rx) <= 3);
 
                         for _burst_idx in 0..uplink_burst_max_packets {
                             if packet.len() >= WRTC_MIN_IP_PACKET_LEN {
@@ -1220,14 +1306,21 @@ impl ClientTransport for WrtcTransport {
                                         VP8_ASTP_PREFIX_LEN,
                                     ) {
                                         Ok(enc_buf) => {
-                                            if uplink_pacing_ns_per_byte > 0 {
+                                            let eff_ns = ul_pacer.update_and_get_ns_per_byte(
+                                                enc_buf.len() as u64,
+                                                dl_video_stalled,
+                                                peer_tx.is_sender_video_suppressed(),
+                                                peer_tx.jvb_estimated_dl_bps(),
+                                                peer_tx.video_tx_errors(),
+                                            );
+                                            if eff_ns > 0 {
                                                 let frame_wire_bytes = enc_buf.len() as u64;
                                                 let pace_now = TokioInstant::now();
                                                 let pace_start = pacing_next_at.max(pace_now);
                                                 let pace_sched = pace_start
                                                     + Duration::from_nanos(
                                                         frame_wire_bytes
-                                                            .saturating_mul(uplink_pacing_ns_per_byte),
+                                                            .saturating_mul(eff_ns),
                                                     );
                                                 if pace_sched.saturating_duration_since(pace_now)
                                                     > pacing_horizon
@@ -1376,6 +1469,25 @@ impl ClientTransport for WrtcTransport {
                             break;
                         }
                     }
+                    _ = stall_check_interval.tick() => {
+                        if matches!(wrtc_mode, WrtcMode::MediaVideo | WrtcMode::Auto)
+                            && peer_tx.is_connected.load(Ordering::Relaxed)
+                        {
+                            let has_text_fallback = peer_tx.has_ws.load(Ordering::Relaxed)
+                                || peer_tx.dc_is_open.load(Ordering::Relaxed);
+                            if has_text_fallback {
+                                last_stall_check_at = TokioInstant::now();
+                                evaluate_dl_video_stall(
+                                    &peer_tx,
+                                    &target_srv_tx,
+                                    &first_client_rx_tx,
+                                    uplink_started_at,
+                                    &mut dl_video_stalled,
+                                )
+                                .await;
+                            }
+                        }
+                    }
                     _ = watchdog_interval.tick() => {
                         if wrtc_mode == WrtcMode::P2pDirect {
                             let p2p_is_ready = {
@@ -1383,6 +1495,32 @@ impl ClientTransport for WrtcTransport {
                                 guard.as_ref().map(|p| p.is_ready()).unwrap_or(false)
                             };
                             peer_tx.set_p2p_alive(p2p_is_ready);
+                        }
+                        if !auto_turns_applied
+                            && !direct_udp_confirmed
+                            && peer_tx.is_connected.load(Ordering::Relaxed)
+                        {
+                            direct_udp_confirmed = true;
+                            clear_auto_turns(&domain_for_fallback);
+                        }
+                        if !turns_already_enabled
+                            && can_auto_turns_opt_in
+                            && has_turns_candidate
+                            && matches!(wrtc_mode, WrtcMode::MediaVideo | WrtcMode::Auto)
+                            && !peer_tx.is_connected.load(Ordering::Relaxed)
+                            && uplink_started_at.elapsed() >= Duration::from_secs(4)
+                        {
+                            warn!(
+                                "[WRTC Client] Direct UDP ICE did not connect after {:?} on '{}' and TURNS server is present; switching to automatic TURNS :443 proxy fallback...",
+                                uplink_started_at.elapsed(),
+                                domain_for_fallback
+                            );
+                            emit_warn(format!(
+                                "[WRTC Client] UDP ICE blocked on '{}'; reconnecting via TURNS :443 fallback...",
+                                domain_for_fallback
+                            ));
+                            mark_auto_turns(&domain_for_fallback);
+                            break;
                         }
                         if let Some(reason) = peer_tx.check_dead_reason() {
                             warn!("[WRTC Client] Watchdog detected dead WebRTC session ({reason}). Reconnecting...");
@@ -1407,46 +1545,16 @@ impl ClientTransport for WrtcTransport {
                         {
                             let has_text_fallback = peer_tx.has_ws.load(Ordering::Relaxed)
                                 || peer_tx.dc_is_open.load(Ordering::Relaxed);
-                            let rx_age_ms = peer_tx.video_rx_age_ms();
                             if has_text_fallback {
                                 last_stall_check_at = TokioInstant::now();
-                                let warmed_ever = !first_client_rx_tx.load(Ordering::Relaxed);
-                                let next_stalled = if warmed_ever || uplink_started_at.elapsed() >= Duration::from_secs(6) {
-                                    let age = rx_age_ms.unwrap_or(u64::MAX);
-                                    if dl_video_stalled {
-                                        age >= 3_000
-                                    } else {
-                                        age >= 10_000
-                                    }
-                                } else {
-                                    false
-                                };
-                                if next_stalled != dl_video_stalled {
-                                    dl_video_stalled = next_stalled;
-                                    if dl_video_stalled {
-                                        warn!(
-                                            "[WRTC Client] Downlink VP8 video stalled (age={rx_age_ms:?} ms); reporting stall to fallback downlink to Colibri-WS/DC | {}",
-                                            peer_tx.video_diag_summary()
-                                        );
-                                        let constraints = ReceiverVideoConstraints::for_endpoint(
-                                            &target_srv_tx,
-                                            WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
-                                        );
-                                        let _ = peer_tx.send_video_constraints(&constraints).await;
-                                    } else {
-                                        info!(
-                                            "[WRTC Client] Downlink VP8 video recovered; clearing stall state | {}",
-                                            peer_tx.video_diag_summary()
-                                        );
-                                        peer_tx.force_next_keyframe();
-                                    }
-                                    let _ = peer_tx
-                                        .send(ColibriMessage::video_rx_stall(
-                                            target_srv_tx.clone(),
-                                            dl_video_stalled,
-                                        ))
-                                        .await;
-                                }
+                                evaluate_dl_video_stall(
+                                    &peer_tx,
+                                    &target_srv_tx,
+                                    &first_client_rx_tx,
+                                    uplink_started_at,
+                                    &mut dl_video_stalled,
+                                )
+                                .await;
                             }
                             let seq = sequence_tx.fetch_add(1, Ordering::Relaxed);
                             if let Ok(enc_buf) = wrap_packet_slice_with_headroom(

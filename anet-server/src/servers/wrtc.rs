@@ -19,7 +19,8 @@ use anet_common::wrtc::{
     batcher::{flush_wrtc_batcher, is_priority_ip_packet, unpack_batch, PacketBatcher},
     colibri::{
         client_tag_from_ip, compute_server_endpoint_suffix, generate_server_endpoint_id,
-        sign_beacon, ColibriMessage, ReceiverVideoConstraints, WrtcMessage, WrtcMode,
+        sign_beacon, AdaptiveVideoPacer, ColibriMessage, ReceiverVideoConstraints, WrtcMessage,
+        WrtcMode,
     },
     jingle::{filter_p2p_sdp_relay_only, JingleAction},
     peer::{create_p2p_channel, P2pSession, WrtcPeer},
@@ -78,12 +79,14 @@ async fn handle_wrtc_warmup_tick(
             .map(|t| now_ms.saturating_sub(*t) <= 12_000)
             .unwrap_or(false);
         let uplink_ever_warmed = client_video_warmed_dl.contains(&client_tag);
+        let fwd_paused = peer_downlink.is_remote_video_forwarded(target_client_id) == Some(false);
         let uplink_rx_age_ms = client_last_video_rx_dl
             .get(&client_tag)
             .map(|t| now_ms.saturating_sub(*t));
         let uplink_video_ok = uplink_ever_warmed
+            && !fwd_paused
             && uplink_rx_age_ms
-                .map(|age| age <= 10_000)
+                .map(|age| age <= 2_500)
                 .unwrap_or(false);
         if uplink_ever_warmed {
             let next_ul_stalled = !uplink_video_ok;
@@ -220,16 +223,19 @@ pub async fn run_wrtc_server(
         };
 
         let ping_secs = config.server.wrtc_ping_interval_secs;
+        let server_mode = config.server.wrtc_transport_mode();
+        let use_desktop_video = matches!(server_mode, WrtcMode::MediaVideo | WrtcMode::Auto);
         let pub_key_bytes = signing_key.verifying_key().to_bytes();
         let deterministic_ep =
             generate_server_endpoint_id(&pub_key_bytes, &bootstrap.conference_id);
-        let mut xmpp = match XmppSession::connect_from_bootstrap(
+        let mut xmpp = match XmppSession::connect_from_bootstrap_ext(
             &bootstrap,
             Some(&guest_name),
             Some(deterministic_ep),
             &browser_profile,
             ping_secs,
             &config.wrtc,
+            use_desktop_video,
         )
         .await
         {
@@ -366,7 +372,6 @@ pub async fn run_wrtc_server(
             );
         }
 
-        let server_mode = config.server.wrtc_transport_mode();
         let mut server_wrtc_cfg = config.wrtc.clone();
         server_wrtc_cfg.bwe_mode = config.server.effective_wrtc_bwe(&server_wrtc_cfg);
         info!(
@@ -1354,6 +1359,7 @@ pub async fn run_wrtc_server(
                                                     let mut batch_buf = BytesMut::with_capacity(MAX_PACKET_SIZE);
                                                     let mut prio_q: VecDeque<Bytes> = VecDeque::with_capacity(128);
                                                     let mut bulk_q: VecDeque<Bytes> = VecDeque::with_capacity(WRTC_DL_BULK_QUEUE_CAP);
+                                                    let mut dl_pacer = AdaptiveVideoPacer::new(downlink_pacing_ns_per_byte);
                                                     let mut dl_pacing_next_at = Instant::now();
                                                     let mut uplink_video_stalled = false;
                                                     let mut router_closed = false;
@@ -1480,7 +1486,6 @@ pub async fn run_wrtc_server(
                                                                 }
                                                                 packet_opt = rx_router.recv() => {
                                                                     let Some(p) = packet_opt else {
-                                                                        router_closed = true;
                                                                         break;
                                                                     };
                                                                     Some(p)
@@ -1504,16 +1509,18 @@ pub async fn run_wrtc_server(
                                                         let has_text_fallback = peer_downlink.has_ws.load(Ordering::Relaxed)
                                                             || peer_downlink.dc_is_open.load(Ordering::Relaxed);
                                                         let now_ms = peer_downlink.start_instant.elapsed().as_millis() as u64;
+                                                        let fwd_paused = peer_downlink.is_remote_video_forwarded(&target_client_id) == Some(false);
                                                         let dl_stalled = has_text_fallback
                                                             && client_dl_stalled_dl
                                                                 .get(&client_tag)
                                                                 .map(|t| now_ms.saturating_sub(*t) <= 12_000)
                                                                 .unwrap_or(false);
                                                         let video_warmed_up = !dl_stalled
+                                                            && !fwd_paused
                                                             && client_video_warmed_dl.contains(&client_tag)
                                                             && client_last_video_rx_dl
                                                                 .get(&client_tag)
-                                                                .map(|t| now_ms.saturating_sub(*t) <= 10_000)
+                                                                .map(|t| now_ms.saturating_sub(*t) <= 2_500)
                                                                 .unwrap_or(false);
 
                                                         let p2p_session = if is_p2p_pref {
@@ -1620,14 +1627,21 @@ pub async fn run_wrtc_server(
                                                                             payload_slice,
                                                                             VP8_ASTP_PREFIX_LEN,
                                                                         ) {
-                                                                            if downlink_pacing_ns_per_byte > 0 {
+                                                                            let eff_ns = dl_pacer.update_and_get_ns_per_byte(
+                                                                                enc_buf.len() as u64,
+                                                                                dl_stalled,
+                                                                                peer_downlink.is_sender_video_suppressed(),
+                                                                                peer_downlink.jvb_estimated_dl_bps(),
+                                                                                peer_downlink.video_tx_errors(),
+                                                                            );
+                                                                            if eff_ns > 0 {
                                                                                 let frame_wire_bytes = enc_buf.len() as u64;
                                                                                 let pace_now = Instant::now();
                                                                                 let pace_start = dl_pacing_next_at.max(pace_now);
                                                                                 let pace_sched = pace_start
                                                                                     + Duration::from_nanos(
                                                                                         frame_wire_bytes
-                                                                                            .saturating_mul(downlink_pacing_ns_per_byte),
+                                                                                            .saturating_mul(eff_ns),
                                                                                     );
                                                                                 if pace_sched.saturating_duration_since(pace_now)
                                                                                     > dl_pacing_horizon
@@ -1652,14 +1666,21 @@ pub async fn run_wrtc_server(
                                                                             &packet,
                                                                             VP8_ASTP_PREFIX_LEN,
                                                                         ) {
-                                                                            if downlink_pacing_ns_per_byte > 0 {
+                                                                            let eff_ns = dl_pacer.update_and_get_ns_per_byte(
+                                                                                enc_buf.len() as u64,
+                                                                                dl_stalled,
+                                                                                peer_downlink.is_sender_video_suppressed(),
+                                                                                peer_downlink.jvb_estimated_dl_bps(),
+                                                                                peer_downlink.video_tx_errors(),
+                                                                            );
+                                                                            if eff_ns > 0 {
                                                                                 let frame_wire_bytes = enc_buf.len() as u64;
                                                                                 let pace_now = Instant::now();
                                                                                 let pace_start = dl_pacing_next_at.max(pace_now);
                                                                                 let pace_sched = pace_start
                                                                                     + Duration::from_nanos(
                                                                                         frame_wire_bytes
-                                                                                            .saturating_mul(downlink_pacing_ns_per_byte),
+                                                                                            .saturating_mul(eff_ns),
                                                                                     );
                                                                                 if pace_sched.saturating_duration_since(pace_now)
                                                                                     > dl_pacing_horizon
@@ -1923,7 +1944,7 @@ pub async fn run_wrtc_server(
                                         shared_peer.start_instant.elapsed().as_millis() as u64;
                                     let video_active = client_last_video_rx_ms
                                         .get(&c_tag)
-                                        .map(|ts| now_ms.saturating_sub(*ts) <= 5_000)
+                                        .map(|ts| now_ms.saturating_sub(*ts) <= 2_500)
                                         .unwrap_or(false);
                                     let dl_stalled = client_dl_video_stalled
                                         .get(&c_tag)

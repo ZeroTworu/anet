@@ -482,6 +482,28 @@ impl XmppSession {
         ping_interval_secs: u64,
         wrtc_cfg: &WrtcConfig,
     ) -> anyhow::Result<Self> {
+        Self::connect_from_bootstrap_ext(
+            bootstrap,
+            client_name_opt,
+            custom_endpoint_id,
+            profile,
+            ping_interval_secs,
+            wrtc_cfg,
+            false,
+        )
+        .await
+    }
+
+    /// Подключается к XMPP WebSocket с явным выбором `videoType` (`desktop` для `media_video`/`auto`).
+    pub async fn connect_from_bootstrap_ext(
+        bootstrap: &RoomBootstrapInfo,
+        client_name_opt: Option<&str>,
+        custom_endpoint_id: Option<String>,
+        profile: &BrowserProfile,
+        ping_interval_secs: u64,
+        wrtc_cfg: &WrtcConfig,
+        use_desktop_video: bool,
+    ) -> anyhow::Result<Self> {
         let domain = bootstrap.domain.as_str();
         let conference_id = bootstrap.conference_id.as_str();
         let origin = format!("https://{domain}");
@@ -628,11 +650,12 @@ impl XmppSession {
                                 log::info!(
                                     "[XMPP] Conference focus ready; entering MUC room {conference_id} with occupant {endpoint_id} (name: {effective_client_name})..."
                                 );
-                                let presence = XmppBuilder::muc_presence_ext(
+                                let presence = XmppBuilder::muc_presence_ext_with_video_type(
                                     conference_id,
                                     &endpoint_id,
                                     &effective_client_name,
                                     is_ktalk,
+                                    use_desktop_video,
                                 );
                                 log::info!("[XMPP OUT]: {presence}");
                                 ws_stream.send(Message::text(presence)).await?;
@@ -758,11 +781,12 @@ impl XmppSession {
                                     log::info!(
                                         "[XMPP] Entering MUC room {conference_id} with occupant {endpoint_id} (name: {effective_client_name})..."
                                     );
-                                    let presence = XmppBuilder::muc_presence_ext(
+                                    let presence = XmppBuilder::muc_presence_ext_with_video_type(
                                         conference_id,
                                         &endpoint_id,
                                         &effective_client_name,
                                         is_ktalk,
+                                        use_desktop_video,
                                     );
                                     log::info!("[XMPP OUT]: {presence}");
                                     ws_stream.feed(Message::text(presence)).await?;

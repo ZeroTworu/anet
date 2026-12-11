@@ -968,6 +968,22 @@ impl XmppBuilder {
         client_name: &str,
         is_ktalk: bool,
     ) -> String {
+        Self::muc_presence_ext_with_video_type(
+            conference_id,
+            endpoint_id,
+            client_name,
+            is_ktalk,
+            false,
+        )
+    }
+
+    pub fn muc_presence_ext_with_video_type(
+        conference_id: &str,
+        endpoint_id: &str,
+        client_name: &str,
+        is_ktalk: bool,
+        use_desktop_video: bool,
+    ) -> String {
         let conf_esc = escape_xml_attr(conference_id);
         let ep_esc = escape_xml_attr(endpoint_id);
         let name_esc = escape_xml_attr(client_name);
@@ -981,8 +997,9 @@ impl XmppBuilder {
         } else {
             "iq2Xb+PmZO0D5MqzDGVz03QCSB4="
         };
+        let video_type = if use_desktop_video { "desktop" } else { "camera" };
         format!(
-            r#"<presence to="{conf_esc}@muc.meet.jitsi/{ep_esc}" xmlns="jabber:client"><x xmlns="http://jabber.org/protocol/muc"/><nick xmlns="http://jabber.org/protocol/nick">{name_esc}</nick><c xmlns="http://jabber.org/protocol/caps" hash="sha-1" node="https://jitsi.org/jitsi-meet" ver="{caps_ver}"/><SourceInfo>{{&quot;{ep_esc}-a0&quot;:{{&quot;muted&quot;:false}},&quot;{ep_esc}-v0&quot;:{{&quot;muted&quot;:false}}}}</SourceInfo><audiomuted>false</audiomuted><videomuted>false</videomuted><videoType>camera</videoType><jitsi_participant_id>{ep_esc}</jitsi_participant_id></presence>"#
+            r#"<presence to="{conf_esc}@muc.meet.jitsi/{ep_esc}" xmlns="jabber:client"><x xmlns="http://jabber.org/protocol/muc"/><nick xmlns="http://jabber.org/protocol/nick">{name_esc}</nick><c xmlns="http://jabber.org/protocol/caps" hash="sha-1" node="https://jitsi.org/jitsi-meet" ver="{caps_ver}"/><SourceInfo>{{&quot;{ep_esc}-a0&quot;:{{&quot;muted&quot;:false}},&quot;{ep_esc}-v0&quot;:{{&quot;muted&quot;:false}}}}</SourceInfo><audiomuted>false</audiomuted><videomuted>false</videomuted><videoType>{video_type}</videoType><jitsi_participant_id>{ep_esc}</jitsi_participant_id></presence>"#
         )
     }
 
@@ -1223,7 +1240,12 @@ impl XmppBuilder {
             )
         };
         let audio_src_name_attr = format!(r#" name="{ep_clean}-a0""#);
-        let video_src_name_attr = format!(r#" name="{ep_clean}-v0" videoType="camera""#);
+        let video_type = if include_video_content {
+            "desktop"
+        } else {
+            "camera"
+        };
+        let video_src_name_attr = format!(r#" name="{ep_clean}-v0" videoType="{video_type}""#);
 
         let (audio_payload_xml, audio_hdrext_xml, video_rtcp_fb_xml, video_hdrext_xml) =
             match negotiation.policy {

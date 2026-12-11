@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::Ipv4Addr;
 use std::str::FromStr;
+use std::time::{Duration, Instant};
 
 /// Проверяет, начинается ли полезная нагрузка VP8 с валидного заголовка ANet (Keyframe 16p/1080p или Interframe).
 #[inline]
@@ -536,5 +537,115 @@ pub fn verify_beacon(
     message.extend_from_slice(server_id.as_bytes());
 
     Ok(verifying_key.verify(&message, &signature).is_ok())
+}
+
+/// Адаптивный AIMD + BWE-pacer для исходящего RTP-видеопотока (`media_video`).
+/// Предотвращает мгновенные всплески (>400 Мбит/с), переполняющие клиентские буферы
+/// сокетов `SO_RCVBUF` (~416 KiB без root `sysctl` на Linux/Windows/Android),
+/// подстраивается под оценку `estimatedDownlinkBandwidth` от JVB и быстро восстанавливает
+/// скорость выше 50 Мбит/с после сетевых просадок.
+#[derive(Debug, Clone)]
+pub struct AdaptiveVideoPacer {
+    min_ns_per_byte: u64,
+    max_ns_per_byte: u64,
+    current_ns_per_byte: u64,
+    last_adjust_at: Instant,
+    window_bytes: u64,
+    prev_tx_errors: u64,
+    was_stalled: bool,
+}
+
+impl AdaptiveVideoPacer {
+    /// Создаёт новый адаптивный пейсер. Если `configured_ns_per_byte == 0`, пейсинг отключён.
+    pub fn new(configured_ns_per_byte: u64) -> Self {
+        let min_ns = configured_ns_per_byte;
+        let max_ns = 400; // минимум ~20 Мбит/с при деградации
+        // Стартуем безопасно с ~100 нс/Б (~80 Мбит/с), чтобы не переполнять SO_RCVBUF в 416 KiB,
+        // и за ~0.8–1.5с разгоняемся до потолка канала при отсутствии потерь и BWE-ограничений.
+        let initial_ns = if min_ns == 0 {
+            0
+        } else {
+            min_ns.max(100).min(max_ns)
+        };
+        Self {
+            min_ns_per_byte: min_ns,
+            max_ns_per_byte: max_ns,
+            current_ns_per_byte: initial_ns,
+            last_adjust_at: Instant::now(),
+            window_bytes: 0,
+            prev_tx_errors: 0,
+            was_stalled: false,
+        }
+    }
+
+    /// Фиксирует отправку кадра и обновляет AIMD/BWE-оценку.
+    /// Возвращает актуальный интервал пейсинга (нc/байт; `0` = отключён).
+    pub fn update_and_get_ns_per_byte(
+        &mut self,
+        sent_bytes: u64,
+        stalled: bool,
+        sender_suppressed: bool,
+        jvb_bwe_bps: Option<u64>,
+        tx_errors: u64,
+    ) -> u64 {
+        if self.min_ns_per_byte == 0 {
+            return 0;
+        }
+        self.window_bytes = self.window_bytes.saturating_add(sent_bytes);
+
+        let now = Instant::now();
+        let new_tx_err = tx_errors > self.prev_tx_errors;
+        if new_tx_err {
+            self.prev_tx_errors = tx_errors;
+        }
+        let entered_stall = (stalled || sender_suppressed) && !self.was_stalled;
+        self.was_stalled = stalled || sender_suppressed;
+
+        if entered_stall || new_tx_err {
+            self.current_ns_per_byte = self
+                .current_ns_per_byte
+                .saturating_mul(150)
+                .saturating_div(100)
+                .max(self.min_ns_per_byte.max(120))
+                .min(self.max_ns_per_byte);
+            self.window_bytes = 0;
+            self.last_adjust_at = now;
+        } else if now.duration_since(self.last_adjust_at) >= Duration::from_millis(200) {
+            if !stalled && !sender_suppressed && self.window_bytes >= 32 * 1024 {
+                if self.current_ns_per_byte > 80 {
+                    let dec = (self.current_ns_per_byte / 8).max(4);
+                    self.current_ns_per_byte = self
+                        .current_ns_per_byte
+                        .saturating_sub(dec)
+                        .max(self.min_ns_per_byte);
+                } else {
+                    self.current_ns_per_byte = self
+                        .current_ns_per_byte
+                        .saturating_sub(4)
+                        .max(self.min_ns_per_byte);
+                }
+            }
+            self.window_bytes = 0;
+            self.last_adjust_at = now;
+        }
+
+        if let Some(bps) = jvb_bwe_bps.filter(|&b| b >= 5_000_000) {
+            // Целимся в 90% от оценки JVB downlink BWE, не опуская ползунок ниже safety max_ns_per_byte.
+            let target_bps = (bps.saturating_mul(90) / 100).max(5_000_000);
+            let bwe_ns = (8_000_000_000u64 / target_bps)
+                .max(self.min_ns_per_byte)
+                .min(self.max_ns_per_byte);
+            if bwe_ns > self.current_ns_per_byte {
+                self.current_ns_per_byte = bwe_ns;
+            }
+        }
+
+        self.current_ns_per_byte
+    }
+
+    #[inline]
+    pub fn current_ns_per_byte(&self) -> u64 {
+        self.current_ns_per_byte
+    }
 }
 

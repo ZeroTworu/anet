@@ -107,7 +107,12 @@ async fn main() -> Result<()> {
             ctrlc_result?;
             info!("Ctrl+C received. Stopping VPN and restoring system state...");
             client.stop().await?;
-            let _ = run_task.await;
+            if tokio::time::timeout(std::time::Duration::from_secs(3), &mut run_task)
+                .await
+                .is_err()
+            {
+                run_task.abort();
+            }
         }
     }
 
