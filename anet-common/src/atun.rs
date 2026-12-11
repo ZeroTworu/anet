@@ -5,12 +5,75 @@ use bytes::{Bytes, BytesMut};
 use log::{error, info, warn};
 #[cfg(target_os = "macos")]
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[cfg(target_os = "macos")]
 use tokio::process::Command;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc, watch};
 use tun::AbstractDevice;
+
+static LAST_TUN_RX_DROP_LOG_SECS: AtomicU64 = AtomicU64::new(0);
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn should_log_throttled(last: &AtomicU64, interval_secs: u64) -> bool {
+    let now = now_unix_secs();
+    let prev = last.load(Ordering::Relaxed);
+    now.saturating_sub(prev) >= interval_secs
+        && last
+            .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+}
+
+/// Хэндл для гарантированного синхронного завершения TUN actor-задачи
+/// и освобождения файлового дескриптора устройства до восстановления маршрутов/реконнекта.
+#[derive(Clone, Debug)]
+pub struct TunShutdownHandle {
+    shutdown: Arc<Notify>,
+    done_rx: watch::Receiver<bool>,
+}
+
+impl TunShutdownHandle {
+    /// Сигнализирует TUN actor-задаче о завершении и ожидает закрытия дескриптора
+    /// не дольше `max_wait`.
+    pub async fn shutdown_and_wait(&self, max_wait: Duration) {
+        self.shutdown.notify_waiters();
+        let mut rx = self.done_rx.clone();
+        if *rx.borrow() {
+            return;
+        }
+        let _ = tokio::time::timeout(max_wait, async {
+            while rx.changed().await.is_ok() {
+                if *rx.borrow() {
+                    break;
+                }
+            }
+        })
+        .await;
+    }
+
+    pub fn is_closed(&self) -> bool {
+        *self.done_rx.borrow()
+    }
+}
+
+struct ActorDoneGuard {
+    done_tx: watch::Sender<bool>,
+}
+
+impl Drop for ActorDoneGuard {
+    fn drop(&mut self) {
+        let _ = self.done_tx.send(true);
+    }
+}
 
 #[derive(Debug)]
 pub struct TunChannels {
@@ -38,12 +101,14 @@ pub struct TunCreationResult {
     pub tx: mpsc::Sender<Bytes>,
     pub rx: mpsc::Receiver<Bytes>,
     pub interface_name: String,
+    pub shutdown_handle: TunShutdownHandle,
 }
 
 pub struct TunManager {
     params: TunParams,
     tun_index: Option<u32>,
     actual_name: Option<String>,
+    shutdown_handle: Option<TunShutdownHandle>,
 }
 
 impl Clone for TunManager {
@@ -52,6 +117,7 @@ impl Clone for TunManager {
             params: self.params.clone(),
             tun_index: self.tun_index,
             actual_name: self.actual_name.clone(),
+            shutdown_handle: self.shutdown_handle.clone(),
         }
     }
 }
@@ -62,6 +128,7 @@ impl TunManager {
             params,
             tun_index: None,
             actual_name: None,
+            shutdown_handle: None,
         })
     }
 
@@ -77,16 +144,25 @@ impl TunManager {
         self.actual_name.as_deref()
     }
 
+    pub fn shutdown_handle(&self) -> Option<TunShutdownHandle> {
+        self.shutdown_handle.clone()
+    }
+
     pub async fn run_with_name(&mut self) -> Result<TunCreationResult> {
         let (tx, rx) = self.run().await?;
         let interface_name = self
             .actual_name
             .clone()
             .unwrap_or_else(|| self.params.name.clone());
+        let shutdown_handle = self
+            .shutdown_handle
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("TUN shutdown handle missing after run()"))?;
         Ok(TunCreationResult {
             tx,
             rx,
             interface_name,
+            shutdown_handle,
         })
     }
 
@@ -111,11 +187,13 @@ impl TunManager {
         #[cfg(target_os = "macos")]
         self.configure_macos_interface(&actual_name).await?;
 
-        // Нативный split устройства: reader и writer получают независимые
-        // регистрации AsyncFd. Раньше здесь был tokio::io::split(), который
-        // оборачивает устройство в BiLock — чтение и запись конкурировали
-        // за один лок на каждом пакете (а VPN-трафик всегда двунаправленный).
-        let (mut writer, mut reader) = device.split()?;
+        let shutdown = Arc::new(Notify::new());
+        let (done_tx, done_rx) = watch::channel(false);
+        let shutdown_handle = TunShutdownHandle {
+            shutdown: shutdown.clone(),
+            done_rx,
+        };
+        self.shutdown_handle = Some(shutdown_handle);
 
         info!(
             "Created TUN with: [{}] (actual name: {})",
@@ -123,84 +201,139 @@ impl TunManager {
             actual_name
         );
 
-        // Задача чтения из TUN устройства (TUN -> NETWORK)
-        let tx_clone = tx_from_tun.clone();
+        // Единая actor-задача, эксклюзивно владеющая AsyncDevice (без device.split()
+        // и конкурентного поллинга одного AsyncFd из двух задач под full-duplex нагрузкой).
+        // Порядок объявления важен: `_done_guard` объявлен раньше `device`, поэтому
+        // при выходе из задачи сначала дропается `device` (закрывается fd), а затем
+        // отправляется сигнал `done_tx.send(true)`.
         tokio::spawn(async move {
-            // Читаем в переиспользуемый BytesMut: одно выделение памяти
-            // амортизируется на ~64 пакета, а split().freeze() отдает пакет
-            // без дополнительного memcpy (раньше было: ядро -> стек-буфер,
-            // затем стек -> Bytes::copy_from_slice, т.е. лишняя копия на пакет).
+            let _done_guard = ActorDoneGuard { done_tx };
+            let mut device = device;
+
             const READ_CHUNK: usize = 64 * MAX_PACKET_SIZE;
+            const MAX_WRITE_BATCH: usize = 32;
             let mut buf = BytesMut::with_capacity(READ_CHUNK);
-            loop {
+            let mut rx_dropped_since_log: u64 = 0;
+
+            'actor: loop {
                 // Гарантируем, что в буфере всегда есть место под целый пакет,
                 // иначе read() на TUN обрежет пакет.
                 if buf.capacity() < MAX_PACKET_SIZE {
                     buf = BytesMut::with_capacity(READ_CHUNK);
                 }
+
                 tokio::select! {
-                    // Читаем входящие пакеты от операционной системы
-                    res = reader.read_buf(&mut buf) => {
+                    // Читаем входящие пакеты от операционной системы (TUN -> NETWORK)
+                    res = device.read_buf(&mut buf) => {
                         match res {
                             Ok(0) => {
                                 info!("TUN reader stream ended.");
-                                break;
+                                break 'actor;
                             }
                             Ok(_) => {
                                 let packet = buf.split().freeze();
-                                if tx_clone.send(packet).await.is_err() {
-                                    break;
+                                match tx_from_tun.try_send(packet) {
+                                    Ok(()) => {}
+                                    Err(mpsc::error::TrySendError::Full(_)) => {
+                                        rx_dropped_since_log += 1;
+                                        if should_log_throttled(&LAST_TUN_RX_DROP_LOG_SECS, 5) {
+                                            warn!(
+                                                "[TUN] Uplink channel full ({}), tail-dropped {} packet(s)",
+                                                CHANNEL_BUFFER_SIZE,
+                                                rx_dropped_since_log
+                                            );
+                                            rx_dropped_since_log = 0;
+                                        }
+                                    }
+                                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                                        info!("TUN reader channel closed, stopping TUN actor.");
+                                        break 'actor;
+                                    }
                                 }
                             }
                             Err(e) => {
-                                error!("Failed to read from TUN: {}", e);
-                                break;
+                                buf.clear();
+                                let raw_os = e.raw_os_error();
+                                if matches!(raw_os, Some(9 | 6 | 19 | 5)) {
+                                    error!("Fatal TUN read error (device closed): {}", e);
+                                    break 'actor;
+                                }
+                                warn!("Transient TUN read error (continuing): {}", e);
                             }
                         }
                     }
-                    // ВАЖНО: Мониторим закрытие канала на стороне клиента.
-                    // Как только клиент дропнет приемник, этот фьючерс мгновенно разрешится,
-                    // прервав висящий вызов read и освободив файловый дескриптор устройства.
-                    _ = tx_clone.closed() => {
-                        info!("TUN reader channel closed, stopping read task.");
-                        break;
+                    // Пишем пакеты в TUN устройство (NETWORK -> TUN) с ограничением батча,
+                    // чтобы регулярно возвращаться в select! и не голодать на чтении.
+                    pkt_opt = rx_to_tun.recv() => {
+                        let Some(mut packet) = pkt_opt else {
+                            info!("TUN writer channel closed, stopping TUN actor.");
+                            break 'actor;
+                        };
+
+                        let mut written = 0usize;
+                        loop {
+                            let write_res = tokio::select! {
+                                biased;
+                                _ = shutdown.notified() => {
+                                    info!("TUN shutdown requested during write, stopping TUN actor.");
+                                    break 'actor;
+                                }
+                                _ = tx_from_tun.closed() => {
+                                    info!("TUN reader channel closed during write, stopping TUN actor.");
+                                    break 'actor;
+                                }
+                                res = device.write_all(&packet) => res,
+                            };
+
+                            if let Err(e) = write_res {
+                                let raw_os = e.raw_os_error();
+                                // Выходим из цикла только при закрытии дескриптора устройства
+                                // (EBADF=9, ENXIO=6, ENODEV=19, EIO=5).
+                                // Ошибки отдельного пакета (EMSGSIZE=90, EINVAL=22,
+                                // EAFNOSUPPORT=97, ENOBUFS=105) пропускаем, чтобы один
+                                // нестандартный пакет не убивал TUN-интерфейс.
+                                if matches!(raw_os, Some(9 | 6 | 19 | 5)) {
+                                    error!("Fatal TUN write error (device closed): {}", e);
+                                    break 'actor;
+                                }
+                                warn!(
+                                    "Skipped packet on TUN write (len={}): {}",
+                                    packet.len(),
+                                    e
+                                );
+                            }
+
+                            written += 1;
+                            if written >= MAX_WRITE_BATCH {
+                                break;
+                            }
+
+                            match rx_to_tun.try_recv() {
+                                Ok(next) => packet = next,
+                                Err(mpsc::error::TryRecvError::Empty) => break,
+                                Err(mpsc::error::TryRecvError::Disconnected) => {
+                                    info!("TUN writer channel disconnected, stopping TUN actor.");
+                                    break 'actor;
+                                }
+                            }
+                        }
+                    }
+                    _ = shutdown.notified() => {
+                        info!("TUN shutdown requested, stopping TUN actor.");
+                        break 'actor;
+                    }
+                    _ = tx_from_tun.closed() => {
+                        info!("TUN reader channel closed, stopping TUN actor.");
+                        break 'actor;
                     }
                 }
             }
+
+            drop(device);
+            info!("TUN actor exited and device closed.");
         });
 
-        // Задача записи в TUN устройство (NETWORK -> TUN)
-        tokio::spawn(async move {
-            'outer: while let Some(mut packet) = rx_to_tun.recv().await {
-                // Пишем бурст целиком: после первого пакета выгребаем всё,
-                // что уже накопилось в канале, через try_recv(), не отдавая
-                // управление планировщику между пакетами одного бурста.
-                // (Каждый write в TUN обязан оставаться отдельным вызовом —
-                // это один пакет на write() без IFF_VNET_HDR.)
-                loop {
-                    if let Err(e) = writer.write_all(&packet).await {
-                        let raw_os = e.raw_os_error();
-                        // Выходим из цикла только при закрытии дескриптора устройства (EBADF=9, ENXIO=6, ENODEV=19, EIO=5).
-                        // Ошибки отдельного пакета (EMSGSIZE=90, EINVAL=22, EAFNOSUPPORT=97, ENOBUFS=105) пропускаем,
-                        // чтобы один нестандартный пакет от клиента не убивал TUN-интерфейс сервера!
-                        if matches!(raw_os, Some(9 | 6 | 19 | 5)) {
-                            error!("Fatal TUN write error (device closed): {}", e);
-                            break 'outer;
-                        }
-                        warn!(
-                            "Skipped packet on TUN write (len={}): {}",
-                            packet.len(),
-                            e
-                        );
-                    }
-                    match rx_to_tun.try_recv() {
-                        Ok(next) => packet = next,
-                        Err(_) => break,
-                    }
-                }
-            }
-        });
-        info!("TUN reader/writer stream started.");
+        info!("TUN actor loop started.");
         Ok((tx_to_tun, rx_from_tun))
     }
 
