@@ -172,3 +172,58 @@
 4. **Доисследовать падение серверного BWE (`20M -> 2.87M`) и краш `twcc` Run 1:**
    - Логировать исходящие/входящие TWCC feedback (`delta`, `lost`, `recv_rate`) и `ReceiverVideoConstraints` на сервере и клиенте, чтобы видеть, почему серверный BWE не восстанавливается после пика, и почему в `twcc` Run 1 после обрыва `iperf3` клиентский TUN-tx перестал отправлять пакеты при живом `PROBE` RTT.
 5. **Отдельная проверка:** починить обработку `SIGINT` (`CTRL+C`) в CLI-клиенте.
+
+---
+
+## 6. Дополнение: диагностика на `65bfadd` (`wrtc_bwe = "off"`, провод без БС)
+
+После применения фиксов из `65bfadd` (`videoType="desktop"`, `rtcp_feedback` на VP8, `AdaptiveVideoPacer`, быстрый stall fallback `2.5s` / `fwd=false`) был выполнен контрольный прогон на **обычном проводном соединении без операторских Белых Списков**, но с **`wrtc_bwe = "off"`** на клиенте и сервере (`mtu = 1500`, `downlink_pacing_ns_per_byte = 18`, `uplink_pacing_ns_per_byte = 22`).
+
+### 6.1. Метрики `iperf3 -c tls.bbr.iperf.bytel.fr -p 9201 -P 4 -t 30` (`08:35:54Z – 08:38:10Z`)
+- **Upload (`-P 4 -t 30`):**
+  - Итог: **`6.64 Mbps` sender / `5.12 Mbps` receiver (`Retr 445`)**.
+  - Старт: `22.9 Mbps` (`0–1s`) → `3.15 Mbps` (`1–2s`) → провал в **`0.00 bits/sec` на `7–13s` (6 секунд)** → вялое восстановление до `4–11 Mbps`.
+- **Download (`-P 4 -t 30 -R`):**
+  - Итог: **`52.0 Mbps` sender (`186 MiB`) / `41.0 Mbps` receiver (`147 MiB`, `Retr 25,166`)**.
+  - Резкий старт: `54.5 Mbps` (`0–1s`) → **`204 Mbps` (`1–2s`)** → **`230 Mbps` (`2–3s`)** → **`229 Mbps` (`3–4s`)**.
+  - Затем серии провалов в **`0.00 bits/sec` на `15–16s` и `23–26s`** (задержка отдельных кадров 3–7 секунд при перебросе в `Colibri-WS`) с коротким всплеском `118 → 115 Mbps` на `17–19s`.
+
+### 6.2. Почему на кабеле без БС при `wrtc_bwe = "off"` всё равно сработал откат в `Colibri-WS`
+
+По сопоставлению клиентского и серверного логов (`08:35:54Z – 08:38:10Z`) установлена точная 4-звенная цепочка:
+
+1. **Противоречие `session-accept` и пустого `Registry::new()` обрушило BWE моста до `30 kbps`:**
+   - В `session-initiate` Jicofo (`ycs3y048.ktalk.ru`) предлагает `transport-cc`, `abs-send-time`, `RTX`, `goog-remb`.
+   - При `wrtc_bwe = "off"` в `peer.rs:2402` создаётся пустой `Registry::new()` (нет **ни RTCP SR/RR, ни REMB, ни TWCC, ни NACK**), однако `jingle_feedback_policy(Off) -> LegacyRembOnly` в `session-accept` всё равно декларирует `goog-remb`, `ccm fir`, `nack`, `nack pli`.
+   - Не получая вообще никакого RTCP/REMB/TWCC-фидбека, JVB уронил `ConnectionStats.estimatedDownlinkBandwidth`:
+     - Клиент: `08:36:25Z` `70 kbps` → `08:36:35Z` **`30 kbps`** (и держится на 30 кбит/с до конца).
+     - Сервер: `08:36:15Z` `524 kbps` → `08:36:25Z` `56 kbps` → `08:36:35Z` **`30 kbps`**, с падением `SenderSourceConstraints maxHeight: 180` в `08:36:34Z`.
+2. **При `30 kbps` BWE + `2160p desktop` + `assumedBandwidthBps = 500_000_000` JVB вошёл в цикл «5 сек OFF / 5 сек ON»:**
+   - Даже **в полном простое после окончания `iperf3`** (`08:37:35Z – 08:38:10Z`, на одном 500-мс keepalive!) JVB `BandwidthAllocator` строго каждые 5 секунд сбрасывал и возвращал `ForwardedSources`:
+     `08:36:41 OFF → 08:36:51 ON → 08:36:55 OFF → 08:37:00 ON → 08:37:05 OFF → 08:37:15 ON → 08:37:20 OFF → 08:37:30 ON → 08:37:35 OFF → 08:37:40 ON → 08:37:45 OFF → 08:37:50 ON → ...`
+   - В начале сессии (до `08:36:30Z`) в комнате также висел неактивный «призрак» `0c636a47` (`active: false`), перетягивавший на себя `lastN: 1` до своего выхода.
+3. **Мгновенный триггер `fwd_state == Some(false)` в `evaluate_dl_video_stall` (0 мс ожидания):**
+   - В `anet-client-core/src/transport/wrtc.rs:103` условие `if fwd_state == Some(false) { true }` вызывало немедленный `VideoRxStall { stalled: true }`, даже когда валидные видеопакеты приходили **14–87 мс назад** (`08:36:41Z age=14ms`, `08:37:05Z age=51ms`, `08:37:20Z age=34ms`, `08:37:35Z age=87ms`).
+   - Пока `valid_v_rx` тормозился, `raw_v_rx` продолжал тикать (`age=5..11ms`) на служебном потоке JVB `ssrc=2549105505` (`jvb-v0`).
+4. **Переброс 200+ Мбит/с в одиночный TCP `Colibri-WS` + 1-секундный спам `ReceiverVideoConstraints` + переполнение `SO_RCVBUF = 416 KiB`:**
+   - После сигнала `stalled: true` сервер на `<= 12 с` уводил весь downlink в JSON+Base64 поверх одного TLS-сокета `Colibri-WS` (создавая HOL-блокировки на 3–7 секунд и дыры `0.00 bits/sec`), а `handle_wrtc_warmup_tick` **каждую 1 секунду спамил `ReceiverVideoConstraints`** в Colibri-WS.
+   - При активном видео `AdaptiveVideoPacer` игнорировал `jvb_bwe_bps = 30_000` (из-за фильтра `>= 5_000_000`) и за 1 с разгонялся до `downlink_pacing_ns_per_byte = 18` (~444 Мбит/с). На горизонте `3 мс` пачка из 64 пакетов занимала `1.5 мс < 3 мс`, то есть **`sleep_until` не срабатывал ни разу**, заливая `204–230 Mbps` напрямую в клиентский сокет `SO_RCVBUF = 416 KiB` (**`25,166 Retr`**).
+   - Также обнаружен скрытый баг в `AdaptiveVideoPacer` (`colibri.rs:632`): для `twcc` при `estimatedDownlinkBandwidth = 20_000_000` формула `90%` (`18 Mbps`) искусственно зажала бы потолок пейсера до `~20 Мбит/с` (`400 ns/byte`) даже при чистом канале.
+
+---
+
+## 7. Сравнительный разбор `openlibrecommunity/olcrtc` и `zarazaex69/j`
+
+Проведён аудит исходников `olcrtc` (`internal/engine/jitsi/*`, `internal/transport/vp8channel/*`) и `zarazaex69/j` (`internal/jingle/*`, `internal/peer/*`):
+
+1. **Реальный транспорт `olcrtc` для Jitsi vs `vp8channel`:**
+   - Для Jitsi `olcrtc` по умолчанию работает через **`colibri-ws` или `SCTP DataChannel`** (`bridge.go`, raw binary), используя VP8-трек исключительно как **1 FPS заглушку (`20 Б` `16×16` keyframe `vp8Keepalive`)** для обновления `lastRtpReceived` на JVB.
+   - Модуль `vp8channel` создан не для 50–200 Мбит/с через JVB, а под **Яндекс.Телемост / WBStream** (потолок шейпера SFU ~10 Мбит/с): внутри `vp8channel` поверх `TrackLocalStaticSample` (под единым `writeMu`, `30 FPS` тикер = `33.3 мс`, батчинг `OLKB` до 64 кадров) работает **KCP (`nc=1`, окно `4096`, без congestion control) + `smux` + `reorderBuffer(256)` + `forceKeepalive`**.
+2. **Почему пустой `Registry{}` работает в `olcrtc`, но ломается в ANet:**
+   - В `olcrtc` либо идёт 1 FPS keepalive, либо `maxHeight: 720` (~10 Мбит/с без `assumedBandwidthBps = 500_000_000`), что не провоцирует `BandwidthAllocator` JVB. При попытке ANet передавать `2160p desktop` и `50–230 Mbps` без RTCP/TWCC JVB гарантированно сваливает BWE в `30 kbps`.
+   - `olcrtc` **никогда не сваливается в `Colibri-WS`** при временных переключениях `ForwardedSources` (держится на реконнекте сессии и KCP-таймерах).
+3. **Что полезно перенести из `olcrtc` / `zarazaex69/j`:**
+   - Строгое соответствие `session-accept` / SDP возможностям `MediaEngine` и `Registry` (не обещать `goog-remb`/`nack` при пустом `Registry`).
+   - Отсутствие мгновенного отката в `Colibri-WS` при кратковременных событиях `ForwardedSources` пока реальные RTP-кадры продолжают приходить.
+   - Реалистичные параметры видеоограничений (`1080p` вместо `4K 2160p`, умеренный `assumedBandwidthBps`) и жёсткий потолок пейсинга ниже переполнения `416 KiB` `SO_RCVBUF` (`64..100 ns/byte`, т.е. `80–125 Мбит/с` при горизонте `1.5 мс`).
+
