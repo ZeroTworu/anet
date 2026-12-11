@@ -479,7 +479,7 @@ timeout_secs = 8
 # timeout_secs = 10
 
 # 6. WebRTC (Jitsi SFU): транспорт поверх комнат ВКС на базе Jitsi Meet / совместимых SFU.
-# Сервер в одной комнате с `wrtc_mode = "media_video"` и `wrtc_bwe = "rtcp_only"` одновременно обслуживает
+# Сервер в одной комнате с `wrtc_mode = "media_video"` и `wrtc_bwe = "twcc"` одновременно обслуживает
 # клиентов в разных режимах: можно завести несколько профилей [[servers]] на одну и ту же комнату
 # (быстрый основной, адаптивный для нестабильных сетей и резервный TCP/WS) без перезапуска сервера.
 #
@@ -498,22 +498,20 @@ timeout_secs = 8
 #   - "auto"            — автоматический выбор: при наличии видеопотока используется "media_video", при
 #                         отсутствии — DataChannel или Colibri-WS.
 #
-# Доступные политики телеметрии `wrtc_bwe` (можно также передавать в DSN: `?bwe=rtcp_only|off|twcc`):
-#   - "rtcp_only" — (рекомендуется по умолчанию) отправляет стандартные браузерные RTCP SR/RR-отчёты
-#                   без согласования transport-cc (TWCC). Медиасервер видит живой канал и не приостанавливает
-#                   видеопоток, при этом BWE-троттлинг TWCC не активируется — максимальная стабильная скорость.
-#   - "off"       — полностью отключает TWCC и RTCP-интерсепторы. Диагностический режим с минимальными
-#                   накладными расходами (на части медиасерверов без RTCP SR/RR возможны периодические паузы видео).
-#   - "twcc"      — полная эмуляция браузерного видеозвонка с двусторонним transport-cc (TWCC, интервал 20 мс),
-#                   RTCP SR/RR и типом потока `desktop` (allow-oversend-onstage). Рекомендуется для современных
-#                   инстансов Jitsi 2.3+ и сложных/нестабильных сетей с жёсткой проверкой телеметрии.
+# Доступные политики телеметрии `wrtc_bwe` (можно также передавать в DSN: `?bwe=twcc|rtcp_only|off`):
+#   - "twcc"      — (рекомендуется по умолчанию) полная эмуляция браузерного видеозвонка с двусторонним
+#                   transport-cc (TWCC, интервал 20 мс), RTCP SR/RR и типом потока `desktop`. Удерживает
+#                   BWE JVB открытым и исключает периодические 5-секундные стопы.
+#   - "rtcp_only" — стандартные RTCP SR/RR-отчёты без transport-cc (TWCC) для совместимости.
+#   - "off"       — полностью отключает TWCC и RTCP-интерсепторы (диагностический режим; без TWCC
+#                   часть серверов JVB ограничивает downlink BWE до 30 кбит/с).
 #
 # Пример 1 — основной скоростной профиль (обычные каналы связи):
 # [[servers]]
 # name = "VCS Fast [WRTC]"
 # dsn = "wrtc://meet.example.com/example-room-id"
 # wrtc_mode = "media_video"
-# wrtc_bwe = "rtcp_only"
+# wrtc_bwe = "twcc"
 # wrtc_turns_priority = false            # Приоритет TURNS TCP:443 для сетей с ограничениями UDP
 # timeout_secs = 15
 # server_pub_key = "<BASE64_ED25519_PUBLIC_KEY>"
@@ -528,7 +526,7 @@ timeout_secs = 8
 # name = "VCS Mobile [WRTC]"
 # dsn = "wrtc://meet.example.com/example-room-id"
 # wrtc_mode = "media_video"
-# wrtc_bwe = "twcc"                      # или "rtcp_only" при стабильном прохождении UDP
+# wrtc_bwe = "twcc"
 # wrtc_turns_priority = true             # При необходимости задействовать TURNS TCP:443
 # timeout_secs = 15
 # server_pub_key = "<BASE64_ED25519_PUBLIC_KEY>"
@@ -1051,14 +1049,14 @@ video_keepalive_interval_ms = 1000
 # video_keepalive_interval_ms = 500 # для CF WARP (более частый прогрев медиа-потока и NAT-таблиц Cloudflare WARP)
 
 # Глобальная политика RTCP / BWE для WebRTC по умолчанию (переопределяется полем `wrtc_bwe` в [[servers]]):
-#   - "rtcp_only" — (по умолчанию) стандартные RTCP SR/RR-отчёты без transport-cc; максимальная скорость без пауз JVB.
-#   - "off"       — без TWCC и RTCP-интерсепторов (диагностический режим; часть JVB может приостанавливать видео).
-#   - "twcc"      — полный двусторонний transport-cc (TWCC) и RTCP SR/RR; для Jitsi 2.3+ и сложных сетей.
-bwe_mode = "rtcp_only"
+#   - "twcc"      — (по умолчанию) полный двусторонний transport-cc (TWCC, 20 мс) и RTCP SR/RR; удерживает BWE JVB открытым.
+#   - "rtcp_only" — стандартные RTCP SR/RR-отчёты без transport-cc (промежуточный режим совместимости).
+#   - "off"       — без TWCC и RTCP-интерсепторов (диагностический режим; часть JVB зажимает BWE и ставит паузы).
+bwe_mode = "twcc"
 
 # Переопределение assumedBandwidthBps в ReceiverVideoConstraints (бит/с).
-# По умолчанию 500000000 (500 Мбит/с) для активного MediaVideo; задайте 0, чтобы отключить отправку поля.
-# video_assumed_bandwidth_bps = 500000000
+# По умолчанию 100000000 (100 Мбит/с) для активного MediaVideo; задайте 0, чтобы отключить отправку поля.
+# video_assumed_bandwidth_bps = 100000000
 
 # --- Сторожевые таймеры (watchdog) и проверка живого тракта (в секундах) ---
 

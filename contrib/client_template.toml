@@ -477,11 +477,10 @@ video_keepalive_interval_ms = 1000
 
 # Глобальная политика RTCP / BWE для WebRTC по умолчанию (переопределяется полем `wrtc_bwe` в [[servers]]
 # или параметром `?bwe=...` в DSN):
-#   - "rtcp_only" — (по умолчанию) стандартные RTCP SR/RR-отчёты без transport-cc (TWCC); стабильная
-#                   высокая скорость видеопотока без периодических пауз JVB и без троттлинга BWE.
+#   - "twcc"      — (по умолчанию) полное двустороннее согласование transport-cc (TWCC, 20 мс) и RTCP SR/RR с типом
+#                   потока `desktop`; удерживает BWE JVB открытым и исключает 5-секундные стопы.
+#   - "rtcp_only" — стандартные RTCP SR/RR-отчёты без transport-cc (TWCC) для совместимости.
 #   - "off"       — полностью без TWCC и RTCP-интерсепторов (диагностический режим).
-#   - "twcc"      — полное двустороннее согласование transport-cc (TWCC, 20 мс) и RTCP SR/RR с типом
-#                   потока `desktop`; для современных серверов Jitsi 2.3+ и сложных/нестабильных сетей.
 # Поддерживаемые режимы транспорта `wrtc_mode` (задаются в [[servers]]):
 #   - "media_video"     — скоростной видеопоток VP8 (DTLS-SRTP / UDP) через медиасервер JVB.
 #   - "ws"              — резервный TCP/TLS канал Colibri-WS (порт 443) для сетей с недоступным UDP
@@ -489,11 +488,11 @@ video_keepalive_interval_ms = 1000
 #   - "jvb_datachannel" — SCTP DataChannel (DTLS/UDP) через JVB без видеопотока.
 #   - "p2p_direct"      — прямой SCTP DataChannel между клиентом и сервером при взаимной UDP-доступности.
 #   - "auto"            — автоматический выбор активного канала (видеопоток, DataChannel или Colibri-WS).
-bwe_mode = "rtcp_only"
+bwe_mode = "twcc"
 
 # Переопределение assumedBandwidthBps в ReceiverVideoConstraints (бит/с).
-# По умолчанию 500000000 (500 Мбит/с) для активного MediaVideo; задайте 0, чтобы отключить отправку поля.
-# video_assumed_bandwidth_bps = 500000000
+# По умолчанию 100000000 (100 Мбит/с) для активного MediaVideo; задайте 0, чтобы отключить отправку поля.
+# video_assumed_bandwidth_bps = 100000000
 
 # --- Сторожевые таймеры (watchdog) контроля целостности WebRTC и внутритуннельного тракта (в секундах) ---
 

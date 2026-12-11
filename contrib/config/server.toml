@@ -68,15 +68,13 @@ ssh_host_key = "/opt/anet/anet_ssh_host_key"
 #   - "auto"            — автоматический выбор между видеопотоком, DataChannel и Colibri-WS.
 #
 # Политика телеметрии `wrtc_bwe` для серверного плеча `Сервер ↔ JVB`:
-#   - "rtcp_only" — (рекомендуется по умолчанию) стандартные RTCP SR/RR-отчёты без transport-cc (TWCC).
-#                   Медиасервер поддерживает активный видеопоток без периодических пауз и без троттлинга BWE;
-#                   клиенты в этой же комнате могут независимо использовать `wrtc_bwe = "rtcp_only"`,
-#                   `"twcc"` или `wrtc_mode = "ws"`.
+#   - "twcc"      — (рекомендуется по умолчанию) полное двустороннее согласование transport-cc (TWCC, 20 мс)
+#                   и RTCP SR/RR с типом потока `desktop`; удерживает BWE JVB открытым и исключает 5-секундные стопы.
+#   - "rtcp_only" — стандартные RTCP SR/RR-отчёты без transport-cc (промежуточный режим совместимости).
 #   - "off"       — без TWCC и RTCP-интерсепторов (диагностический режим).
-#   - "twcc"      — полное двустороннее согласование transport-cc (TWCC) и RTCP SR/RR (для Jitsi 2.3+).
 # wrtc_room_url = "wrtc://meet.example.com/example-room-id"
 # wrtc_mode = "media_video"
-# wrtc_bwe = "rtcp_only"
+# wrtc_bwe = "twcc"
 wrtc_media_keepalive_interval_ms = 20  # Эмуляция Opus тишины (мс) для предотвращения таймаута JVB
 wrtc_ping_interval_secs = 25           # Двойной пинг WebSocket и XMPP (сек) — для чистого коннекта
 # wrtc_ping_interval_secs = 10         # для CF WARP (частый пинг XMPP/Colibri-WS не дает NAT Cloudflare WARP и Prosody закрыть сигнальный сокет во время нагрузок)
@@ -657,14 +655,14 @@ video_keepalive_interval_ms = 1000
 # video_keepalive_interval_ms = 500 # для CF WARP (частый прогрев UDP-сессии на JVB и в таблице NAT Cloudflare WARP)
 
 # Глобальная политика RTCP / BWE для WebRTC по умолчанию (переопределяется полем `wrtc_bwe` в [server]):
-#   - "rtcp_only" — (по умолчанию) стандартные RTCP SR/RR-отчёты без transport-cc; максимальная скорость без пауз JVB.
+#   - "twcc"      — (по умолчанию) полный двусторонний transport-cc (TWCC, 20 мс) и RTCP SR/RR; исключает 5-секундные стопы JVB.
+#   - "rtcp_only" — стандартные RTCP SR/RR-отчёты без transport-cc (промежуточный режим совместимости).
 #   - "off"       — без TWCC и RTCP-интерсепторов (диагностический режим).
-#   - "twcc"      — полный двусторонний transport-cc (TWCC) и RTCP SR/RR; для Jitsi 2.3+ и сложных сетей.
-bwe_mode = "rtcp_only"
+bwe_mode = "twcc"
 
 # Переопределение assumedBandwidthBps в ReceiverVideoConstraints (бит/с).
-# По умолчанию 500000000 (500 Мбит/с) для активного MediaVideo; задайте 0, чтобы отключить отправку поля.
-# video_assumed_bandwidth_bps = 500000000
+# По умолчанию 100000000 (100 Мбит/с) для активного MediaVideo; задайте 0, чтобы отключить отправку поля.
+# video_assumed_bandwidth_bps = 100000000
 
 # --- Сторожевые таймеры (watchdog) и ротация комнат (в секундах) ---
 

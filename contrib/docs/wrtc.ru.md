@@ -1,6 +1,6 @@
 # Архитектура и спецификация транспорта `wrtc` (WebRTC over Ktalk / Jitsi SFU)
 
-> Актуально на @fcb7ed8
+> Актуально на `@dfff359`
 
 ---
 
@@ -275,7 +275,7 @@ turn_refresh_interval_secs = 90
 jvb_use_turn = false
 turns_proxy_priority = false          # true для режима «БС» / приоритета TURNS TCP:443 (Tier 1)
 
-# --- Параметры MTU, микро-батчинга VP8 (media_video) и коалесценции пакетов ---
+# --- Параметры MTU, микро-батчинга VP8 (media_video), BWE и EDT-пейсинга ---
 sctp_max_receive_buffer_size = 8388608
 sctp_mtu = 1000                       # 1200 (прямой) | 1000 (CF WARP)
 receive_mtu = 1600
@@ -287,6 +287,11 @@ uplink_burst_max_packets = 32         # 64   (прямой) | 32   (CF WARP)
 ws_batcher_max_bytes = 4096           # 12288 (прямой)| 4096 (CF WARP)
 ws_batcher_max_delay_ms = 2
 video_keepalive_interval_ms = 500     # 1000 (прямой) | 500  (CF WARP)
+bwe_mode = "twcc"                     # по умолчанию "twcc" (удерживает BWE JVB открытым; также доступны "rtcp_only" / "off")
+video_assumed_bandwidth_bps = 100000000
+downlink_pacing_ns_per_byte = 80      # 100 Мбит/с (AdaptiveVideoPacer ограничивает потолок <= 125 Мбит/с для защиты SO_RCVBUF)
+uplink_pacing_ns_per_byte = 90        # ~89 Мбит/с
+pacing_horizon_ns = 1500000           # 1.5 мс
 
 # --- Сторожевые таймеры (watchdog) и проверка живого тракта (сек) ---
 watchdog_disconnected_timeout_secs = 12 # 8  (прямой) | 12 (CF WARP)
@@ -320,7 +325,7 @@ server_idle_room_rotation_secs = 1800
 
 ### 8.2. Развязка жизнеспособности каналов от состояния `Colibri-WS` и защита от «чёрной дыры»
 * **Независимое переоткрытие `Colibri-WS` (read timeout `15 с` + active probe timeout `6 с`):** если управляющий WebSocket к JVB не получает входящих кадров дольше `WRTC_COLIBRI_WS_READ_TIMEOUT_SECS` (`15 с`) либо в течение `WRTC_COLIBRI_WS_PROBE_TIMEOUT_SECS` (`6 с`) после отправки активного зонда (`Ping` / `Astp`) не приходит ни одного `Text`/`Binary`-ответа (при отсутствии активного `DataChannel` или `MediaVideo`), фоновая задача тихо переоткрывает WebSocket напрямую по кэшированному `colibri_ws_ip` (без задержек DNS).
-* **Автоматическое резервирование `MediaVideo` $\leftrightarrow$ `Colibri-WS`:** при одностороннем застое входящих UDP-видеопакетов на клиенте ($\ge 10\text{ с}$ после стартового прогрева 8 с и при открытом `Colibri-WS`/`DataChannel`) клиент отправляет `WrtcMessage::VideoRxStall { stalled: true }` по фронту (edge-triggered, без периодического спама) и синхронно переводит передачу в `PacketBatcher` (`AstpBatch`), а при возобновлении RTP (`< 3\text{ с}`) отправляет `stalled: false` и принудительно возвращает поток в `media_video` (сервер при этом сохраняет флаг `client_video_warmed_up` и не разваливает окно `is_warmed` до `10 с`).
+* **Автоматическое резервирование `MediaVideo` $\leftrightarrow$ `Colibri-WS` и защита от ложных переключений:** при реальном одностороннем застое входящих UDP-видеопакетов на клиенте (`(fwd_state == Some(false) && age >= 1.2 с) || age >= 3 с` после стартового прогрева 6 с и при открытом `Colibri-WS`/`DataChannel`) клиент отправляет `WrtcMessage::VideoRxStall { stalled: true }` по фронту и переводит передачу в `PacketBatcher` (`AstpBatch`), а при возобновлении RTP (`age < 1.5 с`) отправляет `stalled: false` и возвращается в `media_video`. Транзиентные события `ForwardedSources` при свежих входящих RTP-кадрах (`age <= 1.2 с`) не приводят к мгновенному сбросу в `Colibri-WS`, а отправка `ReceiverVideoConstraints` в `handle_wrtc_warmup_tick` ограничена интервалом не чаще одного раза в `5 с` (TTL `dl_stalled` на сервере унифицирован до `8 с`).
 
 ### 8.3. Неразделённый цикл ввода-вывода в `XMPP-WS` поверх `tokio_boring::SslStream`
 * Поток `ws_stream` в `XmppSession` обрабатывается в **единой задаче `io_handle` через `tokio::select!`** без разделения через `ws_stream.split()` (`BiLock`). Это исключает потерю уведомлений (`Waker`) чтения в `tokio_boring::SslStream` при одновременной отправке пингов и приёме входящих станз от сервера Prosody.
