@@ -342,7 +342,7 @@
 ### 9.4. План исправлений (кроссплатформенно, без клиентского `sysctl`)
 
 #### Блок 1 — Общий слой TUN и data-plane (чинит QUIC и WRTC)
-1. **`anet-common/src/atun.rs`**:
+1. **`anet-common/src/atun.rs`** — ✅ исправлено в `@bed5242`:
    - Убрать `device.split()` на `tun 0.8.14` и detached `tokio::spawn`.
    - Перевести `TunManager` на единый actor-loop, эксклюзивно владеющий `device`, с честным чередованием `read_buf` и bounded-батча записи (до 32–64 пакетов за итерацию с возвратом в `select!`).
    - Добавить явный механизм остановки (`CancellationToken` / `shutdown`) и ожидание завершения actor-таски (закрытие TUN fd) перед `restore_routes()` и пересозданием интерфейса при реконнекте.
