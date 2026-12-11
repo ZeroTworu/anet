@@ -227,3 +227,38 @@
    - Отсутствие мгновенного отката в `Colibri-WS` при кратковременных событиях `ForwardedSources` пока реальные RTP-кадры продолжают приходить.
    - Реалистичные параметры видеоограничений (`1080p` вместо `4K 2160p`, умеренный `assumedBandwidthBps`) и жёсткий потолок пейсинга ниже переполнения `416 KiB` `SO_RCVBUF` (`64..100 ns/byte`, т.е. `80–125 Мбит/с` при горизонте `1.5 мс`).
 
+---
+
+## 8. Дополнение: проверка на `v0.7.2-561-g22b5d67` (`22b5d67`) с явным `wrtc_bwe = "off"`
+
+Пользователь собрал коммит `22b5d67` и повторил прогон на `<room>.ktalk.ru` (`09:35:36Z – 09:38:49Z`), оставив в обоих конфигах (`server.toml` и `client.toml`) **`wrtc_bwe = "off"`**.
+
+### 8.1. Что фактически работало в этом прогоне
+1. **Дефолтный `twcc` из `dfff359` не применялся**, так как явный параметр `wrtc_bwe = "off"` в конфигах перекрыл значение по умолчанию:
+   - Сервер (`5d546a47`): `WebRTC transport mode: Auto (bwe=Off)` (`feedback=NoFeedback`, пустой `Registry::new()`).
+   - Клиент (`303da365`): `Selected WebRTC transport mode: MediaVideo (bwe=Off)` (`feedback=NoFeedback`, пустой `Registry::new()`).
+   - При этом Jicofo в `session-initiate` явно предлагал `transport-cc`, `abs-send-time`, `nack`, `nack pli`, `ccm fir` (и без `goog-remb`), но в `session-accept` с обеих сторон не ушло ни одного `<rtp-hdrext>` / `<rtcp-fb>` и не отправлялся ни один RTCP/TWCC-отчёт.
+2. **Прямое следствие `bwe=Off` — обвал JVB BWE до `30 kbps` через 20 секунд и цикл отключений `ForwardedSources: []` каждые 5–20 секунд:**
+   - Сервер `estimatedDownlinkBandwidth`: `419 kbps` (`09:35:57Z`) → **`30 kbps`** (`09:36:17Z..09:38:27Z`).
+   - Клиент `estimatedDownlinkBandwidth`: `70 kbps` (`09:36:05Z`) → **`30 kbps`** (`09:36:15Z..09:38:45Z`).
+   - Из-за `30 kbps` BWE мост JVB `BandwidthAllocator` **каждые 5 секунд выключал и включал `ForwardedSources`** даже на полном простое после окончания тестов (`09:38:03Z..09:38:49Z`), а во время `iperf3 -R` выключил downlink клиента на **10 секунд (`09:37:23Z–09:37:33Z`)** и **20 секунд (`09:37:38Z–09:37:58Z`)**.
+   - Реальный возраст валидных видеокадров (`valid_v_rx`) достигал **`1350–6093 мс`**, поэтому переход в `Colibri-WS` на 1.5–15 секунд был закономерной реакцией на реальный стоп видео от JVB (и дал пик `RTT 845.74 ms`).
+3. **Замер `iperf3 -c tls.bbr.iperf.bytel.fr -p 9201 -P 4 -t 30`:**
+   - **Upload:** `10.1 Mbps` sender / **`8.78 Mbps`** receiver (`Retr 577`, пик `28.3 Mbps`, старые провалы `0.00 bits/sec` на `2–3s`, `12–14s`, `22–24s` в такт с отсечками JVB).
+   - **Download (`-R`):** `12.5 Mbps` sender / **`8.56 Mbps`** receiver (`Retr 6031` против `25,166 Retr` в `65bfadd`; старт `18.9 → 73.4 Mbps` до срабатывания `AdaptiveVideoPacer`, затем провал в `0.00 bits/sec` на `2–4s`, `10–11s`, `17–19s`, `27–30s` из-за 10–20с пауз JVB).
+
+### 8.2. Выявленный и исправленный баг инверсии гистерезиса в `evaluate_dl_video_stall`
+В клиентском логе в `09:37:40Z` зафиксировано мгновенное ложное переключение внутри одной секунды:
+- `09:37:40Z`: `Downlink VP8 video stalled (age=Some(1353) ms, fwd=Some(false))` → `video-rx-stall stalled: true`.
+- `09:37:40Z` (+2 мс): `Downlink VP8 video recovered (fwd=Some(false)) ... valid_v_rx=24218 (age=1355ms)` → `video-rx-stall stalled: false` при **отсутствии новых кадров** и `fwd=false`.
+- `09:37:40Z` (+500 мс): `Downlink VP8 video stalled (age=Some(1854) ms, fwd=Some(false))` → снова `stalled: true`.
+
+**Причина (`anet-client-core/src/transport/wrtc.rs:103-107`):** порог входа при `fwd=false` (`age >= 1_200`) был ниже порога выхода (`age >= 1_500`). При `1_200 <= age < 1_500` вход переводил флаг в `true`, а следующая проверка с `age = 1355 < 1500` сразу сбрасывала его обратно в `false`.
+
+**Исправление:** инвертированный гистерезис исправлен на строгий однонаправленный:
+- Вход в `stall`: `(fwd_state == Some(false) && age >= 1_500) || age >= 3_000`.
+- Выход из `stall` (остаётся `true`, пока): `age >= 800 || (fwd_state == Some(false) && age >= 300)` — сброс происходит только после реального прихода новых VP8-кадров.
+
+> **Следующий шаг для проверки пропускной способности:** убрать `wrtc_bwe = "off"` из `server.toml` и `client.toml` (или выставить **`wrtc_bwe = "twcc"`** с обеих сторон), чтобы реально задействовать `AdaptiveVideoPacer` + `TwccSender`/`TwccReceiver` на Ktalk JVB.
+
+
