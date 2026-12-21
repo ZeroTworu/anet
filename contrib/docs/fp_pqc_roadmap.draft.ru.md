@@ -35,18 +35,15 @@
 ### 2.1. Внешний TLS-клиент и `BrowserProfile` (`boring_tls.rs`, `http_help.rs`, `config.rs`, `contrib/*.toml`)
 
 **Что уже хорошо:**
-- Клиент работает на `boring 5.4.0` / `tokio-boring 5.3.0` (BoringSSL).
+- Клиент работает на `boring 5.6.1` / `tokio-boring 5.6.1` (BoringSSL).
 - В профиле `Chrome` и профиле `Email IMAPS` уже выставлена группа `X25519MLKEM768:X25519:P-256:P-384`.
 - Классические цепочки с P-384 / RSA-3072 CA (переход марта 2027) BoringSSL верифицирует уже сейчас.
 
-**Критические пробелы и расхождения с живыми браузерами конца 2026:**
-1. **L7-шаблоны устарели на ~1.5 года (`anet-common/src/http_help.rs`, `contrib/client_template.toml`, `contrib/config/*.toml`):**
-   - Зашиты `Chrome/135`, `Chrome/136`, `Firefox/135`, `Firefox/136`, `Safari/17.6` вместо `Chrome 159`, `Firefox 162`, `Safari 27.2`.
-2. **В профилях `Firefox` и `Safari` отсутствует `X25519MLKEM768` (`boring_tls.rs:728,777`):**
-   - Задано `X25519:P-256:P-384:P-521`, тогда как реальные Firefox и Safari давно шлют `X25519MLKEM768` первым в `supported_groups` + `key_share`.
-3. **Мёртвые поля конфигурации `BrowserProfileConfig` (`config.rs:504-508`):**
-   - Поля `ech_grease`, `alps_h2`, `cert_compression` десериализуются из `[[browser_profiles]]` в TOML, но **нигде не применяются** к `SslConnectorBuilder` в `boring_tls.rs`.
-4. **Нет современных расширений Chrome 141–159+:**
+**Статус на `@df620a0` / `@072b0b1` (пункты 1–3 уже закрыты в коде):**
+1. **L7-шаблоны (`http_help.rs`, `contrib/*.toml`):** ✅ обновлены до `Chrome 159 / Edge 159`, `Firefox 162`, `Safari 27.2` с авто-синхронизацией `sec-ch-ua*` (`@df620a0`).
+2. **`X25519MLKEM768` в `Firefox`, `Safari`, `Randomized` (`boring_tls.rs`):** ✅ включён по умолчанию с безопасным фоллбэком (`@df620a0`).
+3. **Поля `ech_grease`, `alps_h2`, `cert_compression` в `BrowserProfileConfig`:** ✅ реально подключены к `boring_tls.rs` и `patches/reqwest-boring` (`@df620a0`), `SslConnector` и TLS 1.3 `SessionCache` кэшируются (`@072b0b1`).
+4. **Оставшиеся пробелы по расширениям Chrome 141–159+:**
    - Отсутствует расширение `trust_anchors` (`0xca34`).
    - Требуется сверка актуального codepoint `ALPS` (`0x44cd` vs legacy `0x4469`), `cert_compression` (`brotli` / `zlib` / `zstd`), `ech_grease` (`0xfe0d`) и списка `signature_algorithms` (удаление устаревших `sha1` там, где браузеры их убрали, и подготовка к `ML-DSA`).
 5. **Готовность к MTC / ML-DSA (февраль 2027):**
@@ -107,7 +104,7 @@
 - [x] Обновить unit-тесты `parse_client_hello_record` в `boring_tls.rs` и `http_help.rs` (`@df620a0`).
 
 ### Этап C — Апгрейд `boring` под 2027 (`trust_anchors 0xca34`, новый ALPS, MTC / ML-DSA)
-- [ ] Проверить свежую версию `boring` / `boring-sys` и совместимость `patches/reqwest-boring`.
+- [ ] Проверить свежую версию `boring` / `boring-sys` (сейчас `5.6.1`) и совместимость `patches/reqwest-boring`.
 - [ ] Добавить поддержку `TLSEXT_TYPE_trust_anchors` (`0xca34`) в профиль Chrome (и Firefox по мере релиза).
 - [ ] Подготовить верификатор сертификатов к **MTC / ML-DSA** (февраль 2027).
 

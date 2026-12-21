@@ -122,16 +122,15 @@ openssl s_client -connect example.com:443 -servername example.com </dev/null 2>/
 
 ---
 
-## 4. Инструкции для ИИ-агента: обязательные доработки текущего стека (`boring` + `reqwest-boring`)
+## 4. Статус доработок текущего стека (`boring 5.6.1` + `reqwest-boring`)
 
-> **Контекст для ИИ-агента разработчика:**
-> При выполнении задач по модификации TLS и HTTP-транспортов в репозитории `anet` строго соблюдай приведённые ниже правила. Твоя цель — исключить появление синтетических («Франкенштейн») отпечатков JA3 / JA4 / Akamai HTTP/2 при сохранении работоспособности всех тестов.
+> **Актуальный статус (`@df620a0` / `@072b0b1`):** все обязательные доработки задач **4.1–4.4** ниже уже выполнены в коде (нереализованные дальнейшие задачи по `trust_anchors`, MTC/ML-DSA, WebRTC DTLS, QUIC, SSH и гибридному PQC ANet ведутся в `fp_pqc_roadmap.draft.ru.md`).
 
-### Задача 4.1. Исправление `SAFARI_CIPHERS`, `NO_TICKET` и `SIGALGS` в `anet-common/src/boring_tls.rs`
+### Задача 4.1. Исправление `SAFARI_CIPHERS`, `NO_TICKET` и `SIGALGS` в `anet-common/src/boring_tls.rs` *(выполнено с чисткой legacy в `@072b0b1`)*
 1. **Проблема:**
    * Настоящий Safari на iOS и macOS использует собственный форк BoringSSL (`libboringssl.dylib` в `Network.framework`), поэтому его порядок расширений при `permute_extensions(false)` и `set_grease_enabled(true)` совпадает с BoringSSL, **кроме** расширения `session_ticket (0x0023)`, которое Apple принудительно отключает флагом `SSL_OP_NO_TICKET`.
    * В текущей константе `SAFARI_CIPHERS` указаны неподдерживаемые BoringSSL шифры `ECDHE-ECDSA-AES256-SHA384`, `ECDHE-RSA-AES256-SHA384`, `ECDHE-ECDSA-AES128-SHA256` (из-за чего остаётся одинокий `0xc027`) и пропущен блок `RSA` / `3DES` (в итоге в ClientHello уходит 14 шифров вместо 20, и хэш `JA4_b` не совпадает с Safari).
-   * В `FIREFOX_SIGALGS` и `SAFARI_SIGALGS` отсутствуют завершающие алгоритмы `:ecdsa_sha1:rsa_pkcs1_sha1` (`0x0203:0x0201`), из-за чего в `signature_algorithms` передаётся 9 алгоритмов (как в дефолтном Go `crypto/tls`) вместо 11 браузерных.
+   * В `SAFARI_SIGALGS` добавлены `:ecdsa_sha1:rsa_pkcs1_sha1` (11 алгоритмов), в `Safari` выставлен `SslOptions::NO_TICKET`. В `@072b0b1` из `SAFARI_CIPHERS` сознательно удалены legacy 3DES-шифры (`*DES-CBC3-SHA`, остаётся 14 современных шифров), а из `FIREFOX_SIGALGS` — устаревшие SHA-1 сигнатуры (`ecdsa_sha1:rsa_pkcs1_sha1`, остаётся 9 алгоритмов).
 2. **Требуемое изменение в `anet-common/src/boring_tls.rs`:**
    * Обновить константы шифров и алгоритмов подписи:
      ```rust
@@ -171,7 +170,7 @@ openssl s_client -connect example.com:443 -servername example.com </dev/null 2>/
      }
      ```
 
-### Задача 4.2. Защита `TlsFingerprint::Auto` и `TlsFingerprint::Randomized` от генерации мутантов
+### Задача 4.2. Защита `TlsFingerprint::Auto` и `TlsFingerprint::Randomized` от генерации мутантов *(выполнено)*
 1. **Проблема:**
    * В `TlsFingerprint::resolve_for_os` на Linux, Windows и Android выбор `Firefox` или `Randomized` по умолчанию в `Auto` приводит к тому, что 66% соединений на движке BoringSSL используют неродной для него профиль.
    * В `TlsFingerprint::Randomized` выбор кривых `"X25519:P-384:P-256"` (`29-24-23`), отключение GREASE и подстановка `SAFARI_CIPHERS` на Linux/Windows создают аномальные отпечатки, отсутствующие в белых списках браузеров.
@@ -185,7 +184,7 @@ openssl s_client -connect example.com:443 -servername example.com </dev/null 2>/
       * Использовать только валидный порядок кривых (`"X25519:P-256:P-384"` или `"X25519:P-256:P-384:P-521"` — никогда не ставить `P-384` перед `P-256`).
       * Не выбирать `SAFARI_CIPHERS` на не-Apple платформах (`#[cfg(not(target_vendor = "apple"))]`).
 
-### Задача 4.3. Выравнивание Akamai HTTP/2 Fingerprint и TCP-пула в `AHTTP` (`anet-client-core/src/config.rs`, `ahttp.rs`)
+### Задача 4.3. Выравнивание Akamai HTTP/2 Fingerprint и TCP-пула в `AHTTP` (`anet-client-core/src/config.rs`, `ahttp.rs`) *(выполнено)*
 1. **Проблема:**
    * В `AhttpConfig::default()` (`anet-client-core/src/config.rs:431`) установлено `http2_adaptive_window: true` и `http2_max_header_list_size: Some(16384)`. Из-за этого крейт `h2` отправляет в кадре `SETTINGS` нетипичный для браузера лимит заголовков `16384` и стандартное окно `65535`, выдавая Rust `hyper`/`h2`.
    * Кроме того, `tcp_pool_size: Some(4)` открывает сразу 4 параллельных TLS-соединения к одному `SNI` в одну секунду, тогда как браузеры по RFC 9113 открывают строго 1 HTTP/2 соединение на origin.
@@ -201,7 +200,7 @@ openssl s_client -connect example.com:443 -servername example.com </dev/null 2>/
      ```
    * При активном флаге `?cdn=1` в DSN сохранять возможность занижения окна (`49152`), если это необходимо для прохождения специфичных буферов CDN.
 
-### Задача 4.4. Нативные расширения BoringSSL FFI (`0xfe0d` ECH GREASE, `0x001b` `compress_certificate`, `0x4469` ALPS) и `SessionCache` в `reqwest-boring`
+### Задача 4.4. Нативные расширения BoringSSL FFI (`0xfe0d` ECH GREASE, `0x001b` `compress_certificate`, `0x44cd` ALPS) и `SessionCache` в `reqwest-boring` *(выполнено `@df620a0` / `@072b0b1`)*
 1. **Проблема:**
    * Без FFI-вызовов `boring_sys` в `ClientHello` отсутствуют три ключевых браузерных расширения: `encrypted_client_hello` GREASE (`0xfe0d`), `compress_certificate` (`0x001b`, RFC 8879 — Brotli у Chrome, Zlib у Safari, Zlib+Brotli у Firefox) и `application_settings` / ALPS (`0x4469` для `h2` у Chrome).
    * В `patches/reqwest-boring/src/boring_tls.rs` метод `Config::preconfigured` (используемый при вызове `.tls_built_in_boring_connector`) не инициализирует `SessionCache` (из-за чего при повторных соединениях к тому же хосту не отправляется `pre_shared_key` `0x0029`) и жёстко ставит `verify_hostname: true` даже при `SslVerifyMode::NONE` (ломая `verify_peer = false` и IP-подключения).

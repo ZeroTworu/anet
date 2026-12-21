@@ -194,6 +194,10 @@ pub enum WrtcMessage {
     AstpBatch { data: String },
     #[serde(rename = "video-rx-stall", alias = "anet_video_stall")]
     VideoRxStall { stalled: bool },
+    #[serde(rename = "video-constraints-refresh", alias = "anet_constraints_refresh")]
+    VideoConstraintsRefresh,
+    #[serde(rename = "bwe-report", alias = "anet_bwe_report")]
+    BweReport { estimated_dl_bps: u64 },
     #[serde(rename = "ice-offer", alias = "anet_p2p_offer")]
     P2pOffer { sdp: String, candidates: Vec<String> },
     #[serde(rename = "ice-answer", alias = "anet_p2p_answer")]
@@ -325,7 +329,7 @@ server_idle_room_rotation_secs = 1800
 
 ### 8.2. Развязка жизнеспособности каналов от состояния `Colibri-WS` и защита от «чёрной дыры»
 * **Независимое переоткрытие `Colibri-WS` (read timeout `15 с` + active probe timeout `6 с`):** если управляющий WebSocket к JVB не получает входящих кадров дольше `WRTC_COLIBRI_WS_READ_TIMEOUT_SECS` (`15 с`) либо в течение `WRTC_COLIBRI_WS_PROBE_TIMEOUT_SECS` (`6 с`) после отправки активного зонда (`Ping` / `Astp`) не приходит ни одного `Text`/`Binary`-ответа (при отсутствии активного `DataChannel` или `MediaVideo`), фоновая задача тихо переоткрывает WebSocket напрямую по кэшированному `colibri_ws_ip` (без задержек DNS).
-* **Автоматическое резервирование `MediaVideo` $\leftrightarrow$ `Colibri-WS` и защита от ложных переключений:** при реальном одностороннем застое входящих UDP-видеопакетов на клиенте (`(fwd_state == Some(false) && age >= 1.2 с) || age >= 3 с` после стартового прогрева 6 с и при открытом `Colibri-WS`/`DataChannel`) клиент отправляет `WrtcMessage::VideoRxStall { stalled: true }` по фронту и переводит передачу в `PacketBatcher` (`AstpBatch`), а при возобновлении RTP (`age < 1.5 с`) отправляет `stalled: false` и возвращается в `media_video`. Транзиентные события `ForwardedSources` при свежих входящих RTP-кадрах (`age <= 1.2 с`) не приводят к мгновенному сбросу в `Colibri-WS`, а отправка `ReceiverVideoConstraints` в `handle_wrtc_warmup_tick` ограничена интервалом не чаще одного раза в `5 с` (TTL `dl_stalled` на сервере унифицирован до `8 с`).
+* **Автоматическое резервирование `MediaVideo` $\leftrightarrow$ `Colibri-WS` и защита от HOL/ложных переключений:** при реальном одностороннем застое входящих UDP-видеопакетов на клиенте (`(fwd_state == Some(false) && age >= 1.5 с) || age >= 3 с` после стартового прогрева 6 с и при открытом `Colibri-WS`/`DataChannel`) клиент отправляет `WrtcMessage::VideoRxStall { stalled: true }` по фронту и переводит передачу в `PacketBatcher` (`AstpBatch`), а при возобновлении RTP (`age < 0.8 с`, либо `< 0.3 с` при `fwd_state == Some(false)`) отправляет `stalled: false` и возвращается в `media_video`. Во время `dl_stalled` bulk-резерв в `Colibri-WS` ограничивается `WsFallbackBulkLimiter` (~2 Мбит/с с горизонтом 12 мс), а управляющие кадры из `ws_ctrl_rx` (`video-rx-stall`, `bwe-report`, `ping`) отправляются первыми перед bulk-батчами. Транзиентные события `ForwardedSources` при свежих входящих RTP-кадрах (`age <= 1.2 с`) не приводят к мгновенному сбросу в `Colibri-WS`; при рекомендательном лимите JVB `0 < sender_h < 720` (например `maxHeight: 180`) выполняется не более 2 одноразовых запросов `video-constraints-refresh` без бесконечного 5-секундного цикла и лишних `force_next_keyframe()` (периодический refresh оставлен только для `sender_h == 0`). TTL `dl_stalled` на сервере унифицирован до `8 с`.
 
 ### 8.3. Неразделённый цикл ввода-вывода в `XMPP-WS` поверх `tokio_boring::SslStream`
 * Поток `ws_stream` в `XmppSession` обрабатывается в **единой задаче `io_handle` через `tokio::select!`** без разделения через `ws_stream.split()` (`BiLock`). Это исключает потерю уведомлений (`Waker`) чтения в `tokio_boring::SslStream` при одновременной отправке пингов и приёме входящих станз от сервера Prosody.
@@ -412,8 +416,9 @@ sudo ./contrib/scripts/setup_warp_ktalk.sh
 
 ## 10. Рекомендации по дальнейшему повышению эксплуатационной надёжности
 
-1. **Использование коннектора без `ALPN: http/1.1` в `turns_proxy.rs`:**
-   * При использовании `turns_proxy` на клиентских устройствах в сетях с ограниченным UDP следует устанавливать TLS-соединение к серверам `coturn` без HTTP ALPN (либо с `ALPN: stun.turn` по RFC 7443) и передавать в `spawn_turns_udp_proxy` настройки `TlsClientConfig` из секции `[stealth]`.
+1. **Доработка `turns_proxy.rs` (передача `[stealth]` и опциональный `ALPN: stun.turn`):**
+   * *Уже сделано:* отказ от `ALPN: http/1.1` — `turns_proxy.rs` использует `connect_raw_tls` (`ALPN_KIND_RAW`, без HTTP ALPN).
+   * *Осталось:* передавать в `spawn_turns_udp_proxy` пользовательский `TlsClientConfig` из секции `[stealth]` (сейчас берётся глобальный `get_default_tls_config()`) и при необходимости поддержать `ALPN: stun.turn` по RFC 7443.
 2. **Ленивая инициализация `spawn_turns_udp_proxy`:**
    * Запускать локальный мост `TurnsProxyHandle` только в том случае, если прямой UDP-эшелон (`Tier 0: STUN`) недоступен или явно выбран режим `p2p_direct`.
 3. **Добавление случайного фазового сдвига (джиттера) к сервисным таймерам:**
