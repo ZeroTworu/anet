@@ -205,6 +205,7 @@
 - Ещё на `e621798` (до `61b56f2`) сервер точно так же терял даже `ConnectionStats` и висел по 25 с до `read timeout`.
 - В `11:59:28`–`11:59:35` сервер действительно не получал `e2ee-ping` от `a3b4f769` — они прошли мгновенно сразу после реконнекта в `11:59:36`.
 - Таким образом, `61b56f2` лишь сократил время обнаружения мёртвого сокета с 25 с до 6–7 с (поэтому трафик в `WS` начал «просачиваться» короткими всплесками на каждом переподключении вместо глухого зависания). Ревертить `61b56f2` не стали — код оставлен на `b95e0d3`.
+  *(Уточнение после прогонов на Финляндии, см. §6.6: сама по себе логика `61b56f2` действительно не является первопричиной зависания входящего потока, но связка `61b56f2` + `check_dead_reason()` оказалась реальным багом в `wrtc_mode = "ws"` и снимала гарды `!dc_open_ws`/`!(has_video_flag && is_connected_ws)`.)*
 
 *(Побочный шум в `VIDEO`-логе `PID 2813047`: `12:02:09` DL VP8 stall на `de6fa33a`, `12:02:33–34` серия `srtp ssrc=847777800 ...: duplicated`, `12:02:35` UL VP8 stall `1703ms` на `4b7e1851` — на итоговую стабильность `9.59 / 1.46 Mbps` не повлияло.)*
 
@@ -236,3 +237,45 @@
 - **`VIDEO` (UDP/SRTP)** — оставлять основным режимом: он идёт без TCP-проксирования WARP и на `grubby-sapphire` стабильно держит `~9.6 / 1.5 Mbps` (`RTT ~84 ms`).
 - **Для стабильного `WS` на `grubby-sapphire`** смена WARP endpoint (`:2408` → `:4500`) бесполезна (выходной IP `104.28.219.144` и TCP-терминатор WARP остаются прежними). Нужен обычный L3-туннель/WG/прокси с **не-WARP** IP без промежуточного TCP-проксирования.
 - **Мелочь в скрипте:** добавить запись `PersistentKeepalive = 25` в секцию `[Peer]` файла `/etc/wireguard/wgcf-profile.conf` внутри `setup_warp_ktalk.sh`, чтобы keepalive сохранялся после перезагрузки.
+
+---
+
+### 6.6. Контрольные прогоны на Финляндии (`1938806.xorek.cloud`) и подтверждённая регрессия `61b56f2` + `check_dead_reason()`
+
+**Контекст:** нода `1938806.xorek.cloud`, комната `o4q3s9q9w1mx` (`ycs3y048.ktalk.ru`), JVB `89.169.18.11` (позднее `89.169.18.9`), `wgcf-profile` (`172.16.0.2`), клиент `v0.7.2-594-gb95e0d3`.
+
+#### А. Прогон `auto` (`PID 13542`, `11.log` + начало `22.log`)
+- Воспроизвелась ровно та же картина, что и на `grubby-sapphire`:
+  - `Colibri-WS active probe timed out after 6xxxms` каждые ~7–8 с (`13:46:40`–`13:47:57`, `6170–6847ms`).
+  - `XMPP` (`89.169.16.1`) — `WebSocket read timed out after 40s without incoming frames (half-open connection)` (`13:45:15`, `13:47:35`).
+  - Перед рестартом в `22.log`: `active probe timed out after 6000ms` ровно (`14:17:29`, `14:18:16`).
+- **Вывод:** гипотеза, что проблема уникальна для `grubby-sapphire`, JVB `2-sd2-talk03` (`89.169.16.7`) или комнаты `itfg3mo84ri1`, **опровергнута**.
+
+#### Б. Прогон в принудительном `wrtc_mode = "ws"` (`PID 13760`, `22.log` + лог клиента `7:20PM`)
+1. **Подтверждённый баг в коде (`61b56f2` + `check_dead_reason()`):**
+   - В `anet-common/src/wrtc/peer.rs:2209` при выходе из цикла чтения `Colibri-WS` на 500-мс реконнект выставляется `has_ws_c.store(false, Ordering::SeqCst)`.
+   - `health_watchdog` (`anet-server/src/servers/wrtc.rs:988-996`, `WRTC_WATCHDOG_TICK_SECS = 2`) вызывает `check_dead_reason()` (`peer.rs:3438-3474`). В `wrtc_mode = "ws"` `sctp_dc_alive == false` и `video_media_alive == false`, а проверки на активный реконнект `Colibri-WS` нет — после `watchdog_channel_grace_secs = 12` (`anet-common/src/config.rs:398`) любое кратковременное `has_ws == false` убивает всю комнату.
+   - Таймлайн `22.log`:
+     - `14:19:18`: `active probe timed out after 6328ms` → реконнект `14:19:19` (`ServerHello`, `ServerHello`).
+     - `14:19:26`: `active probe timed out after 6585ms` → `Reconnecting Colibri-WS in 500ms (attempt 1/5)...`.
+     - `14:19:27`: `Watchdog detected dead session (All WRTC channels (Colibri-WS, DataChannel, and MediaVideo ICE) are closed/disconnected)` → сервер шлёт `session-terminate` и выходит из комнаты как `8167eeaa`.
+     - В ту же секунду `14:19:27` `Colibri-WS` **успешно переподключился** (`ServerHello`, `ServerHello`), но сессия уже уничтожена. Ветка `reconnect_attempts > 5` (`peer.rs:2218`) в `wrtc_mode = "ws"` фактически недостижима.
+   - Дополнительно `61b56f2` снял гарды `!dc_open_ws` и `!(has_video_flag && is_connected_ws)` в 6-секундном `probe_age_ms` и начал безусловно ставить `ws_probe_c` по `ws_ping_interval` (10 с). Из-за этого даже в `auto`/`VIDEO` (`PID 13542`, `14:17:29`, `14:18:16`) ровно через `6000ms` тишины по WS запускается реконнект.
+
+2. **Что принудительный `wrtc_mode = "ws"` исключил:**
+   - При `use_sctp_dc=false` и `has_video_flag=false` (без `Twcc`, `SourceVideoTypeMessage` и `ReceiverVideoConstraints` / `assumedBandwidthBps`) входящий поток всё равно замерзал дважды за 14 с (`14:19:12 -> 14:19:18` `6328ms`, `14:19:19 -> 14:19:26` `6585ms`).
+   - Отчёт клиента (`14:19:27`, длительность `14.8s`): `Tx: 88.33 KiB in 712 packets (last packet sent 0.388s ago)`, `Rx: 4.65 KiB in 49 packets (last packet received 7.164s ago)` — после ~`14:19:20` от сервера не пришло ни байта.
+
+3. **Что НЕ объясняется правками в `peer.rs` / `61b56f2`:**
+   - **`XMPP`** (`89.169.16.1`, отдельный `anet-common/src/wrtc/xmpp.rs`, не менялся с `62b7f64`):
+     - `14:19:06`: `WebSocket read timed out after 40s without incoming frames (half-open connection)` — причина discovery-таймаута клиента `b6b2508f`.
+     - `14:20:09`: повторный `40s half-open` — задержал `session-initiate` (`fbmu53kl1gfaf`) до `14:20:10` и вызвал discovery-таймауты у `f20af6ed` и `474e3db3` (в `14:21:04` Jicofo закрыл простаивающую сессию с `expired: Idle session timeout`).
+   - **`IMAP`** (`imap.mail.ru:993`, `14:19:44`): `Timeout reading line from IMAP socket: deadline has elapsed`.
+   - Заморозка `Colibri-WS` воспроизводилась и до `61b56f2` (на NL `e621798`, `25s read timeout`), а в `ktalk_ss.log` ядро Linux видело `0 B` входящих после WS `Ping`, ACK-нутого WARP за `7 ms`.
+
+#### В. Уточнённый план действий
+1. **Код (обязательный фикс регрессии):**
+   - Не давать `check_dead_reason()` убивать комнату, пока идёт активный реконнект `Colibri-WS` (grace-флаг `ws_reconnecting` или учёт `reconnect_attempts` до исчерпания попыток).
+   - В `61b56f2` вернуть гарды `!dc_open_ws` / `!(has_video_flag && is_connected_ws)` (либо ослабить/откатить агрессивный 6-секундный активный пробинг).
+2. **Инфраструктура (проверка первопричины заморозки `Rx` и `XMPP`):**
+   - Один контрольный прогон на ноде с прямым маршрутом без `wgcf-profile`: фикс watchdog уберёт самострел на 500-мс реконнекте, но 40-секундные half-open на `XMPP` и зависание `Rx` на `Colibri-WS` он не вылечит.
