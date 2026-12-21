@@ -164,6 +164,8 @@ pub const WRTC_SDP_RENEGOTIATE_TIMEOUT_SECS: u64 = 5;
 pub const WRTC_COLIBRI_WS_READ_TIMEOUT_SECS: u64 = 15;
 /// Таймаут ожидания входящего ответа/трафика по Colibri WebSocket после отправки активного зонда (Ping / ASTP / AstpBatch).
 pub const WRTC_COLIBRI_WS_PROBE_TIMEOUT_SECS: u64 = 6;
+/// Льготное окно (в секундах), в течение которого `check_dead_reason()` не рвёт сессию во время активного реконнекта Colibri-WS.
+pub const WRTC_COLIBRI_WS_RECONNECT_GRACE_SECS: u64 = 15;
 /// Задержка до отправки проверочного WebSocket Ping при тишине после активного зонда (в миллисекундах).
 pub const WRTC_COLIBRI_WS_PROBE_PING_DELAY_MS: u64 = 2_000;
 /// Интервал keepalive WebSocket Ping в фоновом соединении Colibri-WS (в секундах).

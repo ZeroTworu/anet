@@ -4,6 +4,7 @@ use crate::consts::{
     WRTC_COLIBRI_CHANNEL_CAPACITY, WRTC_COLIBRI_WS_DRAIN_MAX_FRAMES,
     WRTC_COLIBRI_WS_PING_INTERVAL_SECS, WRTC_COLIBRI_WS_PROBE_CHECK_INTERVAL_SECS,
     WRTC_COLIBRI_WS_PROBE_PING_DELAY_MS, WRTC_COLIBRI_WS_PROBE_TIMEOUT_SECS,
+    WRTC_COLIBRI_WS_RECONNECT_GRACE_SECS,
     WRTC_COLIBRI_WS_TCP_KEEPALIVE_INTERVAL_SECS,
     WRTC_COLIBRI_WS_TCP_KEEPALIVE_TIME_SECS, WRTC_CONSTRAINTS_RETRY_ATTEMPTS,
     WRTC_CONSTRAINTS_RETRY_INTERVAL_MS, WRTC_DC_SEND_MAX_RETRIES, WRTC_DC_SEND_RETRY_DELAY_MS,
@@ -1585,6 +1586,7 @@ pub struct WrtcPeer {
     pub ws_fallback_to_sctp: bool,
     pub dc_is_open: Arc<AtomicBool>,
     pub has_ws: Arc<AtomicBool>,
+    pub ws_reconnect_since_ms: Arc<AtomicU64>,
     pub p2p_alive: Arc<AtomicBool>,
     pub is_connected: Arc<AtomicBool>,
     pub is_failed: Arc<AtomicBool>,
@@ -1691,6 +1693,7 @@ impl WrtcPeer {
         let (ws_bulk_tx, mut ws_bulk_rx) =
             mpsc::channel::<String>(WRTC_WS_BULK_CHANNEL_CAPACITY);
         let has_ws = Arc::new(AtomicBool::new(false));
+        let ws_reconnect_since_ms = Arc::new(AtomicU64::new(0));
         let p2p_alive = Arc::new(AtomicBool::new(false));
         let ws_open_notify = Arc::new(Notify::new());
         let ws_last_inbound_ms = Arc::new(AtomicU64::new(0));
@@ -1715,6 +1718,7 @@ impl WrtcPeer {
                 let has_xmpp_fallback = xmpp_opt.is_some();
                 let in_tx_ws = incoming_tx.clone();
                 let has_ws_c = has_ws.clone();
+                let ws_reconnect_since_c = ws_reconnect_since_ms.clone();
                 let ws_open_notify_c = ws_open_notify.clone();
                 let ws_last_inbound_c = ws_last_inbound_ms.clone();
                 let ws_probe_c = ws_ping_probe_ms.clone();
@@ -1737,12 +1741,14 @@ impl WrtcPeer {
                     let mut reconnect_attempts = 0u32;
                     loop {
                         if is_failed_ws.load(Ordering::SeqCst) {
+                            ws_reconnect_since_c.store(0, Ordering::SeqCst);
                             break;
                         }
                         let mut req = match ws_profile.build_ws_request(&ws_url_c, ws_origin.as_deref()) {
                             Ok(r) => r,
                             Err(e) => {
                                 warn!("[WRTC WS] Failed to build Colibri-WS request: {e}");
+                                ws_reconnect_since_c.store(0, Ordering::SeqCst);
                                 if !dc_open_ws.load(Ordering::SeqCst)
                                     && !(has_video_flag && is_connected_ws.load(Ordering::SeqCst))
                                     && !has_xmpp_fallback
@@ -1894,7 +1900,10 @@ impl WrtcPeer {
                                 Ordering::Relaxed,
                             );
                             ws_probe_c.store(0, Ordering::SeqCst);
+                            // Сначала публикуем has_ws=true, затем сбрасываем ws_reconnect_since_c,
+                            // чтобы check_dead_reason() не увидел зазор has_ws==false && grace==0.
                             has_ws_c.store(true, Ordering::SeqCst);
+                            ws_reconnect_since_c.store(0, Ordering::SeqCst);
                             ws_open_notify_c.notify_waiters();
                             info!(
                                 "[WRTC WS] Parallel Colibri-WS fallback connected (remote_ip: {:?})",
@@ -2170,7 +2179,11 @@ impl WrtcPeer {
                                             let now_ms = (ws_start_instant.elapsed().as_millis() as u64).max(1);
                                             let probe_age_ms = now_ms.saturating_sub(probe_ms);
                                             let probe_timeout_ms = WRTC_COLIBRI_WS_PROBE_TIMEOUT_SECS * 1000;
-                                            if probe_age_ms >= probe_timeout_ms {
+                                            if probe_age_ms >= probe_timeout_ms
+                                                && !dc_open_ws.load(Ordering::Relaxed)
+                                                && !(has_video_flag
+                                                    && is_connected_ws.load(Ordering::Relaxed))
+                                            {
                                                 warn!(
                                                     "[WRTC WS] Colibri-WS active probe timed out after {}ms without peer response; reconnecting background socket...",
                                                     probe_age_ms
@@ -2206,8 +2219,22 @@ impl WrtcPeer {
                                 }
                             }
 
+                            let permanent_exit = channel_closed || is_failed_ws.load(Ordering::SeqCst);
+                            if !permanent_exit {
+                                // Выставляем метку реконнекта ДО has_ws=false (оба SeqCst),
+                                // чтобы check_dead_reason() дал шанс 500-мс переподключению.
+                                let now_ms = (ws_start_instant.elapsed().as_millis() as u64).max(1);
+                                let _ = ws_reconnect_since_c.compare_exchange(
+                                    0,
+                                    now_ms,
+                                    Ordering::SeqCst,
+                                    Ordering::SeqCst,
+                                );
+                            } else {
+                                ws_reconnect_since_c.store(0, Ordering::SeqCst);
+                            }
                             has_ws_c.store(false, Ordering::SeqCst);
-                            if channel_closed || is_failed_ws.load(Ordering::SeqCst) {
+                            if permanent_exit {
                                 break;
                             }
                         } else {
@@ -2215,10 +2242,12 @@ impl WrtcPeer {
                         }
 
                         if is_failed_ws.load(Ordering::SeqCst) {
+                            ws_reconnect_since_c.store(0, Ordering::SeqCst);
                             break;
                         }
                         reconnect_attempts += 1;
                         if reconnect_attempts > 5 {
+                            ws_reconnect_since_c.store(0, Ordering::SeqCst);
                             if !dc_open_ws.load(Ordering::SeqCst)
                                 && !(has_video_flag && is_connected_ws.load(Ordering::SeqCst))
                                 && !has_xmpp_fallback
@@ -3393,6 +3422,7 @@ impl WrtcPeer {
             ws_fallback_to_sctp,
             dc_is_open,
             has_ws,
+            ws_reconnect_since_ms,
             p2p_alive,
             is_connected,
             is_failed,
@@ -3445,9 +3475,20 @@ impl WrtcPeer {
         {
             return None;
         }
-        // Если активен TCP/TLS канал Colibri-WS (has_ws == true), проседание или блокировка
-        // UDP ICE (например, при активных Белых Списках оператора) НЕ должны рвать живую сессию!
-        if !self.has_ws.load(Ordering::SeqCst) {
+        // Читаем has_ws ДО ws_reconnect_since_ms (оба SeqCst): если Colibri-WS в окне
+        // фонового переподключения, не рвём всю MUC/Jingle-сессию на транзиентном разрыве.
+        let ws_open = self.has_ws.load(Ordering::SeqCst);
+        let ws_reconnecting = if ws_open {
+            false
+        } else {
+            let since_ms = self.ws_reconnect_since_ms.load(Ordering::SeqCst);
+            since_ms > 0
+                && (self.start_instant.elapsed().as_millis() as u64).saturating_sub(since_ms)
+                    < WRTC_COLIBRI_WS_RECONNECT_GRACE_SECS * 1000
+        };
+        // Если активен TCP/TLS канал Colibri-WS (has_ws == true) или идёт его реконнект,
+        // проседание/блокировка UDP ICE (например, Белые Списки) НЕ должны рвать живую сессию!
+        if !ws_open && !ws_reconnecting {
             let disc_ms = self.disconnected_at_ms.load(Ordering::SeqCst);
             if disc_ms > 0 {
                 let now_ms = self.start_instant.elapsed().as_millis() as u64;
@@ -3462,7 +3503,8 @@ impl WrtcPeer {
         let sctp_dc_alive =
             self.dc_is_open.load(Ordering::SeqCst) && self.is_connected.load(Ordering::SeqCst);
         if self.start_instant.elapsed() > Duration::from_secs(self.watchdog_channel_grace_secs)
-            && !self.has_ws.load(Ordering::SeqCst)
+            && !ws_open
+            && !ws_reconnecting
             && !sctp_dc_alive
             && !video_media_alive
         {
@@ -4042,6 +4084,7 @@ impl WrtcPeer {
     pub async fn close(&self) -> AnyhowResult<()> {
         self.is_failed.store(true, Ordering::SeqCst);
         self.is_connected.store(false, Ordering::SeqCst);
+        self.ws_reconnect_since_ms.store(0, Ordering::SeqCst);
         self.has_ws.store(false, Ordering::SeqCst);
         if let Ok(mut tasks) = self.bg_tasks.lock() {
             for handle in tasks.drain(..) {
@@ -4062,6 +4105,7 @@ impl Drop for WrtcPeer {
     fn drop(&mut self) {
         self.is_failed.store(true, Ordering::SeqCst);
         self.is_connected.store(false, Ordering::SeqCst);
+        self.ws_reconnect_since_ms.store(0, Ordering::SeqCst);
         self.has_ws.store(false, Ordering::SeqCst);
         if let Ok(mut tasks) = self.bg_tasks.lock() {
             for handle in tasks.drain(..) {
