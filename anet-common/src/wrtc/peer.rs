@@ -3,7 +3,8 @@ use crate::consts::{
     TAG_UNTAGGED, VP8_ASTP_PREFIX_LEN, VP8_KEYFRAME_1080P_HEADER,
     WRTC_COLIBRI_CHANNEL_CAPACITY, WRTC_COLIBRI_WS_DRAIN_MAX_FRAMES,
     WRTC_COLIBRI_WS_PING_INTERVAL_SECS, WRTC_COLIBRI_WS_PROBE_CHECK_INTERVAL_SECS,
-    WRTC_COLIBRI_WS_PROBE_TIMEOUT_SECS, WRTC_COLIBRI_WS_TCP_KEEPALIVE_INTERVAL_SECS,
+    WRTC_COLIBRI_WS_PROBE_PING_DELAY_MS, WRTC_COLIBRI_WS_PROBE_TIMEOUT_SECS,
+    WRTC_COLIBRI_WS_TCP_KEEPALIVE_INTERVAL_SECS,
     WRTC_COLIBRI_WS_TCP_KEEPALIVE_TIME_SECS, WRTC_CONSTRAINTS_RETRY_ATTEMPTS,
     WRTC_CONSTRAINTS_RETRY_INTERVAL_MS, WRTC_DC_SEND_MAX_RETRIES, WRTC_DC_SEND_RETRY_DELAY_MS,
     WRTC_DEFAULT_MAX_VIDEO_HEIGHT, WRTC_ICE_GATHER_POLL_ATTEMPTS,
@@ -72,7 +73,8 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, Mutex, Notify};
 use tokio::task::AbortHandle;
 use tokio::time::{
-    interval, sleep, sleep_until, timeout, Instant as TokioInstant, MissedTickBehavior,
+    interval, interval_at, sleep, sleep_until, timeout, Instant as TokioInstant,
+    MissedTickBehavior,
 };
 use tokio_tungstenite::{client_async_with_config, tungstenite::Message as WsMessage};
 use webrtc::data_channel::{DataChannel, DataChannelEvent, RTCDataChannelInit};
@@ -1953,15 +1955,16 @@ impl WrtcPeer {
                             // Без `biased;`: честный round-robin между чтением и записью исключает голодание
                             // исходящих TCP ACK (`ws_bulk_rx`) при плотном входящем потоке (`iperf3 -R`).
                             let write_timeout_dur = Duration::from_secs(ws_write_timeout);
-                            let mut ws_ping_interval = interval(Duration::from_secs(
-                                WRTC_COLIBRI_WS_PING_INTERVAL_SECS,
-                            ));
+                            let ping_period = Duration::from_secs(WRTC_COLIBRI_WS_PING_INTERVAL_SECS);
+                            let mut ws_ping_interval =
+                                interval_at(TokioInstant::now() + ping_period, ping_period);
                             ws_ping_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
                             let mut probe_check_interval = interval(Duration::from_secs(
                                 WRTC_COLIBRI_WS_PROBE_CHECK_INTERVAL_SECS,
                             ));
                             probe_check_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
                             let mut last_inbound_at = TokioInstant::now();
+                            let mut ws_ping_sent_for_probe = false;
                             let mut channel_closed = false;
                             loop {
                                 tokio::select! {
@@ -1974,6 +1977,7 @@ impl WrtcPeer {
                                                     Ordering::Relaxed,
                                                 );
                                                 ws_probe_c.store(0, Ordering::SeqCst);
+                                                ws_ping_sent_for_probe = false;
                                                 if let Ok(c_msg) = serde_json::from_str::<ColibriMessage>(&text) {
                                                     if c_msg.colibri_class == ColibriClass::EndpointMessage {
                                                         if let Some(ref sender) = c_msg.from {
@@ -1998,6 +2002,7 @@ impl WrtcPeer {
                                                     Ordering::Relaxed,
                                                 );
                                                 ws_probe_c.store(0, Ordering::SeqCst);
+                                                ws_ping_sent_for_probe = false;
                                                 if let Ok(c_msg) = serde_json::from_slice::<ColibriMessage>(&bin) {
                                                     if c_msg.colibri_class == ColibriClass::EndpointMessage {
                                                         if let Some(ref sender) = c_msg.from {
@@ -2021,6 +2026,8 @@ impl WrtcPeer {
                                                     (ws_start_instant.elapsed().as_millis() as u64).max(1),
                                                     Ordering::Relaxed,
                                                 );
+                                                ws_probe_c.store(0, Ordering::SeqCst);
+                                                ws_ping_sent_for_probe = false;
                                                 let pong_res = timeout(
                                                     write_timeout_dur,
                                                     ws_stream.send(WsMessage::Pong(data)),
@@ -2037,6 +2044,8 @@ impl WrtcPeer {
                                                     (ws_start_instant.elapsed().as_millis() as u64).max(1),
                                                     Ordering::Relaxed,
                                                 );
+                                                ws_probe_c.store(0, Ordering::SeqCst);
+                                                ws_ping_sent_for_probe = false;
                                             }
                                             Some(Ok(WsMessage::Close(frame))) => {
                                                 warn!("[WRTC WS] Colibri-WS closed by JVB: {frame:?}");
@@ -2103,6 +2112,7 @@ impl WrtcPeer {
                                                 ws_stream
                                                     .feed(WsMessage::Text(json_text.into()))
                                                     .await?;
+                                                let mut drained_bulk = 0usize;
                                                 for _ in 0..WRTC_COLIBRI_WS_DRAIN_MAX_FRAMES {
                                                     if !ws_ctrl_rx.is_empty() {
                                                         break;
@@ -2114,17 +2124,25 @@ impl WrtcPeer {
                                                                     more_text.into(),
                                                                 ))
                                                                 .await?;
+                                                            drained_bulk += 1;
                                                         }
                                                         Err(_) => break,
                                                     }
                                                 }
-                                                ws_stream.flush().await
+                                                ws_stream.flush().await.map(|()| drained_bulk)
                                             },
                                         )
                                         .await;
-                                        if send_res.map_or(true, |r| r.is_err()) {
-                                            warn!("[WRTC WS] Colibri-WS bulk write failed or timed out");
-                                            break;
+                                        match send_res {
+                                            Ok(Ok(drained_bulk)) => {
+                                                if drained_bulk >= WRTC_COLIBRI_WS_DRAIN_MAX_FRAMES {
+                                                    tokio::task::yield_now().await;
+                                                }
+                                            }
+                                            _ => {
+                                                warn!("[WRTC WS] Colibri-WS bulk write failed or timed out");
+                                                break;
+                                            }
                                         }
                                     }
                                     _ = ws_ping_interval.tick() => {
@@ -2137,22 +2155,44 @@ impl WrtcPeer {
                                             warn!("[WRTC WS] Colibri-WS keepalive ping failed or timed out");
                                             break;
                                         }
+                                        let now_ms = (ws_start_instant.elapsed().as_millis() as u64).max(1);
+                                        let _ = ws_probe_c.compare_exchange(
+                                            0,
+                                            now_ms,
+                                            Ordering::SeqCst,
+                                            Ordering::SeqCst,
+                                        );
+                                        ws_ping_sent_for_probe = true;
                                     }
                                     _ = probe_check_interval.tick() => {
                                         let probe_ms = ws_probe_c.load(Ordering::Relaxed);
                                         if probe_ms > 0 {
-                                            let now_ms = ws_start_instant.elapsed().as_millis() as u64;
+                                            let now_ms = (ws_start_instant.elapsed().as_millis() as u64).max(1);
+                                            let probe_age_ms = now_ms.saturating_sub(probe_ms);
                                             let probe_timeout_ms = WRTC_COLIBRI_WS_PROBE_TIMEOUT_SECS * 1000;
-                                            if now_ms.saturating_sub(probe_ms) >= probe_timeout_ms
-                                                && !dc_open_ws.load(Ordering::Relaxed)
-                                                && !(has_video_flag && is_connected_ws.load(Ordering::Relaxed))
-                                            {
+                                            if probe_age_ms >= probe_timeout_ms {
                                                 warn!(
                                                     "[WRTC WS] Colibri-WS active probe timed out after {}ms without peer response; reconnecting background socket...",
-                                                    now_ms.saturating_sub(probe_ms)
+                                                    probe_age_ms
                                                 );
                                                 ws_probe_c.store(0, Ordering::SeqCst);
+                                                ws_ping_sent_for_probe = false;
                                                 break;
+                                            } else if !ws_ping_sent_for_probe
+                                                && probe_age_ms >= WRTC_COLIBRI_WS_PROBE_PING_DELAY_MS
+                                                && last_inbound_at.elapsed()
+                                                    >= Duration::from_millis(WRTC_COLIBRI_WS_PROBE_PING_DELAY_MS)
+                                            {
+                                                ws_ping_sent_for_probe = true;
+                                                let ping_res = timeout(
+                                                    write_timeout_dur,
+                                                    ws_stream.send(WsMessage::Ping(Vec::new().into())),
+                                                )
+                                                .await;
+                                                if ping_res.map_or(true, |r| r.is_err()) {
+                                                    warn!("[WRTC WS] Colibri-WS active probe ping failed or timed out");
+                                                    break;
+                                                }
                                             }
                                         }
                                     }
@@ -2828,7 +2868,7 @@ impl WrtcPeer {
                                         let is_batch = matches!(msg.msg_payload, WrtcMessage::AstpBatch { .. });
                                         let is_astp = matches!(msg.msg_payload, WrtcMessage::Astp { .. });
                                         let is_keepalive = matches!(msg.msg_payload, WrtcMessage::Ping | WrtcMessage::Pong);
-                                        let is_probe = matches!(msg.msg_payload, WrtcMessage::Ping | WrtcMessage::Astp { .. });
+                                        let is_probe = matches!(msg.msg_payload, WrtcMessage::Ping | WrtcMessage::Astp { .. } | WrtcMessage::AstpBatch { .. });
                                         let is_discovery = matches!(
                                             msg.msg_payload,
                                             WrtcMessage::Discover { .. } | WrtcMessage::Beacon { .. }
@@ -2860,7 +2900,7 @@ impl WrtcPeer {
                                         let is_batch = matches!(msg.msg_payload, WrtcMessage::AstpBatch { .. });
                                         let is_astp = matches!(msg.msg_payload, WrtcMessage::Astp { .. });
                                         let is_keepalive = matches!(msg.msg_payload, WrtcMessage::Ping | WrtcMessage::Pong);
-                                        let is_probe = matches!(msg.msg_payload, WrtcMessage::Ping | WrtcMessage::Astp { .. });
+                                        let is_probe = matches!(msg.msg_payload, WrtcMessage::Ping | WrtcMessage::Astp { .. } | WrtcMessage::AstpBatch { .. });
                                         let is_discovery = matches!(
                                             msg.msg_payload,
                                             WrtcMessage::Discover { .. } | WrtcMessage::Beacon { .. }

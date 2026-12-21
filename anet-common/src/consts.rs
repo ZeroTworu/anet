@@ -162,14 +162,16 @@ pub const WRTC_SDP_RENEGOTIATE_TIMEOUT_SECS: u64 = 5;
 
 /// Таймаут чтения входящих кадров из канала Colibri WebSocket до его фонового переподключения (в секундах).
 pub const WRTC_COLIBRI_WS_READ_TIMEOUT_SECS: u64 = 15;
-/// Таймаут ожидания входящего ответа/трафика по Colibri WebSocket после отправки активного зонда (Ping / ASTP).
+/// Таймаут ожидания входящего ответа/трафика по Colibri WebSocket после отправки активного зонда (Ping / ASTP / AstpBatch).
 pub const WRTC_COLIBRI_WS_PROBE_TIMEOUT_SECS: u64 = 6;
+/// Задержка до отправки проверочного WebSocket Ping при тишине после активного зонда (в миллисекундах).
+pub const WRTC_COLIBRI_WS_PROBE_PING_DELAY_MS: u64 = 2_000;
 /// Интервал keepalive WebSocket Ping в фоновом соединении Colibri-WS (в секундах).
 pub const WRTC_COLIBRI_WS_PING_INTERVAL_SECS: u64 = 10;
 /// Период проверки таймаута активного зонда в фоновом соединении Colibri-WS (в секундах).
 pub const WRTC_COLIBRI_WS_PROBE_CHECK_INTERVAL_SECS: u64 = 1;
-/// Максимум дополнительных кадров, объединяемых в один `flush()` цикла записи Colibri-WS (1 + 15 = 16 кадров).
-pub const WRTC_COLIBRI_WS_DRAIN_MAX_FRAMES: usize = 15;
+/// Максимум дополнительных кадров, объединяемых в один `flush()` цикла записи Colibri-WS (1 + 3 = 4 кадров).
+pub const WRTC_COLIBRI_WS_DRAIN_MAX_FRAMES: usize = 3;
 /// Параметры TCP Keepalive сокета Colibri-WS (в секундах).
 pub const WRTC_COLIBRI_WS_TCP_KEEPALIVE_TIME_SECS: u64 = 10;
 pub const WRTC_COLIBRI_WS_TCP_KEEPALIVE_INTERVAL_SECS: u64 = 5;
