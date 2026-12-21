@@ -1,6 +1,6 @@
 # Архитектура и спецификация транспорта `wrtc` (WebRTC over Ktalk / Jitsi SFU)
 
-> Актуально на `@e40b0a3`
+> Актуально на `@61b56f2`
 
 ---
 
@@ -328,7 +328,7 @@ server_idle_room_rotation_secs = 1800
 * Каждая новая попытка `TcpStream::connect` выделяет в ОС новый эфемерный порт источника (`src_port`), мгновенно переводя поток на соседний рабочий линк балансировщика.
 
 ### 8.2. Развязка жизнеспособности каналов от состояния `Colibri-WS` и защита от «чёрной дыры»
-* **Независимое переоткрытие `Colibri-WS` (read timeout `15 с` + active probe timeout `6 с`):** если управляющий WebSocket к JVB не получает входящих кадров дольше `WRTC_COLIBRI_WS_READ_TIMEOUT_SECS` (`15 с`) либо в течение `WRTC_COLIBRI_WS_PROBE_TIMEOUT_SECS` (`6 с`) после отправки активного зонда (`Ping` / `Astp`) не приходит ни одного `Text`/`Binary`-ответа (при отсутствии активного `DataChannel` или `MediaVideo`), фоновая задача тихо переоткрывает WebSocket напрямую по кэшированному `colibri_ws_ip` (без задержек DNS).
+* **Независимое переоткрытие `Colibri-WS` (read timeout `15 с` + active probe timeout `6 с`):** если управляющий WebSocket к JVB не получает входящих кадров дольше `WRTC_COLIBRI_WS_READ_TIMEOUT_SECS` (`15 с`) либо в течение `WRTC_COLIBRI_WS_PROBE_TIMEOUT_SECS` (`6 с`) после отправки активного зонда (`Ping` / `Astp` / `AstpBatch` или keepalive `WS Ping`) не приходит ни одного входящего кадра (`Text`/`Binary`/`Ping`/`Pong`), фоновая задача тихо переоткрывает WebSocket напрямую по кэшированному `colibri_ws_ip` (с откатом к DNS и `tcp_port_hop_attempts`), не затрагивая активные `DataChannel`/`MediaVideo`. При тишине в течение `WRTC_COLIBRI_WS_PROBE_PING_DELAY_MS` (`2 с`) после зонда отправляется проверочный `WsMessage::Ping`, чтобы односторонний трафик на живом JVB не вызывал ложных переподключений. Запись bulk-кадров в `Colibri-WS` ограничена пачкой `1 + WRTC_COLIBRI_WS_DRAIN_MAX_FRAMES` (`4` фрейма) за один `flush()` с `yield_now()` после полной выборки.
 * **Автоматическое резервирование `MediaVideo` $\leftrightarrow$ `Colibri-WS` и защита от HOL/ложных переключений:** при реальном одностороннем застое входящих UDP-видеопакетов на клиенте (`(fwd_state == Some(false) && age >= 1.5 с) || age >= 3 с` после стартового прогрева 6 с и при открытом `Colibri-WS`/`DataChannel`) клиент отправляет `WrtcMessage::VideoRxStall { stalled: true }` по фронту и переводит передачу в `PacketBatcher` (`AstpBatch`), а при возобновлении RTP (`age < 0.8 с`, либо `< 0.3 с` при `fwd_state == Some(false)`) отправляет `stalled: false` и возвращается в `media_video`. Во время `dl_stalled` bulk-резерв в `Colibri-WS` ограничивается `WsFallbackBulkLimiter` (~2 Мбит/с с горизонтом 12 мс), а управляющие кадры из `ws_ctrl_rx` (`video-rx-stall`, `bwe-report`, `ping`) отправляются первыми перед bulk-батчами. Транзиентные события `ForwardedSources` при свежих входящих RTP-кадрах (`age <= 1.2 с`) не приводят к мгновенному сбросу в `Colibri-WS`; при рекомендательном лимите JVB `0 < sender_h < 720` (например `maxHeight: 180`) выполняется не более 2 одноразовых запросов `video-constraints-refresh` без бесконечного 5-секундного цикла и лишних `force_next_keyframe()` (периодический refresh оставлен только для `sender_h == 0`). TTL `dl_stalled` на сервере унифицирован до `8 с`.
 
 ### 8.3. Неразделённый цикл ввода-вывода в `XMPP-WS` поверх `tokio_boring::SslStream`
