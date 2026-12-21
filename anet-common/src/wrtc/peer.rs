@@ -40,7 +40,7 @@ use rand::random;
 use rtc::interceptor::{Registry, Slot, TwccReceiverBuilder};
 use rtc::media_stream::MediaStreamTrack;
 use rtc::peer_connection::configuration::interceptor_registry::{
-    configure_nack, configure_rtcp_reports, configure_twcc_sender_only, register_default_interceptors,
+    configure_rtcp_reports, configure_twcc_sender_only, register_default_interceptors,
 };
 use rtc::peer_connection::configuration::media_engine::{MediaEngine, MIME_TYPE_OPUS, MIME_TYPE_VP8};
 use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
@@ -533,11 +533,10 @@ fn build_video_rtcp_feedback(bwe_mode: WrtcBweMode) -> Vec<RTCPFeedback> {
     if bwe_mode == WrtcBweMode::Off {
         return Vec::new();
     }
+    // Без полноценного RFC 4588 RTX (rtx_ssrc + деинкапсуляции OSN в on_track)
+    // generic `nack` вызывает повторную отправку пакетов с исходным SRTP index
+    // и спам `srtp ...: duplicated` (3–7× на пакет). Оставляем только PLI/FIR + BWE.
     let mut fb = vec![
-        RTCPFeedback {
-            typ: "nack".to_owned(),
-            parameter: String::new(),
-        },
         RTCPFeedback {
             typ: "nack".to_owned(),
             parameter: "pli".to_owned(),
@@ -2426,13 +2425,11 @@ impl WrtcPeer {
                 // - Twcc: RTCP SR/RR + двусторонний TWCC (TwccSender + TwccReceiver с интервалом 20 мс).
                 let registry = match effective_bwe_mode {
                     WrtcBweMode::Off => Registry::new(),
-                    WrtcBweMode::RtcpOnly => {
-                        let registry = configure_rtcp_reports(Registry::new());
-                        configure_nack(registry, &mut media_engine)
-                    }
+                    WrtcBweMode::RtcpOnly => configure_rtcp_reports(Registry::new()),
                     WrtcBweMode::Twcc => {
+                        // Не включаем configure_nack без RFC 4588 RTX (отправка с rtx_ssrc + OSN unwrap),
+                        // иначе при джиттере JVB/rtc переотправляют исходный SRTP index (дубли 3–7×).
                         let registry = configure_rtcp_reports(Registry::new());
-                        let registry = configure_nack(registry, &mut media_engine);
                         configure_twcc_sender_only(registry, &mut media_engine)?.with(
                             Slot::TwccReceiver,
                             TwccReceiverBuilder::new()

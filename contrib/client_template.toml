@@ -485,9 +485,9 @@ pacing_horizon_ns = 1500000
 
 # Глобальная политика RTCP / BWE для WebRTC по умолчанию (переопределяется полем `wrtc_bwe` в [[servers]]
 # или параметром `?bwe=...` в DSN):
-#   - "twcc"      — (по умолчанию) полное двустороннее согласование transport-cc (TWCC, 20 мс) и RTCP SR/RR с типом
-#                   потока `desktop`; удерживает BWE JVB открытым и исключает 5-секундные стопы.
-#   - "rtcp_only" — стандартные RTCP SR/RR-отчёты без transport-cc (TWCC) для совместимости.
+#   - "twcc"      — (по умолчанию и строго для Контур.Толк JVB) двусторонний transport-cc (TWCC, 20 мс) + RTCP SR/RR
+#                   с типом потока `desktop` (без generic NACK до полной поддержки RFC 4588 RTX, чтобы исключить SRTP-дубли).
+#   - "rtcp_only" — устаревший режим без transport-cc (на Контур.Толк JVB без goog-remb вызывает просадку в 30 kbps).
 #   - "off"       — полностью без TWCC и RTCP-интерсепторов (диагностический режим).
 # Поддерживаемые режимы транспорта `wrtc_mode` (задаются в [[servers]]):
 #   - "media_video"     — скоростной видеопоток VP8 (DTLS-SRTP / UDP) через медиасервер JVB.
@@ -498,9 +498,9 @@ pacing_horizon_ns = 1500000
 #   - "auto"            — автоматический выбор активного канала (видеопоток, DataChannel или Colibri-WS).
 bwe_mode = "twcc"
 
-# Переопределение assumedBandwidthBps в ReceiverVideoConstraints (бит/с).
+# Явное assumedBandwidthBps в ReceiverVideoConstraints (бит/с), выровненное с сервером.
 # По умолчанию 100000000 (100 Мбит/с) для активного MediaVideo; задайте 0, чтобы отключить отправку поля.
-# video_assumed_bandwidth_bps = 100000000
+video_assumed_bandwidth_bps = 100000000
 
 # --- Сторожевые таймеры (watchdog) контроля целостности WebRTC и внутритуннельного тракта (в секундах) ---
 

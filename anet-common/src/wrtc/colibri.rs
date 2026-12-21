@@ -713,18 +713,28 @@ impl AdaptiveVideoPacer {
         }
 
         if entered_stall || new_tx_err {
-            // Реальный stall или ошибка отправки: запоминаем потолок срыва (~83% от текущей скорости),
-            // чтобы после восстановления не биться каждые 10 секунд в повторный 5-секундный бан JVB.
+            // Реальный stall или ошибка отправки: фиксируем мягкий потолок срыва без монотонного
+            // защёлкивания вниз до 2 Мбит/с на серии транзиентных `ForwardedSources: []` от JVB.
             let pre_ns = self.current_ns_per_byte;
-            let candidate_ceil = pre_ns
-                .saturating_mul(120)
-                .saturating_div(100)
-                .max(pre_ns.saturating_add(40))
-                .min(self.max_ns_per_byte);
-            self.stall_ceiling_ns = Some(
-                self.stall_ceiling_ns
-                    .map_or(candidate_ceil, |prev_ceil| prev_ceil.max(candidate_ceil)),
-            );
+            let ceil_cap = if new_tx_err {
+                self.max_ns_per_byte
+            } else {
+                self.bwe_only_max_ns
+            };
+            let candidate_ceil = match self.stall_ceiling_ns {
+                // Повторный stall без ошибки сокета: двигаем прежний потолок мягко (+10%),
+                // а не от уже просаженного `current_ns_per_byte` (защита от эффекта храповика).
+                Some(prev_ceil) if !new_tx_err => prev_ceil
+                    .saturating_mul(110)
+                    .saturating_div(100)
+                    .max(prev_ceil.saturating_add(16)),
+                _ => pre_ns
+                    .saturating_mul(115)
+                    .saturating_div(100)
+                    .max(pre_ns.saturating_add(24)),
+            }
+            .min(ceil_cap);
+            self.stall_ceiling_ns = Some(candidate_ceil);
 
             self.current_ns_per_byte = pre_ns
                 .saturating_mul(150)
@@ -769,11 +779,16 @@ impl AdaptiveVideoPacer {
                 let ticks = (elapsed.as_millis() / 300).clamp(1, 20) as u32;
                 self.clean_windows = self.clean_windows.saturating_add(ticks);
 
-                // Раз в 10 чистых 300-мс окон (~3 сек без stall) мягко ослабляем потолок срыва (~5%),
-                // позволяя каналу постепенно восстановить прежний максимум после ухода помехи.
-                if self.clean_windows / 10 > prev_clean / 10 {
+                // Раз в 5 чистых 300-мс окон (~1.5 сек без stall) ослабляем потолок срыва:
+                // на 10% обычно и на 15%, когда JVB TWCC держит здоровый потолок (>= 19 Мбит/с).
+                if self.clean_windows / 5 > prev_clean / 5 {
                     if let Some(ceil_ns) = self.stall_ceiling_ns {
-                        let relaxed = ceil_ns.saturating_sub((ceil_ns / 20).max(4));
+                        let relax_divisor = if valid_bwe.is_some_and(|b| b >= 19_000_000) {
+                            7
+                        } else {
+                            10
+                        };
+                        let relaxed = ceil_ns.saturating_sub((ceil_ns / relax_divisor).max(4));
                         if relaxed <= self.min_ns_per_byte {
                             self.stall_ceiling_ns = None;
                         } else {

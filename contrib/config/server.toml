@@ -663,14 +663,15 @@ uplink_pacing_ns_per_byte = 90
 pacing_horizon_ns = 1500000
 
 # Глобальная политика RTCP / BWE для WebRTC по умолчанию (переопределяется полем `wrtc_bwe` в [server]):
-#   - "twcc"      — (по умолчанию) полный двусторонний transport-cc (TWCC, 20 мс) и RTCP SR/RR; исключает 5-секундные стопы JVB.
-#   - "rtcp_only" — стандартные RTCP SR/RR-отчёты без transport-cc (промежуточный режим совместимости).
+#   - "twcc"      — (по умолчанию и строго для Контур.Толк JVB) двусторонний transport-cc (TWCC, 20 мс) + RTCP SR/RR
+#                   (без generic NACK до полной поддержки RFC 4588 RTX, чтобы исключить SRTP-дубли).
+#   - "rtcp_only" — устаревший режим без transport-cc (на Контур.Толк JVB без goog-remb вызывает просадку в 30 kbps).
 #   - "off"       — без TWCC и RTCP-интерсепторов (диагностический режим).
 bwe_mode = "twcc"
 
-# Переопределение assumedBandwidthBps в ReceiverVideoConstraints (бит/с).
+# Явное assumedBandwidthBps в ReceiverVideoConstraints (бит/с), выровненное с клиентом.
 # По умолчанию 100000000 (100 Мбит/с) для активного MediaVideo; задайте 0, чтобы отключить отправку поля.
-# video_assumed_bandwidth_bps = 100000000
+video_assumed_bandwidth_bps = 100000000
 
 # --- Сторожевые таймеры (watchdog) и ротация комнат (в секундах) ---
 

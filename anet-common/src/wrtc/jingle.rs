@@ -448,14 +448,12 @@ impl JingleSession {
                     "a=rtpmap:{pt} VP8/90000\r\n\
                      a=rtcp-fb:{pt} goog-remb\r\n\
                      a=rtcp-fb:{pt} ccm fir\r\n\
-                     a=rtcp-fb:{pt} nack\r\n\
                      a=rtcp-fb:{pt} nack pli\r\n"
                 ),
                 JingleFeedbackPolicy::NegotiateOfferedTwcc => {
                     let mut s = format!(
                         "a=rtpmap:{pt} VP8/90000\r\n\
                          a=rtcp-fb:{pt} ccm fir\r\n\
-                         a=rtcp-fb:{pt} nack\r\n\
                          a=rtcp-fb:{pt} nack pli\r\n"
                     );
                     if self.video_has_transport_cc {
@@ -494,17 +492,15 @@ impl JingleSession {
                         video_fmt_lines.push_str(&format!(
                             "a=rtcp-fb:{} goog-remb\r\n\
                              a=rtcp-fb:{} ccm fir\r\n\
-                             a=rtcp-fb:{} nack\r\n\
                              a=rtcp-fb:{} nack pli\r\n",
-                            vpt.id, vpt.id, vpt.id, vpt.id
+                            vpt.id, vpt.id, vpt.id
                         ));
                     }
                     JingleFeedbackPolicy::NegotiateOfferedTwcc => {
                         video_fmt_lines.push_str(&format!(
                             "a=rtcp-fb:{} ccm fir\r\n\
-                             a=rtcp-fb:{} nack\r\n\
                              a=rtcp-fb:{} nack pli\r\n",
-                            vpt.id, vpt.id, vpt.id
+                            vpt.id, vpt.id
                         ));
                         if self.video_has_transport_cc {
                             video_fmt_lines
@@ -860,7 +856,6 @@ pub fn append_remote_video_ssrc_with_rtx_to_sdp(
             "a=rtpmap:{pt} VP8/90000\r\n\
              a=rtcp-fb:{pt} goog-remb\r\n\
              a=rtcp-fb:{pt} ccm fir\r\n\
-             a=rtcp-fb:{pt} nack\r\n\
              a=rtcp-fb:{pt} nack pli\r\n"
         )
     };
