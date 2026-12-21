@@ -579,7 +579,6 @@ pub struct AdaptiveVideoPacer {
     prev_tx_errors: u64,
     was_stalled: bool,
     prev_jvb_bwe_bps: Option<u64>,
-    peak_jvb_bwe_bps: u64,
 }
 
 impl AdaptiveVideoPacer {
@@ -599,7 +598,6 @@ impl AdaptiveVideoPacer {
                 prev_tx_errors: 0,
                 was_stalled: false,
                 prev_jvb_bwe_bps: None,
-                peak_jvb_bwe_bps: 0,
             };
         }
         // Безопасный потолок <= 125 Мбит/с (min_ns >= 64 нс/Б) защищает штатный SO_RCVBUF (416 KiB)
@@ -625,7 +623,6 @@ impl AdaptiveVideoPacer {
             prev_tx_errors: 0,
             was_stalled: false,
             prev_jvb_bwe_bps: None,
-            peak_jvb_bwe_bps: 0,
         }
     }
 
@@ -638,30 +635,10 @@ impl AdaptiveVideoPacer {
     }
 
     #[inline]
-    fn effective_floor_ns(
-        &self,
-        valid_bwe: Option<u64>,
-        bwe_depressed: bool,
-        is_stalled_now: bool,
-    ) -> u64 {
+    fn effective_floor_ns(&self) -> u64 {
         let mut floor_ns = self.min_ns_per_byte;
         if let Some(ceil_ns) = self.stall_ceiling_ns {
             floor_ns = floor_ns.max(ceil_ns);
-        }
-        // JVB ограничивает отчёт estimatedDownlinkBandwidth потолком 20_000_000 bps (20 Мбит/с).
-        // Значения >= 19 Мбит/с означают отсутствие затора по оценке JVB — не ограничиваем разгон сверху.
-        // Значения < 19 Мбит/с (или просадка bwe_depressed) дают мягкий запас 125% для пробинга TWCC,
-        // а без реального stall ограничиваются снизу bwe_only_max_ns (~6.4 Мбит/с).
-        if let Some(bps) = valid_bwe {
-            if bwe_depressed || bps < 19_000_000 {
-                let bwe_ns = self.bps_to_ns_per_byte(bps.saturating_mul(125) / 100);
-                let bounded_bwe_ns = if is_stalled_now {
-                    bwe_ns
-                } else {
-                    bwe_ns.min(self.bwe_only_max_ns)
-                };
-                floor_ns = floor_ns.max(bounded_bwe_ns);
-            }
         }
         floor_ns.min(self.max_ns_per_byte)
     }
@@ -693,21 +670,12 @@ impl AdaptiveVideoPacer {
         // Игнорируем артефактные значения BWE < 500 кбит/с (например 30 кбит/с при bwe=off).
         let valid_bwe = jvb_bwe_bps.filter(|&b| b >= 500_000);
         let mut sharp_bwe_drop = false;
-        let mut bwe_depressed = false;
         if let Some(bps) = valid_bwe {
-            if bps > self.peak_jvb_bwe_bps {
-                self.peak_jvb_bwe_bps = bps;
-            }
             if let Some(prev) = self.prev_jvb_bwe_bps {
                 // Резкое падение оценки JVB (>= 25%, например 19561 -> 3806 kbps).
                 if bps < prev.saturating_mul(75) / 100 {
                     sharp_bwe_drop = true;
                 }
-            }
-            if self.peak_jvb_bwe_bps >= 5_000_000
-                && bps < self.peak_jvb_bwe_bps.saturating_mul(75) / 100
-            {
-                bwe_depressed = true;
             }
             self.prev_jvb_bwe_bps = Some(bps);
         }
@@ -801,7 +769,7 @@ impl AdaptiveVideoPacer {
                 // скорости, зажатый в [4 KiB, 64 KiB]. Исключает дедлок на 4000 нс/Б (бюджет 73.2 KiB).
                 let window_budget_bytes = 300_000_000u64 / self.current_ns_per_byte.max(1);
                 let probe_threshold_bytes = (window_budget_bytes / 4).clamp(4 * 1024, 64 * 1024);
-                let eff_floor_ns = self.effective_floor_ns(valid_bwe, bwe_depressed, false);
+                let eff_floor_ns = self.effective_floor_ns();
 
                 if self.window_bytes >= probe_threshold_bytes {
                     // Активный поток: плавный пробинг вверх (~10% за 300 мс) до eff_floor_ns.
@@ -829,19 +797,6 @@ impl AdaptiveVideoPacer {
             }
             self.window_bytes = 0;
             self.last_adjust_at = now;
-        }
-
-        if !is_stalled_now {
-            if let Some(bps) = valid_bwe {
-                if bwe_depressed || bps < 19_000_000 {
-                    let probe_floor_ns = self
-                        .bps_to_ns_per_byte(bps.saturating_mul(125) / 100)
-                        .min(self.bwe_only_max_ns);
-                    if probe_floor_ns > self.current_ns_per_byte {
-                        self.current_ns_per_byte = probe_floor_ns;
-                    }
-                }
-            }
         }
 
         self.current_ns_per_byte

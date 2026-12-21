@@ -1389,9 +1389,11 @@ impl ClientTransport for WrtcTransport {
                                                 0 => None,
                                                 v => Some(v),
                                             };
+                                            // Не передаём dl_video_stalled в ul_pacer: пауза входящего DL-видео
+                                            // не должна душить исходящий UL (для UL учитываются suppressed/tx_errors).
                                             let eff_ns = ul_pacer.update_and_get_ns_per_byte(
                                                 enc_buf.len() as u64,
-                                                dl_video_stalled,
+                                                false,
                                                 peer_tx.is_sender_video_suppressed(),
                                                 remote_ul_bwe,
                                                 peer_tx.video_tx_errors(),
