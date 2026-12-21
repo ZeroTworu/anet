@@ -1,6 +1,6 @@
 # Транспорт `ahttp` (`http://` / `https://`): архитектура, режимы работы и настройка
 
-> Актуально на @072b0b1
+> Актуально на @20bb771
 
 ## 1. Назначение и режимы работы (Напрямую, Cloudflare и строгие CDN)
 
@@ -69,6 +69,7 @@ Cloudflare штатно пропускает как входящий chunked/HTT
 * **Атомарная инициализация сессии:** `get_or_create_session` использует шардовый лок `DashMap::entry()`, полностью исключая гонку создания дублирующихся `tx_router`/`rx_router` на стартовом бурсте параллельных запросов. При смене `nonce_prefix` (после `resume`) старая сессия корректно закрывается и пересоздаётся.
 * **`run_downlink_pump` + `DownlinkHub`:** при старте `ServerSession` запускается лёгкая задача-насос `run_downlink_pump`, которая единолично вычитывает `rx_router` и складывает пакеты в `VecDeque<Bytes>` (ёмкостью `downlink_queue_capacity`, по умолчанию `4096`).
 * **Только `std::sync::Mutex` без `.await`:** блокировка берётся строго на время быстрого push/pop указателей `Bytes` и атомарного резервирования `base_seq = sequence.fetch_add(...)` (чтобы вытесненный и новый `GET` никогда не обогнали друг друга по `sequence`). Всё асинхронное ожидание пакетов, смены эпохи (вытеснения старого `GET` новым через `epoch_tx`) и закрытия (`close_tx`) реализовано через `tokio::sync::Notify` и `tokio::sync::watch`.
+* **Неблокирующий Uplink в TUN (`tun_tx.try_send`, `@b32822e`):** в `anet-server/src/servers/http_stream.rs:1410–1453` сервер отправляет расшифрованные и истёкшие (`flush_expired()`) uplink-пакеты в очередь TUN через `tun_tx.try_send(packet)` (а не блокирующий `send().await`). При заполненной очереди (`TrySendError::Full`) пакеты отбрасываются с `debug!`-логом (`TUN queue full, dropping uplink/expired packet`), чтобы медленный TUN не стопорил HTTP-обработчики и общий роутер; ошибка возвращается только при `TrySendError::Closed`.
 * **RFC 9112 для потоковых заголовков (`format_streaming_response_headers`):** сервер автоматически вырезает `Content-Length:` и старые `Transfer-Encoding:` из шаблона `response_headers`, подставляя `Transfer-Encoding: chunked`, но сохраняя `Content-Type`, куки, `Cache-Control` и прочие заголовки мимикрии. Нулевые HTTP-чанки в середине потока никогда не пишутся (`0\r\n\r\n` отправляется только в самом конце транзакции).
 
 ### 2.3. Клиент: две независимые задачи, `downlink_client` и `ReassemblyQueue`

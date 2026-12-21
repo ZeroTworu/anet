@@ -1,6 +1,6 @@
 # Архитектура и спецификация: Транспортный режим Fake Video Track (`media_video`) в WebRTC/JVB
 
-> Актуально на `@e40b0a3` (ветка `master`, `ANet v0.7.5+`)
+> Актуально на `@20bb771` (ветка `master`, `ANet v0.7.5+`)
 
 ---
 
@@ -128,15 +128,15 @@ $$\text{WRTC\_TUN\_MTU} = \min\Big(\max\big(\text{max\_video\_batch\_bytes} + 30
 
 ## 4. Стабильность сессий, развязка жизнеспособности каналов и очистка состояния
 
-### 4.1. Развязка `media_video` от кратковременных сбоев `Colibri-WS` (`colibri_ws_read_timeout_secs = 25`)
+### 4.1. Развязка `media_video` от кратковременных сбоев `Colibri-WS` (`colibri_ws_read_timeout_secs = 15`)
 * При работе через сложные сетевые маршруты (или туннель Cloudflare WARP) TCP-соединение управляющего канала `Colibri-WS` может кратковременно «замирать» из-за потерь TCP-сегментов, в то время как UDP-поток `media_video` продолжает штатно передавать пакеты.
-* В `WrtcPeer` реализовано **независимое фоновое переподключение `Colibri-WS`**:
-  1. Если из `Colibri-WS` нет входящих кадров дольше `colibri_ws_read_timeout_secs` (`25 с`), фоновая задача тихо переоткрывает WebSocket к тому же URL JVB (с быстрым перебором исходных TCP-портов) и заново отправляет `ReceiverVideoConstraints`.
-  2. Пока по UDP продолжают поступать видеокадры (`last_video_rx_ms` обновляется не реже чем раз в 15 секунд), сторожевой таймер `check_dead_reason()` **не разрывает** сессию `WrtcPeer` даже при временной недоступности `Colibri-WS`.
+* В `WrtcPeer` реализовано **независимое фоновое переподключение `Colibri-WS`** (`@f25a61a`, `@b7a4f2f`):
+  1. Если из `Colibri-WS` нет входящих кадров дольше `colibri_ws_read_timeout_secs` (дефолт `WRTC_COLIBRI_WS_READ_TIMEOUT_SECS = 15 с`), либо срабатывает безусловный таймаут keepalive-пинга `ws_ping_awaiting_pong_at` (`6 с` без любого входящего кадра), фоновая задача тихо переоткрывает WebSocket к тому же URL JVB (с быстрым перебором исходных TCP-портов) и заново отправляет `ReceiverVideoConstraints`. Активный зонд `ws_probe_c` сбрасывается только по `ColibriClass::EndpointMessage`.
+  2. Сторожевой таймер `check_dead_reason()` (`peer.rs:3490–3519`) **не** проверяет `last_video_rx_ms`: он удерживает сессию `WrtcPeer`, пока активен `video_track.is_some() && is_connected` либо идёт фоновый реконнект `Colibri-WS` в окне `WRTC_COLIBRI_WS_RECONNECT_GRACE_SECS = 15 с` (`ws_reconnecting`).
 
 ### 4.2. Автоматическое переключение `MediaVideo` $\leftrightarrow$ `Colibri-WS` при потере или асимметричном застое UDP
 Если на маршруте возникают проблемы с прохождением UDP-пакетов (включая **одностороннюю деградацию**, когда клиент шлёт видео на JVB, а JVB перестаёт отдавать VP8-поток клиенту):
-1. **На стороне клиента (толерантность к `ForwardedSources` при свежем RTP и гистерезис 3 с / 1.5 с):** признак активности видеоканала (`video_warmed_up`) требует одновременного выполнения условий: получен хотя бы один видеокадр от сервера, активно UDP ICE-соединение (`peer.is_connected == true`), не взведён флаг `dl_video_stalled`, `last_v_rx <= 3 с`, а статус `ForwardedSources == false` игнорируется до тех пор, пока возраст последнего входящего RTP-видеопакета `<= 1.2 с`. Отслеживание `peer.video_rx_age_ms()` работает со стартовым grace-периодом `6 с`:
+1. **На стороне клиента (толерантность к `ForwardedSources` при свежем RTP и гистерезис входа 1.5 с / 3 с, выхода 0.8 с / 0.3 с):** признак активности видеоканала (`video_warmed_up`) требует одновременного выполнения условий: получен хотя бы один видеокадр от сервера, активно UDP ICE-соединение (`peer.is_connected == true`), не взведён флаг `dl_video_stalled`, `last_v_rx <= 3 с`, а статус `ForwardedSources == false` игнорируется до тех пор, пока возраст последнего входящего RTP-видеопакета `<= 1.2 с`. Отслеживание `peer.video_rx_age_ms()` работает со стартовым grace-периодом `6 с`:
    * переход в состояние застоя `dl_video_stalled = true` происходит при `(fwd_state == Some(false) && age >= 1.5 с) || age >= 3 с` (при наличии открытого `Colibri-WS`/`DataChannel`), после чего клиент переводит Uplink в `PacketBatcher` (`AstpBatch`) с ограничением bulk-резерва `WsFallbackBulkLimiter` (~2 Мбит/с) и однократно отправляет `WrtcMessage::VideoRxStall { stalled: true }`;
    * выход из застоя (`dl_video_stalled = false`) срабатывает, когда возраст последнего видеопакета становится **`< 0.8 с`** (либо **`< 0.3 с`** при `fwd_state == Some(false)`), сопровождаясь отправкой `stalled: false` и вызовом `peer_tx.force_next_keyframe()` для перезапуска потока на JVB.
 2. **На стороне сервера (сохранение прогрева, 5-секундный rate-limit constraints и TTL `8 с`):** при получении от клиента `WrtcMessage::VideoRxStall { stalled: true }` сервер взводит таймер `dl_stalled` (единый TTL **`8 с`** во всех ветках проверки), не сбрасывая `client_video_warmed_up`, и допускает транзиентный `ForwardedSources == false` при свежих входящих RTP-кадрах (`age <= 1.2 с`). Отправка `ReceiverVideoConstraints` в `handle_wrtc_warmup_tick` выполняется не чаще одного раза в `5 с`, а переключение Downlink в `PacketBatcher` — только при открытом `has_ws || dc_is_open`.
