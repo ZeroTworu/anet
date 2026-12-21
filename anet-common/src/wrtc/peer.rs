@@ -1973,6 +1973,7 @@ impl WrtcPeer {
                             ));
                             probe_check_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
                             let mut last_inbound_at = TokioInstant::now();
+                            let mut ws_ping_awaiting_pong_at: Option<TokioInstant> = None;
                             let mut ws_ping_sent_for_probe = false;
                             let mut channel_closed = false;
                             loop {
@@ -1985,10 +1986,11 @@ impl WrtcPeer {
                                                     (ws_start_instant.elapsed().as_millis() as u64).max(1),
                                                     Ordering::Relaxed,
                                                 );
-                                                ws_probe_c.store(0, Ordering::SeqCst);
-                                                ws_ping_sent_for_probe = false;
+                                                ws_ping_awaiting_pong_at = None;
                                                 if let Ok(c_msg) = serde_json::from_str::<ColibriMessage>(&text) {
                                                     if c_msg.colibri_class == ColibriClass::EndpointMessage {
+                                                        ws_probe_c.store(0, Ordering::SeqCst);
+                                                        ws_ping_sent_for_probe = false;
                                                         if let Some(ref sender) = c_msg.from {
                                                             if let Ok(mut set) = xmpp_eps_ws.lock() {
                                                                 set.remove(sender);
@@ -2010,10 +2012,11 @@ impl WrtcPeer {
                                                     (ws_start_instant.elapsed().as_millis() as u64).max(1),
                                                     Ordering::Relaxed,
                                                 );
-                                                ws_probe_c.store(0, Ordering::SeqCst);
-                                                ws_ping_sent_for_probe = false;
+                                                ws_ping_awaiting_pong_at = None;
                                                 if let Ok(c_msg) = serde_json::from_slice::<ColibriMessage>(&bin) {
                                                     if c_msg.colibri_class == ColibriClass::EndpointMessage {
+                                                        ws_probe_c.store(0, Ordering::SeqCst);
+                                                        ws_ping_sent_for_probe = false;
                                                         if let Some(ref sender) = c_msg.from {
                                                             if let Ok(mut set) = xmpp_eps_ws.lock() {
                                                                 set.remove(sender);
@@ -2035,8 +2038,7 @@ impl WrtcPeer {
                                                     (ws_start_instant.elapsed().as_millis() as u64).max(1),
                                                     Ordering::Relaxed,
                                                 );
-                                                ws_probe_c.store(0, Ordering::SeqCst);
-                                                ws_ping_sent_for_probe = false;
+                                                ws_ping_awaiting_pong_at = None;
                                                 let pong_res = timeout(
                                                     write_timeout_dur,
                                                     ws_stream.send(WsMessage::Pong(data)),
@@ -2053,8 +2055,7 @@ impl WrtcPeer {
                                                     (ws_start_instant.elapsed().as_millis() as u64).max(1),
                                                     Ordering::Relaxed,
                                                 );
-                                                ws_probe_c.store(0, Ordering::SeqCst);
-                                                ws_ping_sent_for_probe = false;
+                                                ws_ping_awaiting_pong_at = None;
                                             }
                                             Some(Ok(WsMessage::Close(frame))) => {
                                                 warn!("[WRTC WS] Colibri-WS closed by JVB: {frame:?}");
@@ -2164,21 +2165,27 @@ impl WrtcPeer {
                                             warn!("[WRTC WS] Colibri-WS keepalive ping failed or timed out");
                                             break;
                                         }
-                                        let now_ms = (ws_start_instant.elapsed().as_millis() as u64).max(1);
-                                        let _ = ws_probe_c.compare_exchange(
-                                            0,
-                                            now_ms,
-                                            Ordering::SeqCst,
-                                            Ordering::SeqCst,
-                                        );
-                                        ws_ping_sent_for_probe = true;
+                                        ws_ping_awaiting_pong_at.get_or_insert_with(TokioInstant::now);
                                     }
                                     _ = probe_check_interval.tick() => {
+                                        let probe_timeout_ms = WRTC_COLIBRI_WS_PROBE_TIMEOUT_SECS * 1000;
+                                        if let Some(ping_at) = ws_ping_awaiting_pong_at {
+                                            let ping_age_ms = ping_at.elapsed().as_millis() as u64;
+                                            if ping_age_ms >= probe_timeout_ms {
+                                                warn!(
+                                                    "[WRTC WS] Colibri-WS keepalive ping timed out after {}ms without inbound frames; reconnecting background socket...",
+                                                    ping_age_ms
+                                                );
+                                                ws_probe_c.store(0, Ordering::SeqCst);
+                                                ws_ping_awaiting_pong_at = None;
+                                                ws_ping_sent_for_probe = false;
+                                                break;
+                                            }
+                                        }
                                         let probe_ms = ws_probe_c.load(Ordering::Relaxed);
                                         if probe_ms > 0 {
                                             let now_ms = (ws_start_instant.elapsed().as_millis() as u64).max(1);
                                             let probe_age_ms = now_ms.saturating_sub(probe_ms);
-                                            let probe_timeout_ms = WRTC_COLIBRI_WS_PROBE_TIMEOUT_SECS * 1000;
                                             if probe_age_ms >= probe_timeout_ms
                                                 && !dc_open_ws.load(Ordering::Relaxed)
                                                 && !(has_video_flag
@@ -2189,6 +2196,7 @@ impl WrtcPeer {
                                                     probe_age_ms
                                                 );
                                                 ws_probe_c.store(0, Ordering::SeqCst);
+                                                ws_ping_awaiting_pong_at = None;
                                                 ws_ping_sent_for_probe = false;
                                                 break;
                                             } else if !ws_ping_sent_for_probe
@@ -2206,6 +2214,7 @@ impl WrtcPeer {
                                                     warn!("[WRTC WS] Colibri-WS active probe ping failed or timed out");
                                                     break;
                                                 }
+                                                ws_ping_awaiting_pong_at.get_or_insert_with(TokioInstant::now);
                                             }
                                         }
                                     }
