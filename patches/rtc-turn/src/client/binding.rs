@@ -131,6 +131,10 @@ impl BindingManager {
         }
     }
 
+    pub(crate) fn addrs(&self) -> Vec<SocketAddr> {
+        self.addr_map.values().map(|b| b.addr).collect()
+    }
+
     pub(crate) fn size(&self) -> usize {
         self.addr_map.len()
     }

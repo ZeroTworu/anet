@@ -35,6 +35,7 @@ use stun::textattrs::*;
 use stun::xoraddr::*;
 
 use binding::*;
+use permission::PermissionRequest;
 use transaction::*;
 
 use crate::client::relay::{Relay, RelayState};
@@ -89,6 +90,16 @@ pub enum Event {
     CreatePermissionResponse(TransactionId, PeerAddr),
     /// A CreatePermission failed.
     CreatePermissionError(TransactionId, Error),
+
+    /// A Refresh that keeps this allocation alive got no answer. The client tries again
+    /// shortly; until one succeeds the allocation is at risk of expiring. The id is the one
+    /// its [`Event::TransactionTimeout`] carries.
+    RefreshAllocationError(TransactionId, RelayedAddr, Error),
+    /// A CreatePermission the client sent on its own timer, to keep this allocation's
+    /// permissions alive, got no answer. The client tries again shortly; until one succeeds
+    /// the permissions are at risk of expiring. The id is the one its
+    /// [`Event::TransactionTimeout`] carries.
+    RefreshPermissionsError(TransactionId, RelayedAddr, Error),
 
     /// Data arrived from a peer through the relay.
     ///
@@ -396,17 +407,14 @@ impl Client {
                     self.handle_allocate_response(now, msg, tr.transaction_type)?;
                 }
                 METHOD_CREATE_PERMISSION => {
-                    if let TransactionType::CreatePermissionRequest(
-                        relayed_addr,
-                        peer_addr,
-                        retry,
-                    ) = tr.transaction_type
+                    if let TransactionType::CreatePermissionRequest(relayed_addr, request, retry) =
+                        tr.transaction_type
                     {
                         let mut relay = Relay {
                             relayed_addr,
                             client: self,
                         };
-                        relay.handle_create_permission_response(now, msg, peer_addr, retry)?;
+                        relay.handle_create_permission_response(now, msg, request, retry)?;
                     }
                 }
                 METHOD_REFRESH => {
@@ -843,6 +851,40 @@ impl Client {
             },
             message: BytesMut::from(data),
         });
+    }
+
+    /// Undoes the state a request that ran out of retransmissions left waiting on its answer, so
+    /// the next attempt comes before the server expires what the request was keeping alive.
+    fn handle_transaction_timeout(&mut self, now: Instant, tr: Transaction) {
+        match tr.transaction_type {
+            TransactionType::ChannelBindRequest(relayed_addr, bind_addr, _) => {
+                if let Ok(mut relay) = self.relay(relayed_addr) {
+                    relay.rewind_binding(bind_addr);
+                }
+            }
+            // A zero lifetime is a `close()`: nothing is left to keep alive.
+            TransactionType::RefreshRequest(relayed_addr, lifetime, retry)
+                if !lifetime.is_zero() =>
+            {
+                if let Ok(mut relay) = self.relay(relayed_addr) {
+                    relay.handle_refresh_allocation_timeout(now, retry.first_id);
+                }
+            }
+            TransactionType::CreatePermissionRequest(relayed_addr, request, retry) => match request
+            {
+                PermissionRequest::Create(peer) => {
+                    if let Some(state) = self.relays.get_mut(&relayed_addr) {
+                        state.clear_pending(peer, retry.first_id);
+                    }
+                }
+                PermissionRequest::Refresh(_) => {
+                    if let Ok(mut relay) = self.relay(relayed_addr) {
+                        relay.handle_refresh_permissions_timeout(now, retry.first_id);
+                    }
+                }
+            },
+            _ => {}
+        }
     }
 
     // PerformTransaction performs STUN transaction

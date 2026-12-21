@@ -1,6 +1,6 @@
 use log::{debug, warn};
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::ops::Add;
 use std::time::{Duration, Instant};
 use stun::attributes::*;
@@ -26,6 +26,13 @@ const PERM_LIFETIME: Duration = Duration::from_secs(300);
 /// stops retrying it. Each rejection carries a fresh nonce, so a well-behaved server accepts the
 /// first retry; the bound only stops a server that keeps rejecting from looping the client.
 pub(super) const MAX_RETRY_ATTEMPTS: u16 = 3;
+/// How soon a refresh that got no answer is tried again.
+///
+/// The refresh timers move a full interval ahead when a refresh is sent, not when it is
+/// answered. Waiting that interval after a lost refresh leaves little or no margin: at the
+/// default allocation interval of half the lifetime, the next attempt lands on the moment the
+/// server expires the allocation.
+const REFRESH_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 /// Smallest step the allocation-refresh timer may advance by.
 ///
 /// The timer advances by a fixed cadence from its own previous value, which keeps the refresh
@@ -52,7 +59,11 @@ pub(crate) struct RelayState {
     pub(crate) nonce: Nonce,
     pub(crate) lifetime: Duration,
     allocation_refresh_interval_cap: Option<Duration>,
-    perm_map: HashMap<SocketAddr, Permission>,
+    // Keyed by peer IP: a permission covers the IP address only and ignores the port
+    // (RFC 8656 §9).
+    perm_map: HashMap<IpAddr, Permission>,
+    // A pending request is not a grant. Keep the caller's id across 438 retries.
+    pending_permissions: HashMap<IpAddr, TransactionId>,
     refresh_alloc_timer: Instant,
     refresh_perms_timer: Instant,
 }
@@ -75,12 +86,37 @@ impl RelayState {
             lifetime,
             allocation_refresh_interval_cap,
             perm_map: HashMap::new(),
+            pending_permissions: HashMap::new(),
             refresh_alloc_timer: now.add(allocation_refresh_interval(
                 lifetime,
                 allocation_refresh_interval_cap,
             )),
             refresh_perms_timer: now.add(PERM_REFRESH_INTERVAL),
         }
+    }
+
+    fn permitted(&self, peer: SocketAddr, now: Instant) -> bool {
+        self.perm_map
+            .get(&peer.ip())
+            .is_some_and(|p| now < p.expires)
+    }
+
+    fn grant(&mut self, peer: SocketAddr, now: Instant) {
+        self.perm_map
+            .entry(peer.ip())
+            .and_modify(|p| p.expires = now + PERM_LIFETIME)
+            .or_insert(Permission {
+                addr: peer,
+                expires: now + PERM_LIFETIME,
+            });
+    }
+
+    pub(super) fn clear_pending(&mut self, peer: SocketAddr, id: TransactionId) -> bool {
+        if self.pending_permissions.get(&peer.ip()) == Some(&id) {
+            self.pending_permissions.remove(&peer.ip());
+            return true;
+        }
+        false
     }
 
     pub(super) fn set_nonce_from_msg(&mut self, msg: &Message) {
@@ -109,7 +145,12 @@ impl Relay<'_> {
     ///
     /// The relay silently drops data for peers with no permission, and permissions expire after
     /// five minutes unless refreshed. Returns the transaction id to match against the resulting
-    /// [`Event`], or `None` if a permission is already in place.
+    /// [`Event`], or `None` if a permission is already granted or pending for this IP.
+    /// A pending request reports one result under its original id and address.
+    /// Wait for success before sending to a new peer.
+    ///
+    /// A permission covers every port of `peer_addr`'s IP address (RFC 8656 §9), so once one is
+    /// granted, other ports on the same IP need no further request.
     ///
     /// # Errors
     ///
@@ -121,7 +162,7 @@ impl Relay<'_> {
     ) -> Result<Option<TransactionId>> {
         let ip = peer_addr.ip();
         let is_non_routable = match ip {
-            std::net::IpAddr::V4(v4) => {
+            IpAddr::V4(v4) => {
                 v4.is_loopback()
                     || v4.is_unspecified()
                     || v4.is_private()
@@ -130,7 +171,7 @@ impl Relay<'_> {
                     || v4.is_multicast()
                     || (v4.octets()[0] == 172 && v4.octets()[1] == 112)
             }
-            std::net::IpAddr::V6(v6) => {
+            IpAddr::V6(v6) => {
                 v6.is_loopback() || v6.is_unspecified() || v6.is_multicast()
             }
         };
@@ -142,25 +183,18 @@ impl Relay<'_> {
             return Ok(None);
         }
 
-        if let Some(relay) = self.client.relays.get_mut(&self.relayed_addr) {
-            relay
-                .perm_map
-                .entry(peer_addr)
-                .or_insert_with(Permission::default);
-            if let Some(perm) = relay.perm_map.get(&peer_addr)
-                && perm.state() == PermState::Idle
-            {
-                return Ok(Some(self.create_permissions(
-                    now,
-                    &[peer_addr],
-                    Some(peer_addr),
-                    None,
-                )?));
-            }
-            Ok(None)
-        } else {
-            Err(Error::ErrConnClosed)
+        let relay = self
+            .client
+            .relays
+            .get(&self.relayed_addr)
+            .ok_or(Error::ErrConnClosed)?;
+        if relay.permitted(peer_addr, now)
+            || relay.pending_permissions.contains_key(&peer_addr.ip())
+        {
+            return Ok(None);
         }
+        self.create_permissions(now, PermissionRequest::Create(peer_addr), None)
+            .map(Some)
     }
 
     pub(crate) fn poll_timeout(&self) -> Option<Instant> {
@@ -213,30 +247,27 @@ impl Relay<'_> {
 
     /// Sends `p` to `peer_addr` through the relay.
     ///
-    /// Uses ChannelData framing if a channel is bound for that peer, otherwise a Data indication.
+    /// Uses ChannelData framing if a channel is bound for that peer, otherwise a Send indication.
     ///
     /// # Errors
     ///
-    /// Fails if the allocation is gone, or if no permission exists for `peer_addr`.
+    /// Fails if the allocation is gone or the peer IP has no active permission.
     pub fn send_to(&mut self, now: Instant, p: &[u8], peer_addr: SocketAddr) -> Result<()> {
-        // check if we have a permission for the destination IP addr
-        let result = if let Some(relay) = self.client.relays.get_mut(&self.relayed_addr) {
-            if let Some(perm) = relay.perm_map.get_mut(&peer_addr) {
-                if perm.state() != PermState::Permitted {
-                    Err(Error::ErrNoPermission)
-                } else {
-                    Ok((relay.long_term_integrity_key.clone(), relay.nonce.clone()))
-                }
-            } else {
-                Err(Error::ErrNoPermission)
-            }
-        } else {
-            Err(Error::ErrConnClosed)
-        };
-
-        let (long_term_integrity_key, nonce) = result?;
-
-        self.send(now, p, peer_addr, long_term_integrity_key, nonce)
+        let relay = self
+            .client
+            .relays
+            .get(&self.relayed_addr)
+            .ok_or(Error::ErrConnClosed)?;
+        if !relay.permitted(peer_addr, now) {
+            return Err(Error::ErrNoPermission);
+        }
+        self.send(
+            now,
+            p,
+            peer_addr,
+            relay.long_term_integrity_key.clone(),
+            relay.nonce.clone(),
+        )
     }
 
     fn send(
@@ -351,10 +382,10 @@ impl Relay<'_> {
     fn create_permissions(
         &mut self,
         now: Instant,
-        peer_addrs: &[SocketAddr],
-        peer_addr_opt: Option<SocketAddr>,
+        request: PermissionRequest,
         retry: Option<StaleNonceRetry>,
     ) -> Result<TransactionId> {
+        let server = self.client.turn_server_addr()?;
         let (username, realm) = (self.client.username(), self.client.realm());
         if let Some(relay) = self.client.relays.get_mut(&self.relayed_addr) {
             let msg = {
@@ -363,7 +394,7 @@ impl Relay<'_> {
                     Box::new(MessageType::new(METHOD_CREATE_PERMISSION, CLASS_REQUEST)),
                 ];
 
-                for addr in peer_addrs {
+                for addr in request.peers() {
                     setters.push(Box::new(proto::peeraddr::PeerAddress {
                         ip: addr.ip(),
                         port: addr.port(),
@@ -386,11 +417,14 @@ impl Relay<'_> {
 
             let retry = retry.unwrap_or_else(|| StaleNonceRetry::first(msg.transaction_id));
             let integrity_key = relay.long_term_integrity_key.clone();
+            if let PermissionRequest::Create(peer) = &request {
+                relay.pending_permissions.insert(peer.ip(), retry.first_id);
+            }
             Ok(self.client.perform_transaction(
                 now,
                 &msg,
-                self.client.turn_server_addr()?,
-                TransactionType::CreatePermissionRequest(self.relayed_addr, peer_addr_opt, retry),
+                server,
+                TransactionType::CreatePermissionRequest(self.relayed_addr, request, retry),
                 Some(integrity_key),
             ))
         } else {
@@ -402,21 +436,27 @@ impl Relay<'_> {
         &mut self,
         now: Instant,
         res: Message,
-        peer_addr_opt: Option<SocketAddr>,
+        request: PermissionRequest,
         retry: StaleNonceRetry,
     ) -> Result<()> {
         let Some(relay) = self.client.relays.get_mut(&self.relayed_addr) else {
             return Err(Error::ErrConnClosed);
         };
 
+        // A 438 retry registers the same caller id once the new request is encoded.
+        if let PermissionRequest::Create(peer) = &request
+            && !relay.clear_pending(*peer, retry.first_id)
+        {
+            return Ok(());
+        }
         if res.typ.class != CLASS_ERROR_RESPONSE {
-            if let Some(peer_addr) = peer_addr_opt
-                && let Some(perm) = relay.perm_map.get_mut(&peer_addr)
-            {
-                perm.set_state(PermState::Permitted);
+            for &peer in request.peers() {
+                relay.grant(peer, now);
+            }
+            if let PermissionRequest::Create(peer) = request {
                 self.client
                     .events
-                    .push_back(Event::CreatePermissionResponse(retry.first_id, peer_addr));
+                    .push_back(Event::CreatePermissionResponse(retry.first_id, peer));
             }
             return Ok(());
         }
@@ -427,20 +467,7 @@ impl Relay<'_> {
         } else if code.code == CODE_STALE_NONCE {
             relay.set_nonce_from_msg(&res);
             if retry.rejections < MAX_RETRY_ATTEMPTS {
-                // Send the same request again with the new nonce (RFC 8489 §9.2.5). A periodic
-                // refresh covers every permission the relay holds now, as it would have.
-                let peer_addrs: Vec<SocketAddr> = match peer_addr_opt {
-                    Some(peer_addr) => vec![peer_addr],
-                    None => relay.perm_map.keys().copied().collect(),
-                };
-                if !peer_addrs.is_empty() {
-                    self.create_permissions(
-                        now,
-                        &peer_addrs,
-                        peer_addr_opt,
-                        Some(retry.rejected()),
-                    )?;
-                }
+                self.create_permissions(now, request, Some(retry.rejected()))?;
                 return Ok(());
             }
             Error::ErrTryAgain
@@ -448,16 +475,12 @@ impl Relay<'_> {
             Error::Other(format!("{} (error {})", res.typ, code))
         };
 
-        match peer_addr_opt {
-            Some(peer_addr) => {
-                relay.perm_map.remove(&peer_addr);
-                self.client
-                    .events
-                    .push_back(Event::CreatePermissionError(retry.first_id, err));
-            }
-            // Nobody asked for a periodic refresh, so there is no one to report it to; but its
-            // failure means the permissions lapse when their 5 minutes run out.
-            None => warn!("refreshing permissions failed: {err}"),
+        match request {
+            PermissionRequest::Create(_) => self
+                .client
+                .events
+                .push_back(Event::CreatePermissionError(retry.first_id, err)),
+            PermissionRequest::Refresh(_) => warn!("refreshing permissions failed: {err}"),
         }
         Ok(())
     }
@@ -532,6 +555,16 @@ impl Relay<'_> {
                         );
                     }
                     Ok(())
+                } else if code.code == CODE_ALLOC_MISMATCH {
+                    // The server no longer holds this allocation (expired, NAT tuple changed,
+                    // or already released). Drop the stale relay so periodic Refresh stops
+                    // retrying and spamming `ERROR handle_read error: Refresh error response (error 437: )`.
+                    warn!(
+                        "refresh allocation: server returned 437 (Allocation Mismatch) for {}; dropping stale relay",
+                        self.relayed_addr
+                    );
+                    released = true;
+                    Ok(())
                 } else {
                     Err(Error::Other(format!("{} (error {})", res.typ, code)))
                 }
@@ -573,8 +606,9 @@ impl Relay<'_> {
 
     pub(super) fn refresh_permissions(&mut self, now: Instant) -> Result<()> {
         let (addrs, nonce, key) = if let Some(relay) = self.client.relays.get_mut(&self.relayed_addr) {
-            #[allow(clippy::map_clone)]
-            let addrs: Vec<SocketAddr> = relay.perm_map.keys().map(|addr| *addr).collect();
+            // One XOR-PEER-ADDRESS per permitted IP.
+            relay.perm_map.retain(|_, p| now < p.expires);
+            let addrs: Vec<SocketAddr> = relay.perm_map.values().map(|p| p.addr).collect();
             (addrs, relay.nonce.clone(), relay.long_term_integrity_key.clone())
         } else {
             return Err(Error::ErrConnClosed);
@@ -585,15 +619,19 @@ impl Relay<'_> {
             return Ok(());
         }
 
-        let _ = self.create_permissions(now, &addrs, None, None)?;
+        let _ = self.create_permissions(now, PermissionRequest::Refresh(addrs.clone()), None)?;
 
         // Also proactively refresh any established or pending channel bindings alongside
         // permission refreshes (every 120s), so that even if a secondary TURN socket in the
         // pool only receives inbound traffic or low-rate traffic, its ChannelBind never expires
         // at the 600s mark on coturn.
         let mut binds_to_refresh = Vec::new();
-        for addr in &addrs {
-            if let Some(b) = self.client.binding_mgr.get_by_addr(addr) {
+        let known_addrs = self.client.binding_mgr.addrs();
+        for addr in known_addrs {
+            if !addrs.iter().any(|p| p.ip() == addr.ip()) {
+                continue;
+            }
+            if let Some(b) = self.client.binding_mgr.get_by_addr(&addr) {
                 let state = b.state();
                 if state == BindingState::Ready
                     || state == BindingState::Failed
@@ -604,7 +642,7 @@ impl Relay<'_> {
                         b.set_state(BindingState::Refresh);
                     }
                     b.set_refreshed_at(now);
-                    binds_to_refresh.push((*addr, b.number));
+                    binds_to_refresh.push((addr, b.number));
                 }
             }
         }
@@ -724,6 +762,8 @@ impl Relay<'_> {
                 // keep going...
                 warn!("bind() failed: {}", err);
             } else if let Some(b) = self.client.binding_mgr.get_by_addr(&bind_addr) {
+                // ChannelBind also installs or refreshes the IP permission (RFC 8656 §12.3).
+                relay.grant(bind_addr, now);
                 b.set_refreshed_at(now);
                 b.set_state(BindingState::Ready);
                 debug!("channel binding successful: {}", bind_addr);
@@ -780,6 +820,49 @@ impl Relay<'_> {
             );
         }
         Ok(())
+    }
+
+    /// Puts a binding whose ChannelBind went unanswered back where it was before the request,
+    /// with its channel number: a first bind back to `Idle`, a refresh back to `Ready`. Either
+    /// way the next send binds again.
+    pub(super) fn rewind_binding(&mut self, bind_addr: SocketAddr) {
+        if let Some(b) = self.client.binding_mgr.get_by_addr(&bind_addr) {
+            match b.state() {
+                BindingState::Request => b.set_state(BindingState::Idle),
+                BindingState::Refresh => b.set_state(BindingState::Ready),
+                _ => {}
+            }
+        }
+    }
+
+    /// Reports a keep-alive Refresh that got no answer, and tries again soon rather than a full
+    /// interval later.
+    pub(super) fn handle_refresh_allocation_timeout(&mut self, now: Instant, id: TransactionId) {
+        if let Some(relay) = self.client.relays.get_mut(&self.relayed_addr) {
+            relay.refresh_alloc_timer = relay
+                .refresh_alloc_timer
+                .min(now.add(REFRESH_RETRY_INTERVAL));
+            self.client.events.push_back(Event::RefreshAllocationError(
+                id,
+                self.relayed_addr,
+                Error::ErrTimeout,
+            ));
+        }
+    }
+
+    /// Reports a timer-driven permission refresh that got no answer, and tries again soon rather
+    /// than a full interval later.
+    pub(super) fn handle_refresh_permissions_timeout(&mut self, now: Instant, id: TransactionId) {
+        if let Some(relay) = self.client.relays.get_mut(&self.relayed_addr) {
+            relay.refresh_perms_timer = relay
+                .refresh_perms_timer
+                .min(now.add(REFRESH_RETRY_INTERVAL));
+            self.client.events.push_back(Event::RefreshPermissionsError(
+                id,
+                self.relayed_addr,
+                Error::ErrTimeout,
+            ));
+        }
     }
 
     fn send_channel_data(&mut self, now: Instant, data: &[u8], channel_number: u16) -> Result<()> {

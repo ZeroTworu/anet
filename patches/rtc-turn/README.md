@@ -28,3 +28,43 @@
 <p align="center">
  RTC TURN Protocol in Rust With Sans-IO
 </p>
+
+## Test the UDP server with the UDP client
+
+Open two terminals in the repository root. The client example starts its own
+local peer, so you can test a complete UDP round trip on one machine.
+
+### Terminal 1 — Start the server
+
+```bash
+cargo run -p rtc-turn --example turn_server_udp -- \
+  --listen 127.0.0.1:43478 --public-ip 127.0.0.1 \
+  --user alice=password --allow-private-peers
+```
+
+Wait for `UDP TURN listening on 127.0.0.1:43478` and leave the server running.
+Use `--allow-private-peers` only for local testing. The default peer policy
+blocks the loopback address used by the client's peer.
+
+### Terminal 2 — Run the ping test
+
+```bash
+cargo run -p rtc-turn --example turn_client_udp -- \
+  --host 127.0.0.1 --port 43478 --user alice=password --ping
+```
+
+The client authenticates, allocates a relay address, and grants permission
+for its local peer. The peer sends ten messages to the relay. The client
+echoes each message back through the server.
+
+Look for ten `pinger read-loop` lines followed by `ping completed`. The last
+two lines should look like this, though the relay port may vary.
+
+```text
+pinger read-loop: 12345678910 from 127.0.0.1:49152
+ping completed
+```
+
+Press Ctrl-C in the client terminal, then in the server terminal.
+For a protocol trace, add `--debug --log-level trace` to the client command.
+See the [server guide](SERVER.md) for deployment and peer policy details.

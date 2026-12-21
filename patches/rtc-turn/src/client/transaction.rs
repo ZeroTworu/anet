@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use stun::message::*;
 
+use super::permission::PermissionRequest;
 use crate::client::{Event, RelayedAddr};
 use shared::{TransportContext, TransportMessage, TransportProtocol};
 use stun::textattrs::TextAttribute;
@@ -29,7 +30,7 @@ pub(crate) enum TransactionType {
         nonce: TextAttribute,
         allocation: TransactionId,
     },
-    CreatePermissionRequest(RelayedAddr, Option<SocketAddr>, StaleNonceRetry),
+    CreatePermissionRequest(RelayedAddr, PermissionRequest, StaleNonceRetry),
     /// The allocation, and the lifetime the request asked for: zero when it is a `close()`.
     RefreshRequest(RelayedAddr, Duration, StaleNonceRetry),
     ChannelBindRequest(RelayedAddr, SocketAddr, StaleNonceRetry),
@@ -237,7 +238,9 @@ impl TransactionMap {
         eto
     }
 
-    pub(crate) fn handle_timeout(&mut self, now: Instant) {
+    /// Retransmits what is due, and removes and returns the transactions that ran out of
+    /// retransmissions, so the client can undo the state that was waiting on their answers.
+    pub(crate) fn handle_timeout(&mut self, now: Instant) -> Vec<Transaction> {
         let mut keys = vec![];
         for (key, tr) in self.tr_map.iter_mut() {
             tr.handle_timeout(now);
@@ -246,21 +249,24 @@ impl TransactionMap {
             }
         }
 
+        let mut timed_out = vec![];
         for key in keys {
-            let exhausted = self.tr_map.remove(&key);
+            let Some(tr) = self.tr_map.remove(&key) else {
+                continue;
+            };
             // Where the request on the wire and the one its caller knows have different ids:
             // the authenticated Allocate retry, and a request sent again after a 438 (Stale Nonce).
-            let timed_out = match exhausted.as_ref().map(|tr| &tr.transaction_type) {
-                Some(TransactionType::AllocateRequest { allocation, .. }) => *allocation,
-                Some(
-                    TransactionType::CreatePermissionRequest(_, _, retry)
-                    | TransactionType::RefreshRequest(_, _, retry)
-                    | TransactionType::ChannelBindRequest(_, _, retry),
-                ) => retry.first_id,
+            let id = match &tr.transaction_type {
+                TransactionType::AllocateRequest { allocation, .. } => *allocation,
+                TransactionType::CreatePermissionRequest(_, _, retry)
+                | TransactionType::RefreshRequest(_, _, retry)
+                | TransactionType::ChannelBindRequest(_, _, retry) => retry.first_id,
                 _ => key,
             };
-            self.events.push_back(Event::TransactionTimeout(timed_out));
+            self.events.push_back(Event::TransactionTimeout(id));
+            timed_out.push(tr);
         }
+        timed_out
     }
 
     pub(crate) fn poll_transmit(&mut self) -> Option<TransportMessage<BytesMut>> {

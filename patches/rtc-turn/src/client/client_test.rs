@@ -1376,6 +1376,14 @@ fn test_a_retried_permission_that_is_never_answered_times_out_under_its_first_id
     let retry = next_request(&mut client).expect("the CreatePermission is sent again");
     assert_ne!(retry.transaction_id, id);
 
+    let other_port = SocketAddr::new(peer.ip(), 60001);
+    assert_eq!(
+        client
+            .relay(relayed_addr)?
+            .create_permission(start, other_port)?,
+        None
+    );
+
     // Every retransmission deadline of the retry, until it is given up. The allocation's own
     // refresh deadlines come later and are not reached.
     let mut timed_out = None;
@@ -1392,7 +1400,271 @@ fn test_a_retried_permission_that_is_never_answered_times_out_under_its_first_id
         }
     }
     assert_eq!(timed_out, Some(id), "named as the caller knows it");
+    grant_permission(
+        &mut client,
+        relayed_addr,
+        start + Duration::from_secs(60),
+        other_port,
+    )?;
     Ok(())
+}
+
+// Refreshes nobody answers.
+//
+// A ChannelBind, Refresh or CreatePermission that keeps something alive on the server has to be
+// tried again in time when it runs out of retransmissions. See webrtc-rs/rtc#294.
+
+/// A client holding an allocation granted at `at` with a 600 s lifetime, a permitted peer, and a
+/// channel to that peer bound at `at`. Nothing is left queued.
+fn client_with_bound_channel(at: Instant) -> Result<(Client, RelayedAddr, SocketAddr)> {
+    let (mut client, relayed_addr) = client_with_allocation(at)?;
+    let bind = bind_channel(&mut client, relayed_addr, at)?;
+    answer(&mut client, at, &bind, None, vec![])?;
+    while client.poll_write().is_some() {}
+    while client.poll_event().is_some() {}
+    Ok((client, relayed_addr, STALE_NONCE_PEER.parse().unwrap()))
+}
+
+/// Every request the client has queued, decoded. ChannelData and indications are skipped.
+fn drain_requests(client: &mut Client) -> Vec<Message> {
+    std::iter::from_fn(|| next_request(client)).collect()
+}
+
+/// A ChannelBind refresh that times out must be tried again before the server expires the
+/// channel.
+///
+/// A channel binding lasts 10 minutes on the server unless refreshed (RFC 8656 §12). `send`
+/// refreshes a `Ready` binding older than 300 s by moving it to `Refresh` and sending a
+/// ChannelBind. If that transaction times out, nothing reaches `handle_channel_bind_response`:
+/// `TransactionMap::handle_timeout` only removes the transaction. The binding stays in `Refresh`,
+/// which `send` treats as usable but never refreshes again, so it keeps sending ChannelData on a
+/// channel the server drops 10 minutes after the last successful bind. Relayed data then stops
+/// with no error.
+#[test]
+fn test_timed_out_channel_bind_refresh_is_retried_before_the_channel_expires() -> Result<()> {
+    let base = Instant::now();
+    let t = |secs| base + Duration::from_secs(secs);
+    let (mut client, relayed_addr, peer) = client_with_bound_channel(t(0))?;
+
+    // The server expires the channel at t(600) unless a ChannelBind succeeds before then.
+    let channel_expires = t(600);
+
+    // Keep the IP permission alive while dropping ChannelBind responses.
+    fn drain(client: &mut Client, now: Instant) -> Result<Vec<Message>> {
+        let requests = drain_requests(client);
+        for request in &requests {
+            if request.typ.method == METHOD_CREATE_PERMISSION {
+                answer(client, now, request, None, vec![])?;
+            }
+        }
+        Ok(requests)
+    }
+
+    // Run the client's own timers up to the send, so time never goes backwards.
+    let mut now = t(301);
+    while let Some(deadline) = client.poll_timeout() {
+        if deadline > now {
+            break;
+        }
+        client.handle_timeout(deadline)?;
+        drain(&mut client, deadline)?;
+    }
+    while client.poll_event().is_some() {}
+
+    // A send just past 300 s starts the refresh.
+    client.relay(relayed_addr)?.send_to(now, b"frame", peer)?;
+    let refresh = drain_requests(&mut client)
+        .into_iter()
+        .find(|msg| msg.typ.method == METHOD_CHANNEL_BIND)
+        .expect("a binding older than 300 s is refreshed on send")
+        .transaction_id;
+
+    // The server never answers ChannelBind. Send every 3 s, as ICE consent checks on the pair would, and
+    // drive the client's timers in between, until the channel has expired. After the refresh
+    // times out, any new ChannelBind counts, whether a send or a timer sent it.
+    let mut timed_out = false;
+    let mut rebinds = 0;
+    let mut count_rebinds = |requests: Vec<Message>, timed_out: bool| {
+        if timed_out {
+            rebinds += requests
+                .iter()
+                .filter(|msg| {
+                    msg.typ.method == METHOD_CHANNEL_BIND && msg.transaction_id != refresh
+                })
+                .count();
+        }
+    };
+    while now < channel_expires {
+        let next_send = now + Duration::from_secs(3);
+        while let Some(deadline) = client.poll_timeout() {
+            if deadline > next_send {
+                break;
+            }
+            client.handle_timeout(deadline)?;
+            while let Some(event) = client.poll_event() {
+                if matches!(event, Event::TransactionTimeout(id) if id == refresh) {
+                    timed_out = true;
+                }
+            }
+            count_rebinds(drain(&mut client, deadline)?, timed_out);
+        }
+        now = next_send;
+        client.relay(relayed_addr)?.send_to(now, b"frame", peer)?;
+        count_rebinds(drain_requests(&mut client), timed_out);
+    }
+
+    assert!(timed_out, "the unanswered ChannelBind refresh times out");
+    assert!(
+        rebinds > 0,
+        "after the refresh timed out, no ChannelBind was sent before the channel expired at \
+         600 s; the binding is stuck in {:?} and ChannelData now goes to a dead channel",
+        client.binding_mgr.find_by_addr(&peer).unwrap().state(),
+    );
+
+    client.close()
+}
+
+/// An allocation Refresh that times out must be tried again before the allocation expires.
+///
+/// The refresh timer moves forward when the request is sent (`Relay::handle_timeout`), not when
+/// it is answered. At the default spacing of half the lifetime, the next attempt after a timeout
+/// is due at the moment the server expires the allocation, so one lost refresh loses the relay.
+#[test]
+fn test_timed_out_allocation_refresh_is_retried_before_the_allocation_expires() -> Result<()> {
+    let base = Instant::now();
+    let t = |secs| base + Duration::from_secs(secs);
+    // Granted at t(0) with a 600 s lifetime, so the server expires it at t(600) unless a Refresh
+    // succeeds before then.
+    let (mut client, _relayed_addr, _peer) = client_with_bound_channel(t(0))?;
+    let allocation_expires = t(600);
+
+    // Drive every deadline the client reports, answering nothing, until the allocation expires.
+    let mut refreshes = vec![];
+    let mut timeouts = vec![];
+    while let Some(deadline) = client.poll_timeout() {
+        if deadline >= allocation_expires {
+            break;
+        }
+        client.handle_timeout(deadline)?;
+        for msg in drain_requests(&mut client) {
+            // Retransmissions repeat the same id; only a new id is a new attempt.
+            let id = msg.transaction_id;
+            if msg.typ.method == METHOD_REFRESH && !refreshes.iter().any(|(_, seen)| *seen == id) {
+                refreshes.push((deadline, id));
+            }
+        }
+        while let Some(event) = client.poll_event() {
+            if let Event::TransactionTimeout(id) = event {
+                timeouts.push(id);
+            }
+        }
+    }
+
+    let (first_at, first) = *refreshes
+        .first()
+        .expect("the allocation is refreshed at half its lifetime");
+    assert_eq!(first_at, t(300));
+    assert!(
+        timeouts.contains(&first),
+        "the unanswered Refresh times out"
+    );
+    assert!(
+        refreshes.len() > 1,
+        "after the Refresh at 300 s timed out, no new Refresh was sent before the allocation \
+         expired at 600 s"
+    );
+
+    client.close()
+}
+
+/// A keep-alive Refresh that times out is reported as an event carrying its transaction id and
+/// the allocation it was refreshing, so a caller can tell which relay is at risk.
+#[test]
+fn test_timed_out_allocation_refresh_is_reported_with_its_transaction_id() -> Result<()> {
+    let base = Instant::now();
+    let t = |secs| base + Duration::from_secs(secs);
+    let (mut client, relayed_addr, _peer) = client_with_bound_channel(t(0))?;
+
+    // Drive the timers through the first Refresh at 300 s and its timeout, answering nothing.
+    let mut first_refresh = None;
+    let mut failures = vec![];
+    while let Some(deadline) = client.poll_timeout() {
+        if deadline >= t(320) {
+            break;
+        }
+        client.handle_timeout(deadline)?;
+        for msg in drain_requests(&mut client) {
+            if msg.typ.method == METHOD_REFRESH && first_refresh.is_none() {
+                first_refresh = Some(msg.transaction_id);
+            }
+        }
+        while let Some(event) = client.poll_event() {
+            if let Event::RefreshAllocationError(id, relayed, err) = event {
+                failures.push((id, relayed, err));
+            }
+        }
+    }
+
+    let first_refresh = first_refresh.expect("the allocation is refreshed at half its lifetime");
+    let (id, relayed, err) = failures
+        .first()
+        .expect("the timed-out Refresh is reported as RefreshAllocationError");
+    assert_eq!(*id, first_refresh);
+    assert_eq!(*relayed, relayed_addr);
+    assert_eq!(*err, Error::ErrTimeout);
+
+    client.close()
+}
+
+/// A timer-driven permission refresh that times out is tried again before the next scheduled
+/// refresh, and is reported as an event.
+///
+/// Permissions last 300 s and are refreshed every 120 s. Waiting the full interval after a lost
+/// refresh leaves one more chance before the permission expires and the server drops the peer's
+/// traffic.
+#[test]
+fn test_timed_out_permission_refresh_is_retried_and_reported() -> Result<()> {
+    let base = Instant::now();
+    let t = |secs| base + Duration::from_secs(secs);
+    let (mut client, relayed_addr, _peer) = client_with_bound_channel(t(0))?;
+
+    let mut refreshes = vec![];
+    let mut failures = vec![];
+    while let Some(deadline) = client.poll_timeout() {
+        if deadline >= t(240) {
+            break;
+        }
+        client.handle_timeout(deadline)?;
+        for msg in drain_requests(&mut client) {
+            if msg.typ.method == METHOD_CREATE_PERMISSION
+                && !refreshes.iter().any(|(_, id)| *id == msg.transaction_id)
+            {
+                refreshes.push((deadline, msg.transaction_id));
+            }
+        }
+        while let Some(event) = client.poll_event() {
+            if let Event::RefreshPermissionsError(id, relayed, err) = event {
+                failures.push((id, relayed, err));
+            }
+        }
+    }
+
+    let (first_at, first) = *refreshes
+        .first()
+        .expect("permissions are refreshed every 120 s");
+    assert_eq!(first_at, t(120));
+    assert!(
+        refreshes.len() > 1,
+        "after the permission refresh at 120 s timed out, it wasn't tried again before 240 s"
+    );
+    let (id, relayed, err) = failures
+        .first()
+        .expect("the timed-out refresh is reported as RefreshPermissionsError");
+    assert_eq!(*id, first);
+    assert_eq!(*relayed, relayed_addr);
+    assert_eq!(*err, Error::ErrTimeout);
+
+    client.close()
 }
 
 /// The authenticated retry after a 401 is a new transaction, and RFC 8489 §6 wants every new
@@ -1733,9 +2005,16 @@ fn signed_requests() -> Result<Vec<(TestClient, Message)>> {
                 relay.create_permission(now, addr("198.51.100.2:6000"))?;
             }
             METHOD_CHANNEL_BIND => {
-                // Overdue, so it is refreshed.
+                // Keep the permission live until the channel refresh is due.
+                test.now = now + Duration::from_secs(240);
+                test.client
+                    .relay(addr(RELAYED))?
+                    .refresh_permissions(test.now)?;
+                let refresh = test.request();
+                test.receive(TURN_SERVER, &genuine(&refresh))?;
+                test.now = now + Duration::from_secs(301);
                 let mut relay = test.client.relay(addr(RELAYED))?;
-                relay.send_to(now + Duration::from_secs(301), b"", addr(PEER))?;
+                relay.send_to(test.now, b"", addr(PEER))?;
             }
             _ => {}
         }
@@ -2050,5 +2329,289 @@ fn test_messages_from_strangers_are_silently_discarded() -> Result<()> {
     assert_eq!(test.receive(STUN_SERVER, &malformed), Ok(()));
     test.client.send_binding_request(test.now)?;
     assert!(test.receive(STUN_SERVER, &malformed).is_err());
+    Ok(())
+}
+
+/// Requests a permission for `peer` and answers it with a success response.
+fn grant_permission(
+    client: &mut Client,
+    relayed_addr: RelayedAddr,
+    now: Instant,
+    peer: SocketAddr,
+) -> Result<()> {
+    let tid = client
+        .relay(relayed_addr)?
+        .create_permission(now, peer)?
+        .expect("a CreatePermission request for a new peer IP");
+    let request = next_request(client).expect("CreatePermission");
+    assert_eq!(request.transaction_id, tid);
+    answer(client, now, &request, None, vec![])
+}
+
+/// A TURN permission covers the peer's IP address and ignores the port (RFC 8656 §9), so once
+/// one port of an IP is permitted, every other port of that IP is reachable without another
+/// CreatePermission.
+#[test]
+fn test_permission_covers_every_port_of_the_peer_ip() -> Result<()> {
+    let base = Instant::now();
+    let (mut client, relayed_addr) = client_with_allocation(base)?;
+
+    let peer: SocketAddr = "10.0.0.5:4000".parse().unwrap();
+    let same_ip_other_port: SocketAddr = "10.0.0.5:4001".parse().unwrap();
+    let other_ip: SocketAddr = "10.0.0.6:4000".parse().unwrap();
+
+    grant_permission(&mut client, relayed_addr, base, peer)?;
+    match client.poll_event() {
+        Some(Event::CreatePermissionResponse(_, addr)) => assert_eq!(addr, peer),
+        other => panic!("expected CreatePermissionResponse, got {other:?}"),
+    }
+
+    client
+        .relay(relayed_addr)?
+        .send_to(base, b"x", same_ip_other_port)?;
+    assert!(
+        client.poll_write().is_some(),
+        "data for another port of a permitted IP must be sent"
+    );
+    while client.poll_write().is_some() {}
+
+    assert_eq!(
+        client
+            .relay(relayed_addr)?
+            .create_permission(base, same_ip_other_port)?,
+        None,
+        "the permission for the IP is already in place"
+    );
+    assert!(
+        client.poll_write().is_none(),
+        "no CreatePermission is sent for an already-permitted IP"
+    );
+
+    assert!(matches!(
+        client.relay(relayed_addr)?.send_to(base, b"x", other_ip),
+        Err(Error::ErrNoPermission)
+    ));
+
+    Ok(())
+}
+
+/// Refreshes carry one XOR-PEER-ADDRESS per permitted IP, not one per port seen.
+#[test]
+fn test_permission_refresh_sends_one_peer_address_per_ip() -> Result<()> {
+    let base = Instant::now();
+    let t = |secs| base + Duration::from_secs(secs);
+    let (mut client, relayed_addr) = client_with_allocation(base)?;
+
+    grant_permission(
+        &mut client,
+        relayed_addr,
+        t(0),
+        "10.0.0.5:4000".parse().unwrap(),
+    )?;
+    assert_eq!(
+        client
+            .relay(relayed_addr)?
+            .create_permission(t(0), "10.0.0.5:4001".parse().unwrap())?,
+        None
+    );
+    grant_permission(
+        &mut client,
+        relayed_addr,
+        t(0),
+        "10.0.0.6:5000".parse().unwrap(),
+    )?;
+
+    client.relay(relayed_addr)?.handle_timeout(t(120));
+    let transmit = client
+        .poll_write()
+        .expect("permissions are refreshed after the refresh interval");
+    let mut msg = Message::new();
+    msg.raw = transmit.message.to_vec();
+    msg.decode()?;
+    assert_eq!(msg.typ.method, METHOD_CREATE_PERMISSION);
+
+    let mut ips = HashSet::new();
+    let mut count = 0;
+    for attr in msg
+        .attributes
+        .0
+        .iter()
+        .filter(|attr| attr.typ == ATTR_XOR_PEER_ADDRESS)
+    {
+        count += 1;
+        let mut one = Message::new();
+        one.transaction_id = msg.transaction_id;
+        one.add(ATTR_XOR_PEER_ADDRESS, &attr.value);
+        let mut peer = crate::proto::peeraddr::PeerAddress::default();
+        peer.get_from(&one)?;
+        ips.insert(peer.ip);
+    }
+    assert_eq!(count, 2, "one XOR-PEER-ADDRESS per permitted IP");
+    assert_eq!(
+        ips,
+        HashSet::from([
+            "10.0.0.5".parse::<std::net::IpAddr>().unwrap(),
+            "10.0.0.6".parse().unwrap(),
+        ])
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_pending_permission_is_shared_and_can_be_retried_after_failure() -> Result<()> {
+    let now = Instant::now();
+    let (mut client, relay) = client_with_allocation(now)?;
+    let first = "10.0.0.5:4000".parse().unwrap();
+    let second = "10.0.0.5:4001".parse().unwrap();
+    let id = client.relay(relay)?.create_permission(now, first)?.unwrap();
+    let request = next_request(&mut client).unwrap();
+    assert_eq!(client.relay(relay)?.create_permission(now, second)?, None);
+    assert!(client.poll_write().is_none());
+    assert!(matches!(
+        client.relay(relay)?.send_to(now, b"x", second),
+        Err(Error::ErrNoPermission)
+    ));
+
+    answer(
+        &mut client,
+        now,
+        &request,
+        Some((stun::error_code::CODE_FORBIDDEN, "first")),
+        vec![],
+    )?;
+    assert!(matches!(client.poll_event(), Some(Event::CreatePermissionError(tid, _)) if tid == id));
+
+    grant_permission(&mut client, relay, now, second)?;
+    assert!(
+        matches!(client.poll_event(), Some(Event::CreatePermissionResponse(_, addr)) if addr == second)
+    );
+    // A delayed duplicate of the old error cannot revoke the new grant.
+    answer(
+        &mut client,
+        now,
+        &request,
+        Some((stun::error_code::CODE_FORBIDDEN, "first")),
+        vec![],
+    )?;
+    assert!(client.poll_event().is_none());
+    client.relay(relay)?.send_to(now, b"x", first)?;
+    Ok(())
+}
+
+#[test]
+fn test_permission_refresh_and_nonce_retry_skip_pending_ips() -> Result<()> {
+    let start = Instant::now();
+    let (mut client, relay) = client_with_allocation(start)?;
+    let granted: SocketAddr = "10.0.0.5:4000".parse().unwrap();
+    grant_permission(&mut client, relay, start, granted)?;
+    let now = start + Duration::from_secs(120);
+    client
+        .relay(relay)?
+        .create_permission(now, "10.0.0.6:5000".parse().unwrap())?;
+    let _pending = next_request(&mut client).unwrap();
+    client.relay(relay)?.handle_timeout(now);
+    let refresh = next_request(&mut client).expect("refresh");
+    answer(
+        &mut client,
+        now,
+        &refresh,
+        Some((CODE_STALE_NONCE, "second")),
+        vec![],
+    )?;
+    let retry = next_request(&mut client).expect("refresh retry");
+    for msg in [refresh, retry] {
+        assert_eq!(
+            msg.attributes
+                .0
+                .iter()
+                .filter(|attr| attr.typ == ATTR_XOR_PEER_ADDRESS)
+                .count(),
+            1
+        );
+        let mut peer = crate::proto::peeraddr::PeerAddress::default();
+        peer.get_from(&msg)?;
+        assert_eq!(SocketAddr::new(peer.ip, peer.port), granted);
+    }
+    Ok(())
+}
+
+#[test]
+fn test_permission_expires_unless_a_refresh_succeeds() -> Result<()> {
+    let start = Instant::now();
+    let t = |s| start + Duration::from_secs(s);
+    let (mut client, relay) = client_with_allocation(start)?;
+    let peer = "10.0.0.5:4000".parse().unwrap();
+    grant_permission(&mut client, relay, start, peer)?;
+    client.relay(relay)?.refresh_permissions(t(120))?;
+    let refresh = next_request(&mut client).unwrap();
+    answer(&mut client, t(120), &refresh, None, vec![])?;
+    client.relay(relay)?.refresh_permissions(t(240))?;
+    let failed = next_request(&mut client).unwrap();
+    answer(
+        &mut client,
+        t(240),
+        &failed,
+        Some((stun::error_code::CODE_FORBIDDEN, "first")),
+        vec![],
+    )?;
+    assert_eq!(client.relay(relay)?.create_permission(t(419), peer)?, None);
+    assert!(matches!(
+        client.relay(relay)?.send_to(t(420), b"x", peer),
+        Err(Error::ErrNoPermission)
+    ));
+    client.relay(relay)?.refresh_permissions(t(420))?;
+    assert!(client.poll_write().is_none());
+    grant_permission(&mut client, relay, t(420), peer)?;
+    Ok(())
+}
+
+#[test]
+fn test_channel_bind_renews_permission_for_other_ports() -> Result<()> {
+    let start = Instant::now();
+    let (mut client, relay) = client_with_allocation(start)?;
+    let bind = bind_channel(&mut client, relay, start)?;
+    answer(
+        &mut client,
+        start + Duration::from_secs(1),
+        &bind,
+        None,
+        vec![],
+    )?;
+    let other = "127.0.0.1:60001".parse().unwrap();
+    client
+        .relay(relay)?
+        .send_to(start + Duration::from_secs(300), b"x", other)?;
+    assert!(matches!(
+        client
+            .relay(relay)?
+            .send_to(start + Duration::from_secs(301), b"x", other),
+        Err(Error::ErrNoPermission)
+    ));
+    Ok(())
+}
+
+#[test]
+fn test_old_refresh_error_does_not_revoke_a_new_grant() -> Result<()> {
+    let start = Instant::now();
+    let (mut client, relay) = client_with_allocation(start)?;
+    let first = "10.0.0.5:4000".parse().unwrap();
+    let second = "10.0.0.5:4001".parse().unwrap();
+    grant_permission(&mut client, relay, start, first)?;
+    client
+        .relay(relay)?
+        .refresh_permissions(start + Duration::from_secs(299))?;
+    let refresh = next_request(&mut client).expect("refresh before expiry");
+
+    let now = start + Duration::from_secs(300);
+    grant_permission(&mut client, relay, now, second)?;
+    answer(
+        &mut client,
+        now,
+        &refresh,
+        Some((stun::error_code::CODE_FORBIDDEN, "first")),
+        vec![],
+    )?;
+    client.relay(relay)?.send_to(now, b"x", first)?;
     Ok(())
 }
