@@ -2177,8 +2177,6 @@ impl WrtcPeer {
                                                     ping_age_ms
                                                 );
                                                 ws_probe_c.store(0, Ordering::SeqCst);
-                                                ws_ping_awaiting_pong_at = None;
-                                                ws_ping_sent_for_probe = false;
                                                 break;
                                             }
                                         }
@@ -2196,8 +2194,6 @@ impl WrtcPeer {
                                                     probe_age_ms
                                                 );
                                                 ws_probe_c.store(0, Ordering::SeqCst);
-                                                ws_ping_awaiting_pong_at = None;
-                                                ws_ping_sent_for_probe = false;
                                                 break;
                                             } else if !ws_ping_sent_for_probe
                                                 && probe_age_ms >= WRTC_COLIBRI_WS_PROBE_PING_DELAY_MS
@@ -3880,15 +3876,18 @@ impl WrtcPeer {
 
         let elapsed_ms = self.start_instant.elapsed().as_millis() as u64;
         self.last_video_tx_ms.store(elapsed_ms, Ordering::Relaxed);
-        let _ = self
-            .force_keyframe_remaining
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                if n > 0 {
-                    Some(n - 1)
-                } else {
-                    None
-                }
-            });
+        let mut cur = self.force_keyframe_remaining.load(Ordering::Relaxed);
+        while cur > 0 {
+            match self.force_keyframe_remaining.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
+        }
         // КРИТИЧНО: Всегда маркируем каждый RTP-пакет как самодостаточный VP8 Keyframe (P=0, 1920x1080).
         // Использование P-frame (VP8_INTERFRAME_HEADER, P=1) приводит к тому, что при потере даже одного
         // UDP-пакета на участке Server->JVB или JVB->Client фильтр Vp8AdaptiveTrackProjectionContext в JVB

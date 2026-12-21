@@ -45,14 +45,12 @@ struct ActiveTunSession {
     vpn_service_ref: GlobalRef,
     auth: AuthResponse,
     include_nets: Vec<IpNet>,
-    user_excludes: Vec<IpNet>,
     base_exclude_nets: Vec<IpNet>,
     dns_str: String,
     bypass_ips: Arc<std::sync::Mutex<Vec<(IpAddr, u8)>>>,
     tx_cmd: mpsc::UnboundedSender<TunSwapRequest>,
     worker_stop: Arc<tokio::sync::Notify>,
     worker_handle: tokio::task::JoinHandle<()>,
-    applied_gen: u64,
 }
 
 impl ActiveTunSession {
@@ -841,13 +839,12 @@ impl TunFactory for AndroidCallbackTunFactory {
 
         // --- 1. Асинхронная подготовка (БЕЗ JNI) ---
         let include_nets = self.resolve_to_ipnet(&self.config.main.route_for).await;
-        let user_excludes = self
+        let base_exclude_nets = self
             .resolve_to_ipnet(&self.config.main.exclude_route_for)
             .await;
         if TUN_SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
             return Err(anyhow::anyhow!("TUN creation aborted: shutdown requested"));
         }
-        let base_exclude_nets = user_excludes.clone();
 
         let bypass_list = {
             let mut guard = self.bypass_ips.lock().unwrap();
@@ -944,21 +941,18 @@ impl TunFactory for AndroidCallbackTunFactory {
         *active_tun_abort_slot().lock().unwrap() =
             Some((worker_handle.abort_handle(), worker_stop.clone()));
 
-        let current_gen = DIRTY_GEN.load(Ordering::Acquire);
         let session = ActiveTunSession {
             owner_id: self.owner_id,
             jvm: self.jvm.clone(),
             vpn_service_ref: self.vpn_service_ref.clone(),
             auth: auth.clone(),
             include_nets,
-            user_excludes,
             base_exclude_nets,
             dns_str,
             bypass_ips: self.bypass_ips.clone(),
             tx_cmd,
             worker_stop,
             worker_handle,
-            applied_gen: current_gen,
         };
 
         if TUN_SHUTDOWN_REQUESTED.load(Ordering::Acquire) {

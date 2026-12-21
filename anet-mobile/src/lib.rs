@@ -139,6 +139,7 @@ fn client_state_code(state: ClientState) -> i32 {
     }
 }
 
+#[cfg(test)]
 fn format_bytes(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     const MIB: f64 = 1024.0 * 1024.0;
@@ -155,6 +156,7 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+#[cfg(test)]
 fn format_bytes_per_sec(bytes_per_sec: f64) -> String {
     const KIB: f64 = 1024.0;
     const MIB: f64 = 1024.0 * 1024.0;
