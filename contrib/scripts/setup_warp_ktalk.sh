@@ -18,22 +18,33 @@
 #   - Режим --check: только проверка текущих маршрутов и TLS-доступности.
 #
 # Использование:
-#   sudo ./contrib/scripts/setup_warp_ktalk.sh
-#   sudo ./contrib/scripts/setup_warp_ktalk.sh --check
-#   sudo EXTRA_KTALK_HOSTS="room.ktalk.ru" ./contrib/scripts/setup_warp_ktalk.sh
+#   sudo ./contrib/scripts/setup_warp_ktalk.sh --on     # включить (по умолчанию)
+#   sudo ./contrib/scripts/setup_warp_ktalk.sh --off    # отключить WARP (KTalk пойдёт через EXT_IF)
+#   sudo ./contrib/scripts/setup_warp_ktalk.sh --check  # проверить маршруты и TLS
+#   sudo EXTRA_KTALK_HOSTS="room.ktalk.ru" ./contrib/scripts/setup_warp_ktalk.sh --on
 # ==============================================================================
 set -euo pipefail
 
-MODE="apply"
-if [ "${1:-}" = "--check" ]; then
-    MODE="check"
-elif [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
-    sed -n '2,25p' "$0"
-    exit 0
-elif [ -n "${1:-}" ]; then
-    echo "[-] Неизвестный аргумент: $1 (поддерживаются: --check, --help)" >&2
-    exit 1
-fi
+MODE="on"
+case "${1:-}" in
+    ""|--on)
+        MODE="on"
+        ;;
+    --off)
+        MODE="off"
+        ;;
+    --check)
+        MODE="check"
+        ;;
+    -h|--help)
+        sed -n '2,27p' "$0"
+        exit 0
+        ;;
+    *)
+        echo "[-] Неизвестный аргумент: $1 (поддерживаются: --on, --off, --check, --help)" >&2
+        exit 1
+        ;;
+esac
 
 WG_IF="${WG_IF:-wgcf-profile}"
 WG_CONF="${WG_CONF:-/etc/wireguard/${WG_IF}.conf}"
@@ -169,11 +180,39 @@ cidr_in_list() {
     return 1
 }
 
+cleanup_warp_routing() {
+    # Удаляем catch-all правила wg-quick (если остались) и правила нашей таблицы
+    while ip -4 rule del not fwmark 51820 table 51820 2>/dev/null; do :; done
+    while ip -6 rule del not fwmark 51820 table 51820 2>/dev/null; do :; done
+    while ip -4 rule del table "$TABLE_ID" 2>/dev/null; do :; done
+    ip -4 route flush table "$TABLE_ID" 2>/dev/null || true
+
+    # Удаляем per-subnet маршруты через $WG_IF из таблицы main (кроме адреса самого интерфейса)
+    while read -r stale_cidr; do
+        [ -n "$stale_cidr" ] || continue
+        ip -4 route del "$stale_cidr" dev "$WG_IF" 2>/dev/null || true
+    done < <(ip -4 route show dev "$WG_IF" proto boot 2>/dev/null | awk '$1 != "default" {print $1}'; \
+             ip -4 route show dev "$WG_IF" scope link 2>/dev/null | awk '$0 !~ /proto kernel/ && $1 ~ /\// {print $1}')
+    ip -4 route flush cache
+}
+
+cleanup_warp_iptables() {
+    while iptables -t nat -D POSTROUTING -o "$WG_IF" -j MASQUERADE 2>/dev/null; do :; done
+    while iptables -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
+    while iptables -t mangle -D OUTPUT -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
+    for mss_val in "$ROUTE_ADVMSS" 1160 1080; do
+        while iptables -t mangle -D OUTPUT -o "$WG_IF" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss_val" 2>/dev/null; do :; done
+        while iptables -t mangle -D FORWARD -o "$WG_IF" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss_val" 2>/dev/null; do :; done
+        while iptables -t mangle -D FORWARD -i "$WG_IF" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss_val" 2>/dev/null; do :; done
+    done
+}
+
 verify_routes_and_probes() {
+    local expected_dev="${1:-$WG_IF}"
     local failures=0
     local checked=0
     echo ""
-    echo "[*] Проверка маршрутов до хостов KTalk (ожидается dev ${WG_IF}):"
+    echo "[*] Проверка маршрутов до хостов KTalk (ожидается dev ${expected_dev}):"
     local h ip route_line
     for h in "${KTALK_HOSTS[@]}"; do
         ip="$(resolve_ipv4_list "$h" | head -n1 || true)"
@@ -181,7 +220,7 @@ verify_routes_and_probes() {
         is_valid_public_ipv4 "$ip" || continue
         checked=$((checked + 1))
         route_line="$(ip -4 route get "$ip" 2>/dev/null | head -n1 || true)"
-        if grep -qw "dev ${WG_IF}" <<<"$route_line"; then
+        if grep -qw "dev ${expected_dev}" <<<"$route_line"; then
             printf "  [OK]   %-32s %-15s %s\n" "$h" "$ip" "$route_line"
         else
             printf "  [FAIL] %-32s %-15s %s\n" "$h" "$ip" "$route_line"
@@ -203,7 +242,7 @@ verify_routes_and_probes() {
 
     if [ "$failures" -gt 0 ]; then
         echo ""
-        echo "[-] ВНИМАНИЕ: ${failures} хост(ов) KTalk всё ещё идут мимо ${WG_IF}!" >&2
+        echo "[-] ВНИМАНИЕ: ${failures} хост(ов) KTalk всё ещё идут мимо ${expected_dev}!" >&2
         return 1
     fi
     return 0
@@ -211,14 +250,42 @@ verify_routes_and_probes() {
 
 if [ "$MODE" = "check" ]; then
     echo "[*] Режим --check (WG_IF=${WG_IF}, EXT_IF=${EXT_IF}, TABLE_ID=${TABLE_ID})"
-    ip link show "$WG_IF" >/dev/null 2>&1 || { echo "[-] Интерфейс ${WG_IF} не найден" >&2; exit 1; }
-    verify_routes_and_probes
+    if ip link show "$WG_IF" >/dev/null 2>&1 && ip -4 rule show | grep -qw "lookup ${TABLE_ID}"; then
+        echo "[*] Статус: WARP ВКЛЮЧЁН (${WG_IF}, table ${TABLE_ID})"
+        verify_routes_and_probes "$WG_IF"
+    else
+        echo "[*] Статус: WARP ВЫКЛЮЧЕН (прямой маршрут через ${EXT_IF})"
+        verify_routes_and_probes "$EXT_IF"
+    fi
     exit $?
 fi
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "[-] Запустите скрипт от root (sudo $0)." >&2
     exit 1
+fi
+
+if [ "$MODE" = "off" ]; then
+    echo "[1/3] Удаляем policy routing (table ${TABLE_ID}) и маршруты через ${WG_IF}..."
+    cleanup_warp_routing
+
+    echo "[2/3] Удаляем NAT/TCPMSS правила для ${WG_IF} (FORWARD/MASQUERADE для anet+ -> ${EXT_IF} не трогаем)..."
+    cleanup_warp_iptables
+
+    echo "[3/3] Опускаем интерфейс ${WG_IF}..."
+    if ip link show "$WG_IF" >/dev/null 2>&1; then
+        wg-quick down "$WG_IF" 2>/dev/null || ip link del "$WG_IF" 2>/dev/null || true
+    else
+        echo "    Интерфейс ${WG_IF} уже выключен."
+    fi
+
+    verify_routes_and_probes "$EXT_IF"
+
+    echo ""
+    echo "[+] WARP для KTalk отключён (трафик идёт напрямую через ${EXT_IF})."
+    echo "    Перезапустите anet-vpn.service, чтобы перепривязать WRTC-сокет к ${EXT_IF}:"
+    echo "    sudo systemctl restart anet-vpn.service"
+    exit 0
 fi
 
 if [ ! -f "$WG_CONF" ]; then
@@ -256,18 +323,7 @@ for f in /proc/sys/net/ipv4/conf/*/rp_filter; do
 done
 
 echo "[4/6] Пересобираем policy routing (table ${TABLE_ID}) и маршруты в main (MTU ${ROUTE_MTU} / advmss ${ROUTE_ADVMSS})..."
-# Удаляем catch-all правила wg-quick (если остались) и старые правила нашей таблицы
-while ip -4 rule del not fwmark 51820 table 51820 2>/dev/null; do :; done
-while ip -6 rule del not fwmark 51820 table 51820 2>/dev/null; do :; done
-while ip -4 rule del table "$TABLE_ID" 2>/dev/null; do :; done
-ip -4 route flush table "$TABLE_ID" 2>/dev/null || true
-
-# Удаляем устаревшие per-subnet маршруты через $WG_IF из таблицы main (кроме адреса самого интерфейса)
-while read -r stale_cidr; do
-    [ -n "$stale_cidr" ] || continue
-    ip -4 route del "$stale_cidr" dev "$WG_IF" 2>/dev/null || true
-done < <(ip -4 route show dev "$WG_IF" proto boot 2>/dev/null | awk '$1 != "default" {print $1}'; \
-         ip -4 route show dev "$WG_IF" scope link 2>/dev/null | awk '$0 !~ /proto kernel/ && $1 ~ /\// {print $1}')
+cleanup_warp_routing
 
 # При необходимости дообнаруживаем новые /24 по списку известных доменов KTalk
 DISCOVERED_CIDRS=()
@@ -334,17 +390,9 @@ fi
 while iptables -t nat -D POSTROUTING -s "$ANET_SUBNET" -o "$EXT_IF" -j MASQUERADE 2>/dev/null; do :; done
 iptables -t nat -A POSTROUTING -s "$ANET_SUBNET" -o "$EXT_IF" -j MASQUERADE
 
-while iptables -t nat -D POSTROUTING -o "$WG_IF" -j MASQUERADE 2>/dev/null; do :; done
+# Чистим старые NAT/TCPMSS для $WG_IF и выставляем актуальные значения под MTU WARP (1240 -> 1160) и anet+ (1040)
+cleanup_warp_iptables
 iptables -t nat -A POSTROUTING -o "$WG_IF" -j MASQUERADE
-
-# Чистим старые правила TCPMSS и выставляем явные значения под MTU WARP (1240 -> 1160) и anet+ (1040)
-while iptables -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
-while iptables -t mangle -D OUTPUT -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; do :; done
-for mss_val in "$ROUTE_ADVMSS" 1160 1080; do
-    while iptables -t mangle -D OUTPUT -o "$WG_IF" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss_val" 2>/dev/null; do :; done
-    while iptables -t mangle -D FORWARD -o "$WG_IF" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss_val" 2>/dev/null; do :; done
-    while iptables -t mangle -D FORWARD -i "$WG_IF" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss_val" 2>/dev/null; do :; done
-done
 for mss_val in "$ANET_TCP_MSS" 1040 1000; do
     while iptables -t mangle -D FORWARD -i anet+ -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss_val" 2>/dev/null; do :; done
     while iptables -t mangle -D FORWARD -o anet+ -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss_val" 2>/dev/null; do :; done
@@ -357,7 +405,7 @@ iptables -t mangle -I FORWARD 3 -i anet+ -p tcp --tcp-flags SYN,RST SYN -j TCPMS
 iptables -t mangle -I FORWARD 4 -o anet+ -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$ANET_TCP_MSS"
 
 echo "[6/6] Финальная проверка маршрутов и доступности..."
-verify_routes_and_probes
+verify_routes_and_probes "$WG_IF"
 
 echo ""
 echo "[+] Готово. Если anet-vpn.service уже запущен, перезапустите его для перепривязки WRTC-сокета к ${WG_IF}:"
