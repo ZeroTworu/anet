@@ -358,7 +358,7 @@ jobs:
 
   build-macos-client:
     name: "Build macOS Client (Universal)"
-    runs-on: "macos-latest"
+    runs-on: "macos-15-intel"
     needs: "test"
     steps:
       - uses: "actions/checkout@v6"
