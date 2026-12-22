@@ -65,6 +65,10 @@ pub mod client;
 /// The TURN-specific STUN attributes, methods and ChannelData framing.
 pub mod proto;
 pub mod server;
+/// TURN over TLS (`turns:`), behind the `tls` feature: trust, server names, the rustls client
+/// config, and the Sans-I/O handshake and stream session.
+#[cfg(feature = "tls")]
+pub mod tls;
 
 /// Compile-time marker verifying that the workspace is linked against the patched
 /// `patches/rtc-turn` crate rather than upstream `crates.io` `rtc-turn`.

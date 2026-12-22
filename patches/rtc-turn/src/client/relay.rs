@@ -55,6 +55,9 @@ fn allocation_refresh_interval(lifetime: Duration, interval_cap: Option<Duration
 // RelayState is a set of params use by Relay
 pub(crate) struct RelayState {
     pub(crate) relayed_addr: RelayedAddr,
+    /// The long-term credential key the allocation's requests are signed with; empty for an
+    /// allocation the server granted without authentication (RFC 8656 §7.2), whose requests
+    /// carry no USERNAME, REALM, NONCE or MESSAGE-INTEGRITY.
     pub(crate) long_term_integrity_key: Vec<u8>,
     pub(crate) nonce: Nonce,
     pub(crate) lifetime: Duration,
@@ -117,6 +120,17 @@ impl RelayState {
             return true;
         }
         false
+    }
+
+    /// Whether the allocation's requests carry long-term credentials.
+    pub(super) fn is_authenticated(&self) -> bool {
+        !self.long_term_integrity_key.is_empty()
+    }
+
+    /// The key a response to one of the allocation's requests is checked with, if it has one.
+    pub(super) fn integrity_key(&self) -> Option<Vec<u8>> {
+        self.is_authenticated()
+            .then(|| self.long_term_integrity_key.clone())
     }
 
     pub(super) fn set_nonce_from_msg(&mut self, msg: &Message) {
@@ -401,13 +415,15 @@ impl Relay<'_> {
                     }));
                 }
 
-                setters.push(Box::new(username));
-                setters.push(Box::new(realm));
-                setters.push(Box::new(relay.nonce.clone()));
-                setters.push(Box::new(MessageIntegrity::new_raw_integrity_with_provider(
-                    relay.long_term_integrity_key.clone(),
-                    self.client.crypto_provider.crypto(),
-                )));
+                if relay.is_authenticated() {
+                    setters.push(Box::new(username));
+                    setters.push(Box::new(realm));
+                    setters.push(Box::new(relay.nonce.clone()));
+                    setters.push(Box::new(MessageIntegrity::new_raw_integrity_with_provider(
+                        relay.long_term_integrity_key.clone(),
+                        self.client.crypto_provider.crypto(),
+                    )));
+                }
                 setters.push(Box::new(FINGERPRINT));
 
                 let mut msg = Message::new();
@@ -416,7 +432,7 @@ impl Relay<'_> {
             };
 
             let retry = retry.unwrap_or_else(|| StaleNonceRetry::first(msg.transaction_id));
-            let integrity_key = relay.long_term_integrity_key.clone();
+            let integrity_key = relay.integrity_key();
             if let PermissionRequest::Create(peer) = &request {
                 relay.pending_permissions.insert(peer.ip(), retry.first_id);
             }
@@ -425,7 +441,7 @@ impl Relay<'_> {
                 &msg,
                 server,
                 TransactionType::CreatePermissionRequest(self.relayed_addr, request, retry),
-                Some(integrity_key),
+                integrity_key,
             ))
         } else {
             Err(Error::ErrConnClosed)
@@ -497,29 +513,33 @@ impl Relay<'_> {
     ) -> Result<()> {
         let (username, realm) = (self.client.username(), self.client.realm());
         if let Some(relay) = self.client.relays.get_mut(&self.relayed_addr) {
-            let mut msg = Message::new();
-            msg.build(&[
+            let mut setters: Vec<Box<dyn Setter + '_>> = vec![
                 Box::new(TransactionId::new()),
                 Box::new(MessageType::new(METHOD_REFRESH, CLASS_REQUEST)),
                 Box::new(proto::lifetime::Lifetime(lifetime)),
-                Box::new(username),
-                Box::new(realm),
-                Box::new(relay.nonce.clone()),
-                Box::new(MessageIntegrity::new_raw_integrity_with_provider(
+            ];
+            if relay.is_authenticated() {
+                setters.push(Box::new(username));
+                setters.push(Box::new(realm));
+                setters.push(Box::new(relay.nonce.clone()));
+                setters.push(Box::new(MessageIntegrity::new_raw_integrity_with_provider(
                     relay.long_term_integrity_key.clone(),
                     self.client.crypto_provider.crypto(),
-                )),
-                Box::new(FINGERPRINT),
-            ])?;
+                )));
+            }
+            setters.push(Box::new(FINGERPRINT));
+            let mut msg = Message::new();
+            msg.build(&setters)?;
+            drop(setters);
 
             let retry = retry.unwrap_or_else(|| StaleNonceRetry::first(msg.transaction_id));
-            let integrity_key = relay.long_term_integrity_key.clone();
+            let integrity_key = relay.integrity_key();
             let _ = self.client.perform_transaction(
                 now,
                 &msg,
                 self.client.turn_server_addr()?,
                 TransactionType::RefreshRequest(self.relayed_addr, lifetime, retry),
-                Some(integrity_key),
+                integrity_key,
             );
 
             Ok(())
@@ -674,7 +694,7 @@ impl Relay<'_> {
         retry: Option<StaleNonceRetry>,
     ) -> Result<()> {
         let (msg, turn_server_addr) = {
-            let setters: Vec<Box<dyn Setter + '_>> = vec![
+            let mut setters: Vec<Box<dyn Setter + '_>> = vec![
                 Box::new(TransactionId::new()),
                 Box::new(MessageType::new(METHOD_CHANNEL_BIND, CLASS_REQUEST)),
                 Box::new(proto::peeraddr::PeerAddress {
@@ -682,17 +702,19 @@ impl Relay<'_> {
                     port: bind_addr.port(),
                 }),
                 Box::new(proto::channum::ChannelNumber(bind_number)),
-                Box::new(self.client.username()),
-                Box::new(self.client.realm()),
-                Box::new(nonce),
+            ];
+            if !long_term_integrity_key.is_empty() {
+                setters.push(Box::new(self.client.username()));
+                setters.push(Box::new(self.client.realm()));
+                setters.push(Box::new(nonce));
                 // Built here rather than by the caller: it borrows `crypto_provider`, and that
                 // borrow must end with `setters` so the `&mut self` transaction below is free.
-                Box::new(MessageIntegrity::new_raw_integrity_with_provider(
+                setters.push(Box::new(MessageIntegrity::new_raw_integrity_with_provider(
                     long_term_integrity_key.clone(),
                     self.client.crypto_provider.crypto(),
-                )),
-                Box::new(FINGERPRINT),
-            ];
+                )));
+            }
+            setters.push(Box::new(FINGERPRINT));
 
             let mut msg = Message::new();
             msg.build(&setters)?;
@@ -707,7 +729,7 @@ impl Relay<'_> {
             &msg,
             turn_server_addr,
             TransactionType::ChannelBindRequest(relayed_addr, bind_addr, retry),
-            Some(long_term_integrity_key),
+            (!long_term_integrity_key.is_empty()).then_some(long_term_integrity_key),
         );
 
         Ok(())

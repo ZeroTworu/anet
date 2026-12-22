@@ -29,6 +29,8 @@ pub(crate) enum TransactionType {
     AllocateRequest {
         nonce: TextAttribute,
         allocation: TransactionId,
+        /// How many times the Allocate has already been rejected with 438 (Stale Nonce).
+        rejections: u16,
     },
     CreatePermissionRequest(RelayedAddr, PermissionRequest, StaleNonceRetry),
     /// The allocation, and the lifetime the request asked for: zero when it is a `close()`.

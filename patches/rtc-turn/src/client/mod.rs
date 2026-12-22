@@ -38,7 +38,7 @@ use binding::*;
 use permission::PermissionRequest;
 use transaction::*;
 
-use crate::client::relay::{Relay, RelayState};
+use crate::client::relay::{MAX_RETRY_ATTEMPTS, Relay, RelayState};
 use crate::proto::PROTO_UDP;
 use crate::proto::chandata::*;
 use crate::proto::channum::ChannelNumber;
@@ -50,7 +50,7 @@ use crate::proto::reqtrans::RequestedTransport;
 use shared::error::{Error, Result};
 use shared::util::lookup_host;
 use shared::{TransportContext, TransportMessage, TransportProtocol};
-use stun::error_code::ErrorCodeAttribute;
+use stun::error_code::{CODE_STALE_NONCE, CODE_UNAUTHORIZED, ErrorCodeAttribute};
 use stun::fingerprint::FINGERPRINT;
 
 const DEFAULT_RTO_IN_MS: u64 = 200;
@@ -190,6 +190,20 @@ pub struct Client {
     relays: HashMap<RelayedAddr, RelayState>,
     transmits: VecDeque<TransportMessage<BytesMut>>,
     events: VecDeque<Event>,
+}
+
+/// Returns the typed rejection an Allocate error response carries, if it has a readable
+/// ERROR-CODE attribute with a STUN error code, 300 to 699 (RFC 8489 §14.8).
+fn allocate_rejection(response: &Message) -> Option<Error> {
+    let mut code = ErrorCodeAttribute::default();
+    code.get_from(response).ok()?;
+    if !(300..=699).contains(&code.code.0) {
+        return None;
+    }
+    Some(Error::ErrTurnAllocateRejected {
+        code: code.code.0,
+        reason: String::from_utf8_lossy(&code.reason).into_owned(),
+    })
 }
 
 impl Client {
@@ -629,8 +643,13 @@ impl Client {
 
         // Each allocation carries the integrity it will sign its own Refresh /
         // CreatePermission / ChannelBind with, so they have to be re-signed too — otherwise
-        // the next refresh would still present the retired credential.
-        for relay in self.relays.values_mut() {
+        // the next refresh would still present the retired credential. An allocation granted
+        // without authentication signs nothing and stays that way.
+        for relay in self
+            .relays
+            .values_mut()
+            .filter(|relay| relay.is_authenticated())
+        {
             relay.long_term_integrity_key = long_term_integrity_key.clone();
         }
 
@@ -692,135 +711,200 @@ impl Client {
     ) -> Result<()> {
         match allocate_state {
             TransactionType::AllocateAttempt => {
-                // Anonymous allocate failed, trying to authenticate. The anonymous request's id
-                // is the one allocate() handed out, so an error here names it as it is.
+                // The anonymous request's id is the one allocate() handed out, so an event about
+                // it names it as it is.
+                let allocation = response.transaction_id;
+                if response.typ.class == CLASS_SUCCESS_RESPONSE {
+                    // A server MAY grant an allocation without authentication (RFC 8656 §7.2).
+                    return self.complete_allocation(now, &response, allocation, None);
+                }
+
+                // Only a 401 asks for credentials (RFC 8489 §9.2.5); any other error ends the
+                // allocation.
+                let mut code = ErrorCodeAttribute::default();
+                if code.get_from(&response).is_err() || code.code != CODE_UNAUTHORIZED {
+                    let err = allocate_rejection(&response)
+                        .unwrap_or_else(|| Error::Other(format!("{}", response.typ)));
+                    self.events.push_back(Event::AllocateError(allocation, err));
+                    return Ok(());
+                }
+
                 let nonce = match Nonce::get_from_as(&response, ATTR_NONCE) {
                     Ok(nonce) => nonce,
                     Err(err) => {
-                        self.events
-                            .push_back(Event::AllocateError(response.transaction_id, err));
+                        let err = allocate_rejection(&response).unwrap_or(err);
+                        self.events.push_back(Event::AllocateError(allocation, err));
                         return Ok(());
                     }
                 };
                 self.realm = match Realm::get_from_as(&response, ATTR_REALM) {
                     Ok(realm) => realm,
                     Err(err) => {
-                        self.events
-                            .push_back(Event::AllocateError(response.transaction_id, err));
+                        let err = allocate_rejection(&response).unwrap_or(err);
+                        self.events.push_back(Event::AllocateError(allocation, err));
                         return Ok(());
                     }
                 };
 
-                let integrity_key = MessageIntegrity::long_term_integrity_key(
+                self.send_authenticated_allocate(now, nonce, allocation, 0)
+            }
+            TransactionType::AllocateRequest {
+                nonce,
+                allocation,
+                rejections,
+            } => {
+                if response.typ.class != CLASS_ERROR_RESPONSE {
+                    return self.complete_allocation(now, &response, allocation, Some(nonce));
+                }
+
+                // A 438 (Stale Nonce) is sent again with the new nonce (RFC 8489 §9.2.5), as
+                // many times as a Refresh or CreatePermission is.
+                let mut code = ErrorCodeAttribute::default();
+                if code.get_from(&response).is_ok()
+                    && code.code == CODE_STALE_NONCE
+                    && rejections < MAX_RETRY_ATTEMPTS
+                    && let Ok(nonce) = Nonce::get_from_as(&response, ATTR_NONCE)
+                {
+                    debug!("Allocate: 438 (Stale Nonce), sending it again with the new nonce");
+                    return self.send_authenticated_allocate(
+                        now,
+                        nonce,
+                        allocation,
+                        rejections + 1,
+                    );
+                }
+
+                let err = allocate_rejection(&response)
+                    .unwrap_or_else(|| Error::Other(format!("{}", response.typ)));
+                self.events.push_back(Event::AllocateError(allocation, err));
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Sends the Allocate with the long-term credentials, under `nonce`. It is a new transaction
+    /// under a fresh random id (RFC 8489 §6); the transaction remembers `allocation`, the id
+    /// allocate() returned, so the caller still hears about this allocation under the one it
+    /// holds.
+    fn send_authenticated_allocate(
+        &mut self,
+        now: Instant,
+        nonce: Nonce,
+        allocation: TransactionId,
+        rejections: u16,
+    ) -> Result<()> {
+        let integrity_key = MessageIntegrity::long_term_integrity_key(
+            self.username.text.clone(),
+            self.realm.text.clone(),
+            self.password.clone(),
+            self.crypto_provider.crypto(),
+        )?;
+        let integrity = MessageIntegrity::new_raw_integrity_with_provider(
+            integrity_key.clone(),
+            self.crypto_provider.crypto(),
+        );
+
+        let mut msg = Message::new();
+        msg.build(&[
+            Box::new(TransactionId::new()),
+            Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_REQUEST)),
+            Box::new(RequestedTransport {
+                // Always a UDP relay, however the server is reached: REQUESTED-TRANSPORT
+                // names what the allocation relays, not the client-to-server transport
+                // (RFC 8656 §7.1). TCP allocations (RFC 6062) are not implemented here.
+                protocol: PROTO_UDP,
+            }),
+            Box::new(self.username.clone()),
+            Box::new(self.realm.clone()),
+            Box::new(nonce.clone()),
+            Box::new(integrity),
+            Box::new(FINGERPRINT),
+        ])?;
+
+        debug!("client.Allocate call PerformTransaction 2");
+        self.perform_transaction(
+            now,
+            &msg,
+            self.turn_server_addr()?,
+            TransactionType::AllocateRequest {
+                nonce,
+                allocation,
+                rejections,
+            },
+            Some(integrity_key),
+        );
+        Ok(())
+    }
+
+    /// Records the allocation an Allocate success response grants and reports it under
+    /// `allocation`. `nonce` is the nonce of an authenticated allocation, or `None` for one the
+    /// server granted without authentication, whose later requests then carry no credentials.
+    fn complete_allocation(
+        &mut self,
+        now: Instant,
+        response: &Message,
+        allocation: TransactionId,
+        nonce: Option<Nonce>,
+    ) -> Result<()> {
+        // Getting relayed addresses from response.
+        let mut relayed = RelayedAddress::default();
+        relayed.get_from(response)?;
+        let relayed_addr = RelayedAddr::new(relayed.ip, relayed.port);
+
+        // Getting lifetime from response
+        let mut lifetime = Lifetime::default();
+        lifetime.get_from(response)?;
+
+        // A zero lifetime here is a protocol violation, not a degenerate allocation.
+        // RFC 5766 §6.2 has the server take `min(client proposed, server maximum)` and
+        // fall back to the *default* lifetime (600 s) whenever that computation does
+        // not exceed it — so the value returned by a successful Allocate is never
+        // below the default, and certainly never zero. Zero is meaningful only on the
+        // Refresh path (§7), where it means "allocation deleted".
+        //
+        // Accepting it would build a `RelayState` whose `refresh_alloc_timer` is
+        // `now.add(0)` — expired the instant it is created — for an allocation that is
+        // already gone. That relay then reports an expired refresh deadline forever,
+        // which is what a caller polling deadlines hot-loops on. See
+        // [webrtc#862](https://github.com/webrtc-rs/webrtc/issues/862).
+        if lifetime.0.is_zero() {
+            self.events.push_back(Event::AllocateError(
+                allocation,
+                Error::Other(
+                    "Allocate success response carried LIFETIME=0; RFC 5766 §6.2 \
+                     requires at least the default lifetime"
+                        .to_owned(),
+                ),
+            ));
+            return Ok(());
+        }
+
+        let (long_term_integrity_key, nonce) = match nonce {
+            Some(nonce) => (
+                MessageIntegrity::long_term_integrity_key(
                     self.username.text.clone(),
                     self.realm.text.clone(),
                     self.password.clone(),
                     self.crypto_provider.crypto(),
-                )?;
-                let integrity = MessageIntegrity::new_raw_integrity_with_provider(
-                    integrity_key.clone(),
-                    self.crypto_provider.crypto(),
-                );
-
-                let mut msg = Message::new();
-
-                // A new transaction under a fresh random id (RFC 8489 §6). The transaction
-                // remembers the id allocate() returned, so the caller still hears about this
-                // allocation under the one it holds.
-                msg.build(&[
-                    Box::new(TransactionId::new()),
-                    Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_REQUEST)),
-                    Box::new(RequestedTransport {
-                        // Always a UDP relay, however the server is reached: REQUESTED-TRANSPORT
-                        // names what the allocation relays, not the client-to-server transport
-                        // (RFC 8656 §7.1). TCP allocations (RFC 6062) are not implemented here.
-                        protocol: PROTO_UDP,
-                    }),
-                    Box::new(self.username.clone()),
-                    Box::new(self.realm.clone()),
-                    Box::new(nonce.clone()),
-                    Box::new(integrity),
-                    Box::new(FINGERPRINT),
-                ])?;
-
-                debug!("client.Allocate call PerformTransaction 2");
-                self.perform_transaction(
-                    now,
-                    &msg,
-                    self.turn_server_addr()?,
-                    TransactionType::AllocateRequest {
-                        nonce,
-                        allocation: response.transaction_id,
-                    },
-                    Some(integrity_key),
-                );
-            }
-            TransactionType::AllocateRequest { nonce, allocation } => {
-                if response.typ.class == CLASS_ERROR_RESPONSE {
-                    let mut code = ErrorCodeAttribute::default();
-                    let err = if code.get_from(&response).is_err() {
-                        Error::Other(format!("{}", response.typ))
-                    } else {
-                        Error::Other(format!("{} (error {})", response.typ, code))
-                    };
-                    self.events.push_back(Event::AllocateError(allocation, err));
-                    return Ok(());
-                }
-
-                // Getting relayed addresses from response.
-                let mut relayed = RelayedAddress::default();
-                relayed.get_from(&response)?;
-                let relayed_addr = RelayedAddr::new(relayed.ip, relayed.port);
-
-                // Getting lifetime from response
-                let mut lifetime = Lifetime::default();
-                lifetime.get_from(&response)?;
-
-                // A zero lifetime here is a protocol violation, not a degenerate allocation.
-                // RFC 5766 §6.2 has the server take `min(client proposed, server maximum)` and
-                // fall back to the *default* lifetime (600 s) whenever that computation does
-                // not exceed it — so the value returned by a successful Allocate is never
-                // below the default, and certainly never zero. Zero is meaningful only on the
-                // Refresh path (§7), where it means "allocation deleted".
-                //
-                // Accepting it would build a `RelayState` whose `refresh_alloc_timer` is
-                // `now.add(0)` — expired the instant it is created — for an allocation that is
-                // already gone. That relay then reports an expired refresh deadline forever,
-                // which is what a caller polling deadlines hot-loops on. See
-                // [webrtc#862](https://github.com/webrtc-rs/webrtc/issues/862).
-                if lifetime.0.is_zero() {
-                    self.events.push_back(Event::AllocateError(
-                        allocation,
-                        Error::Other(
-                            "Allocate success response carried LIFETIME=0; RFC 5766 §6.2 \
-                             requires at least the default lifetime"
-                                .to_owned(),
-                        ),
-                    ));
-                    return Ok(());
-                }
-
-                self.relays.insert(
-                    relayed_addr,
-                    RelayState::new(
-                        now,
-                        relayed_addr,
-                        MessageIntegrity::long_term_integrity_key(
-                            self.username.text.clone(),
-                            self.realm.text.clone(),
-                            self.password.clone(),
-                            self.crypto_provider.crypto(),
-                        )?,
-                        nonce,
-                        lifetime.0,
-                        self.allocation_refresh_interval_cap,
-                    ),
-                );
-                self.events
-                    .push_back(Event::AllocateResponse(allocation, relayed_addr));
-            }
-            _ => {}
-        }
+                )?,
+                nonce,
+            ),
+            None => (Vec::new(), Nonce::new(ATTR_NONCE, String::new())),
+        };
+        self.relays.insert(
+            relayed_addr,
+            RelayState::new(
+                now,
+                relayed_addr,
+                long_term_integrity_key,
+                nonce,
+                lifetime.0,
+                self.allocation_refresh_interval_cap,
+            ),
+        );
+        self.events
+            .push_back(Event::AllocateResponse(allocation, relayed_addr));
         Ok(())
     }
 
