@@ -1,7 +1,7 @@
 //! Главный контроллер и состояние приложения ANetApp
 
 use std::{
-    collections::hash_map::DefaultHasher,
+    collections::{ hash_map::DefaultHasher, VecDeque },
     hash::{ Hash, Hasher },
     path::PathBuf,
     sync::{ mpsc::{ channel, Receiver, Sender }, Arc, Mutex },
@@ -110,6 +110,8 @@ pub struct ANetApp {
     pub total_txm: String,
     pub connectivity_snapshot: ConnectivitySnapshot,
     pub telemetry_snapshot: TelemetrySnapshot,
+    pub rx_bps_history: VecDeque<u64>,
+    pub tx_bps_history: VecDeque<u64>,
     pub node_probe_snapshot: NodeProbeSnapshot,
     pub account_info: Option<AccountInfo>,
 
@@ -254,6 +256,8 @@ impl ANetApp {
             total_txm: "0 B".to_string(),
             connectivity_snapshot: ConnectivityMonitor::get_last_snapshot(),
             telemetry_snapshot: TelemetrySnapshot::default(),
+            rx_bps_history: VecDeque::from(vec![0u64; 60]),
+            tx_bps_history: VecDeque::from(vec![0u64; 60]),
             node_probe_snapshot: NodeProbeMonitor::get_last_snapshot(),
             account_info: None,
 
@@ -1758,6 +1762,14 @@ pub fn save_routing_overrides(&mut self) {
                     if let Some(rtt) = tel.rtt_ms {
                         self.total_rtt = format!("{rtt} мс");
                     }
+                    if self.rx_bps_history.len() >= 60 {
+                        self.rx_bps_history.pop_front();
+                    }
+                    self.rx_bps_history.push_back(tel.rx_bps);
+                    if self.tx_bps_history.len() >= 60 {
+                        self.tx_bps_history.pop_front();
+                    }
+                    self.tx_bps_history.push_back(tel.tx_bps);
                     self.telemetry_snapshot = tel;
                 }
                 AnetEvent::NodeProbeUpdated(probe_snap) => {
@@ -1784,6 +1796,10 @@ pub fn save_routing_overrides(&mut self) {
                         self.total_rxm = "0 B".to_string();
                         self.total_txm = "0 B".to_string();
                         self.telemetry_snapshot = TelemetrySnapshot::default();
+                        self.rx_bps_history.clear();
+                        self.rx_bps_history.resize(60, 0);
+                        self.tx_bps_history.clear();
+                        self.tx_bps_history.resize(60, 0);
                     }
 
                     if let Some(active_name) = server_name {

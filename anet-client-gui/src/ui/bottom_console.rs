@@ -23,8 +23,8 @@ pub fn render_bottom_console(app: &mut ANetApp, ctx: &egui::Context) {
 
     egui::TopBottomPanel::bottom("stalker_console")
         .resizable(false)
-        .min_height(286.0)
-        .default_height(288.0)
+        .min_height(320.0)
+        .default_height(322.0)
         .show_separator_line(false)
         .frame(panel_frame)
         .show(ctx, |ui| {
@@ -670,68 +670,298 @@ fn render_speed_sparkline_card(app: &ANetApp, ui: &mut egui::Ui) {
 
                 ui.add_space(5.0);
 
-                // Область двойного графика скоростей за 60 секунд
-                let chart_height = 42.0;
+                // Научный график скоростей за 30 секунд с осями |__ (Y — скорость, X — время)
+                let chart_height = 76.0;
                 let (chart_rect, _) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width(), chart_height),
                     Sense::hover(),
                 );
                 let painter = ui.painter_at(chart_rect);
 
-                // Горизонтальные направляющие сетки
-                for frac in [0.25_f32, 0.65_f32, 1.0_f32] {
-                    let y = chart_rect.top() + chart_rect.height() * frac;
+                let rx_max = app.rx_bps_history.iter().copied().max().unwrap_or(0);
+                let tx_max = app.tx_bps_history.iter().copied().max().unwrap_or(0);
+                let raw_peak = rx_max.max(tx_max);
+                let scale_max_bps = compute_nice_max_bps(raw_peak);
+
+                let top_label = format_axis_speed(scale_max_bps);
+                let mid_label = format_axis_speed(scale_max_bps * 0.5);
+                let zero_label = "0".to_string();
+
+                let axis_font = egui::FontId::new(8.5, FontFamily::Name("JetBrainsMono".into()));
+                let label_col = Color32::from_rgb(154, 160, 166);
+                let axis_col = Color32::from_rgba_unmultiplied(255, 255, 255, 105);
+                let grid_col = Color32::from_rgba_unmultiplied(255, 255, 255, 26);
+
+                let max_y_w = [
+                    painter.layout_no_wrap(top_label.clone(), axis_font.clone(), label_col).size().x,
+                    painter.layout_no_wrap(mid_label.clone(), axis_font.clone(), label_col).size().x,
+                    painter.layout_no_wrap(zero_label.clone(), axis_font.clone(), label_col).size().x,
+                ]
+                .into_iter()
+                .fold(0.0_f32, f32::max);
+
+                let plot_left = chart_rect.left() + max_y_w.max(38.0) + 7.0;
+                let plot_right = chart_rect.right() - 4.0;
+                let plot_top = chart_rect.top() + 5.0;
+                let plot_bottom = chart_rect.bottom() - 14.0;
+
+                if plot_right > plot_left + 12.0 && plot_bottom > plot_top + 12.0 {
+                    let plot_rect = Rect::from_min_max(
+                        Pos2::new(plot_left, plot_top),
+                        Pos2::new(plot_right, plot_bottom),
+                    );
+                    let plot_w = plot_rect.width();
+                    let plot_h = plot_rect.height();
+                    let plot_mid_y = plot_top + plot_h * 0.5;
+                    let x_tick_1 = plot_left + plot_w / 3.0;
+                    let x_tick_2 = plot_left + (2.0 * plot_w) / 3.0;
+
+                    // Пунктирная научная сетка внутри области графика
+                    draw_dashed_line(
+                        &painter,
+                        Pos2::new(plot_left, plot_top),
+                        Pos2::new(plot_right, plot_top),
+                        Stroke::new(0.8, grid_col),
+                    );
+                    draw_dashed_line(
+                        &painter,
+                        Pos2::new(plot_left, plot_mid_y),
+                        Pos2::new(plot_right, plot_mid_y),
+                        Stroke::new(0.8, grid_col),
+                    );
+                    draw_dashed_line(
+                        &painter,
+                        Pos2::new(x_tick_1, plot_top),
+                        Pos2::new(x_tick_1, plot_bottom),
+                        Stroke::new(0.8, grid_col),
+                    );
+                    draw_dashed_line(
+                        &painter,
+                        Pos2::new(x_tick_2, plot_top),
+                        Pos2::new(x_tick_2, plot_bottom),
+                        Stroke::new(0.8, grid_col),
+                    );
+
+                    // Кривые в едином линейном масштабе, обрезанные по области |__
+                    let plot_painter = ui.painter_at(Rect::from_min_max(
+                        Pos2::new(plot_left, plot_top - 2.0),
+                        Pos2::new(plot_right + 2.0, plot_bottom + 1.0),
+                    ));
+                    draw_scientific_bps_curve(
+                        &plot_painter,
+                        plot_rect,
+                        &app.tx_bps_history,
+                        scale_max_bps,
+                        tx_col,
+                        24,
+                        1.3,
+                    );
+                    draw_scientific_bps_curve(
+                        &plot_painter,
+                        plot_rect,
+                        &app.rx_bps_history,
+                        scale_max_bps,
+                        rx_col,
+                        78,
+                        1.8,
+                    );
+
+                    // Оси |__ и засечки делений
+                    let axis_stroke = Stroke::new(1.0, axis_col);
                     painter.line_segment(
-                        [Pos2::new(chart_rect.left(), y), Pos2::new(chart_rect.right(), y)],
-                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 12)),
+                        [Pos2::new(plot_left, plot_top), Pos2::new(plot_left, plot_bottom)],
+                        axis_stroke,
+                    );
+                    painter.line_segment(
+                        [Pos2::new(plot_left, plot_bottom), Pos2::new(plot_right, plot_bottom)],
+                        axis_stroke,
+                    );
+
+                    let tick = 3.0;
+                    for y in [plot_top, plot_mid_y, plot_bottom] {
+                        painter.line_segment(
+                            [Pos2::new(plot_left - tick, y), Pos2::new(plot_left, y)],
+                            axis_stroke,
+                        );
+                    }
+                    for x in [plot_left, x_tick_1, x_tick_2, plot_right] {
+                        painter.line_segment(
+                            [Pos2::new(x, plot_bottom), Pos2::new(x, plot_bottom + tick)],
+                            axis_stroke,
+                        );
+                    }
+
+                    // Подписи левой оси (скорость)
+                    let label_x = plot_left - 5.0;
+                    painter.text(
+                        Pos2::new(label_x, plot_top),
+                        egui::Align2::RIGHT_CENTER,
+                        top_label,
+                        axis_font.clone(),
+                        label_col,
+                    );
+                    painter.text(
+                        Pos2::new(label_x, plot_mid_y),
+                        egui::Align2::RIGHT_CENTER,
+                        mid_label,
+                        axis_font.clone(),
+                        label_col,
+                    );
+                    painter.text(
+                        Pos2::new(label_x, plot_bottom),
+                        egui::Align2::RIGHT_CENTER,
+                        zero_label,
+                        axis_font.clone(),
+                        label_col,
+                    );
+
+                    // Подписи нижней оси (время: -30с .. 0с)
+                    let time_y = plot_bottom + 4.0;
+                    painter.text(
+                        Pos2::new(plot_left, time_y),
+                        egui::Align2::LEFT_TOP,
+                        "-30с",
+                        axis_font.clone(),
+                        label_col,
+                    );
+                    painter.text(
+                        Pos2::new(x_tick_1, time_y),
+                        egui::Align2::CENTER_TOP,
+                        "-20с",
+                        axis_font.clone(),
+                        label_col,
+                    );
+                    painter.text(
+                        Pos2::new(x_tick_2, time_y),
+                        egui::Align2::CENTER_TOP,
+                        "-10с",
+                        axis_font.clone(),
+                        label_col,
+                    );
+                    painter.text(
+                        Pos2::new(plot_right, time_y),
+                        egui::Align2::RIGHT_TOP,
+                        "0с",
+                        axis_font,
+                        label_col,
                     );
                 }
-
-                // Отрисовка кривой Upload (на заднем плане) и Download (на переднем плане)
-                draw_sparkline_curve(&painter, chart_rect, &tel.tx_curve, tx_col);
-                draw_sparkline_curve(&painter, chart_rect, &tel.rx_curve, rx_col);
             });
         });
 }
 
-fn draw_sparkline_curve(
+fn compute_nice_max_bps(raw_peak_bps: u64) -> f64 {
+    const MIN_SCALE_BPS: f64 = 10.0 * 1024.0;
+    const NICE_STEPS: &[f64] = &[
+        2.0, 4.0, 6.0, 8.0, 10.0,
+        20.0, 40.0, 50.0, 80.0, 100.0,
+        150.0, 200.0, 300.0, 400.0, 500.0,
+        600.0, 800.0, 1000.0, 1024.0,
+    ];
+    if raw_peak_bps == 0 {
+        return MIN_SCALE_BPS;
+    }
+    let target = (raw_peak_bps as f64 * 1.15).max(MIN_SCALE_BPS);
+    let mut unit_factor = 1.0_f64;
+    while target / unit_factor >= 1024.0 && unit_factor < 1024.0 * 1024.0 * 1024.0 {
+        unit_factor *= 1024.0;
+    }
+    let scaled = target / unit_factor;
+    for &step in NICE_STEPS {
+        if step >= scaled {
+            return step * unit_factor;
+        }
+    }
+    1024.0 * unit_factor
+}
+
+fn format_axis_speed(bps: f64) -> String {
+    if bps <= 0.5 {
+        return "0".to_string();
+    }
+    let kb = 1024.0;
+    let mb = kb * 1024.0;
+    let gb = mb * 1024.0;
+    if bps >= gb {
+        format!("{} ГБ/с", format_axis_num(bps / gb))
+    } else if bps >= mb {
+        format!("{} МБ/с", format_axis_num(bps / mb))
+    } else if bps >= kb {
+        format!("{} КБ/с", format_axis_num(bps / kb))
+    } else {
+        format!("{} Б/с", bps as u64)
+    }
+}
+
+fn format_axis_num(value: f64) -> String {
+    let rounded = (value * 10.0).round() / 10.0;
+    if (rounded - rounded.trunc()).abs() < 0.05 {
+        format!("{}", rounded as u64)
+    } else {
+        format!("{:.1}", rounded)
+    }
+}
+
+fn draw_dashed_line(painter: &egui::Painter, a: Pos2, b: Pos2, stroke: Stroke) {
+    let delta = b - a;
+    let len = delta.length();
+    if len <= 0.5 {
+        return;
+    }
+    let dir = delta / len;
+    let dash = 3.0_f32;
+    let gap = 3.0_f32;
+    let mut dist = 0.0_f32;
+    while dist < len {
+        let end = (dist + dash).min(len);
+        painter.line_segment([a + dir * dist, a + dir * end], stroke);
+        dist += dash + gap;
+    }
+}
+
+fn draw_scientific_bps_curve(
     painter: &egui::Painter,
     rect: Rect,
-    samples: &[f32],
+    history: &std::collections::VecDeque<u64>,
+    scale_max_bps: f64,
     color: Color32,
+    fill_alpha: u8,
+    stroke_width: f32,
 ) {
-    let n = samples.len();
-    let pad_top = 3.0;
-    let pad_bot = 2.0;
-    let usable_h = (rect.height() - pad_top - pad_bot).max(4.0);
-    let bottom_y = rect.bottom() - pad_bot;
-
-    if n < 2 {
-        // Если точек ещё нет — рисуем спокойную базовую линию внизу
-        painter.line_segment(
-            [
-                Pos2::new(rect.left(), bottom_y),
-                Pos2::new(rect.right(), bottom_y),
-            ],
-            Stroke::new(
-                1.2,
-                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 90),
-            ),
-        );
+    let n = history.len();
+    if n < 2 || scale_max_bps <= 0.0 {
         return;
     }
 
     let w = rect.width().max(1.0);
-    let mut pts = Vec::with_capacity(n);
-    for (idx, &val) in samples.iter().enumerate() {
+    let h = rect.height().max(1.0);
+    let bottom_y = rect.bottom();
+
+    let mut anchors = Vec::with_capacity(n);
+    for (idx, &bps) in history.iter().enumerate() {
         let x = rect.left() + (idx as f32 / (n - 1) as f32) * w;
-        let v = val.clamp(0.0, 1.0);
-        let y = bottom_y - v * usable_h;
-        pts.push(Pos2::new(x, y));
+        let norm = ((bps as f64) / scale_max_bps).clamp(0.0, 1.0) as f32;
+        let y = bottom_y - norm * h;
+        anchors.push(Pos2::new(x, y));
     }
 
-    // Строим вертикальную градиентную заливку под кривой через egui::Mesh
-    let top_fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 72);
+    // Плавная s-образная интерполяция между точками (аналог cubicTo со средней X-точкой)
+    let sub_steps = 4usize;
+    let mut pts = Vec::with_capacity((n - 1) * sub_steps + 1);
+    pts.push(anchors[0]);
+    for seg in anchors.windows(2) {
+        let p0 = seg[0];
+        let p1 = seg[1];
+        for s in 1..=sub_steps {
+            let t = s as f32 / sub_steps as f32;
+            let smooth_t = t * t * (3.0 - 2.0 * t);
+            let x = p0.x + (p1.x - p0.x) * t;
+            let y = p0.y + (p1.y - p0.y) * smooth_t;
+            pts.push(Pos2::new(x, y));
+        }
+    }
+
+    let top_fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), fill_alpha);
     let bot_fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 4);
 
     let mut mesh = Mesh::default();
@@ -745,17 +975,16 @@ fn draw_sparkline_curve(
         }
     }
     painter.add(Shape::mesh(mesh));
+    painter.add(Shape::line(pts, Stroke::new(stroke_width, color)));
 
-    // Верхняя сглаженная линия графика
-    painter.add(Shape::line(pts.clone(), Stroke::new(1.7, color)));
-
-    // Светящаяся точка последнего актуального значения справа
-    if let Some(&last_pt) = pts.last() {
-        painter.circle_filled(
-            last_pt,
-            3.8,
-            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 65),
-        );
-        painter.circle_filled(last_pt, 1.8, Color32::WHITE);
+    if history.back().copied().unwrap_or(0) > 0 {
+        if let Some(&last_pt) = anchors.last() {
+            painter.circle_filled(
+                last_pt,
+                3.4,
+                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 75),
+            );
+            painter.circle_filled(last_pt, 1.5, Color32::WHITE);
+        }
     }
 }
