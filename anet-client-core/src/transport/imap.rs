@@ -1163,7 +1163,9 @@ async fn run_client_mailbox_worker(
                                         "[IMAP Uplink][Box #{} ({})] UID EXPUNGE in Notes failed: {e}",
                                         idx, email_for_writer
                                     );
+                                    slot_for_writer.healthy.store(false, Ordering::Release);
                                     drop(expunge_permit);
+                                    pool_wake_for_writer.notify_waiters();
                                     worker_stop_for_writer.store(true, Ordering::SeqCst);
                                     break;
                                 } else {
@@ -1501,7 +1503,7 @@ impl ClientTransport for ImapTransport {
         let imap_cfg = self.effective_imap_config();
 
         let command_timeout = Duration::from_millis(imap_cfg.command_timeout_ms.max(5000));
-        let idle_quiet_timeout = Duration::from_millis(imap_cfg.idle_refresh_interval_ms.max(2000));
+        let idle_quiet_timeout = Duration::from_millis(imap_cfg.idle_refresh_interval_ms.clamp(2000, 300_000));
         let idle_active_timeout =
             Duration::from_millis(imap_cfg.idle_active_poll_ms.clamp(150, 5000));
         let idle_active_window_ms = imap_cfg.idle_active_window_ms.clamp(1000, 60_000);

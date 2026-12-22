@@ -538,7 +538,7 @@ async fn run_mailbox_worker_pair(
 ) {
     let email = account.email.clone();
     let command_timeout = Duration::from_millis(config.imap.command_timeout_ms.max(5000));
-    let idle_quiet_timeout = Duration::from_millis(config.imap.idle_refresh_interval_ms.max(2000));
+    let idle_quiet_timeout = Duration::from_millis(config.imap.idle_refresh_interval_ms.clamp(2000, 300_000));
     let idle_active_timeout =
         Duration::from_millis(config.imap.idle_active_poll_ms.clamp(150, 5000));
     let idle_active_window_ms = config.imap.idle_active_window_ms.clamp(1000, 60_000);
@@ -914,7 +914,11 @@ async fn run_mailbox_worker_pair(
                                     "[IMAP Cleanup][Box #{}] Non-blocking UID EXPUNGE in Drafts failed for {}: {e:#}",
                                     mailbox_idx, email_writer
                                 );
+                                handle_for_writer.healthy.store(false, Ordering::Release);
                                 drop(expunge_permit);
+                                for entry in pools_for_writer.iter() {
+                                    entry.value().pool_updated.notify_waiters();
+                                }
                                 stop_flag_writer.store(true, Ordering::SeqCst);
                                 break;
                             } else {
@@ -950,7 +954,11 @@ async fn run_mailbox_worker_pair(
                                         "[IMAP Cleanup][Box #{}] Idle stale Notes TTL cleanup failed for {}: {e:#}",
                                         mailbox_idx, email_writer
                                     );
+                                    handle_for_writer.healthy.store(false, Ordering::Release);
                                     drop(expunge_permit);
+                                    for entry in pools_for_writer.iter() {
+                                        entry.value().pool_updated.notify_waiters();
+                                    }
                                     stop_flag_writer.store(true, Ordering::SeqCst);
                                     break;
                                 } else {
