@@ -36,13 +36,27 @@
 
 ---
 
-## 2. TLS / Browser Fingerprint — оставшиеся проверки и подготовка к 2027
+## 2. TLS, HTTP/2-мимикрия и выживаемость под ТСПУ-дросселированием
 
-Источники: `contrib/docs/fp_pqc_roadmap.draft.ru.md` (Этапы B и C).
+Источники: `contrib/docs/fp_pqc_roadmap.draft.ru.md` (Этапы B и C), аудит релиза `XTLS/Xray-core v26.12.22` относительно стека ANet (`boring 5.7.2` + `hyper 1.12.0` + `h2 0.4.20`).
 
+- [ ] **[P1] Выживаемость TCP + TLS handshake под ТСПУ-дросселированием (`5s` → `15–30s`, как у Chrome)**:
+  - В `anet-common/src/http_help.rs` (`BrowserProfile::build_reqwest_builder`) сейчас стоит `.connect_timeout(Duration::from_secs(5))`, который в `reqwest` покрывает и TCP, и весь TLS-хендшейк целиком — на задушенных маршрутах (шейпинг, потери `SYN`/`ServerHello` + ретрансмиты, `tls_frag`, большие PQC-сертификаты) 5 секунд не хватает.
+  - Вынести таймаут в `AhttpConfig` (`connect_timeout_secs`, дефолт `15–30s`, ориентир Chrome — `30s`) и проверить handshake timeout в `websocket.rs` / `ahttp.rs` (короткие таймауты оставить только для `wrtc` и health-проб, чтобы не тормозить переключение эшелонов).
+- [ ] **[P1] Akamai HTTP/2 `SETTINGS`-отпечаток (`patches/reqwest-boring`, `patches/h2` / `hyper`, `anet-client-core/src/transport/websocket.rs`)**:
+  - Сейчас `hyper 1.12.0` + `h2 0.4.20` отправляют `2:0, 4:6291456, 5:16384, 6:262144` (нет `1:65536`, зато присутствует дефолтный `5:16384` в `ahttp`; в `websocket.rs` `try_open_h2_ws_socket` также не задаёт `HEADER_TABLE_SIZE`), что прямо выдаёт Rust `hyper`/`reqwest`.
+  - Прокинуть `HEADER_TABLE_SIZE` и не отправлять `MAX_FRAME_SIZE`, когда он равен дефолтным `16384` (и `MAX_CONCURRENT_STREAMS`), чтобы Chrome/Edge профиль давал строго `1:65536, 2:0, 4:6291456, 6:262144` (и профильные значения для Firefox/Safari).
+- [ ] **[P1] Порядок псевдозаголовков и обычных HTTP/2-заголовков (`patches/h2`, `anet-common/src/http_help.rs`, `ahttp.rs`)**:
+  - В `h2 0.4.20` (`src/frame/headers.rs`, `Iter::next`) захардкожен порядок `:method, :scheme, :authority, :path` (`m,s,a,p`), тогда как Chromium шлёт `m,a,s,p`, Firefox — `m,p,a,s`, Safari — `m,s,p,a`.
+  - `http::HeaderMap` (Robin Hood hash table) перемешивает порядок обычных H2-заголовков (в отличие от HTTP/1.1 WS, где уже есть `ws_headers_order`). Нужен профильный порядок псевдозаголовков и заголовков HPACK (под Chromium `fetch()` / Firefox / Safari), отказ от безусловного `Pragma: no-cache` в `apply_to_reqwest` и привязка `Priority: u=1, i` только к поддерживающим его профилям (Chrome/Firefox, без Safari).
+- [ ] **[P1] Убрать детерминированный `20.000s` H2 `PING` в простое (`anet-client-core/src/config.rs`, `ahttp.rs`)**:
+  - Дефолт `http2_keep_alive_interval_secs = Some(20)` + `http2_keep_alive_while_idle = true` создаёт ровный периодический `PING`-маркер каждые `20s`, которого нет у браузера; убрать `keep_alive_while_idle` по умолчанию либо добавить джиттер / keepalive только при активном трафике.
+- [ ] **[P2] Разрывы и таймауты TLS без лишнего `close_notify` (`anet-client-core/src/transport/ahttp.rs`, `websocket.rs`)**:
+  - При принудительном сбросе/таймауте/реконнекте закрывать сокет без `poll_shutdown`, чтобы не слать нетипичный `close_notify` в сломанный или задушенный канал (без глобального `SSL_CTX_set_quiet_shutdown`, чтобы не сломать HTTP/1.1 EOF).
 - [ ] **Живая сверка отпечатков против Chrome 159 / Firefox 162 / Safari 27.2**:
-  - Снять реальные `tshark`-дампы (`ClientHello` JA3/JA4, `cipher_list`, `curves`, `sigalgs`, расширения, HTTP/2 `SETTINGS`) и сверить с текущими профилями ANet.
-- [ ] **Апгрейд `boring` / `boring-sys` под срез 2027** (сейчас `5.6.1`):
+  - Снять реальные `tshark`-дампы (`ClientHello` JA3/JA4, `cipher_list`, `curves`, `sigalgs`, расширения, HTTP/2 `SETTINGS`, порядок `m,a,s,p`, заголовки `fetch()`) и сверить с текущими профилями ANet.
+  - Отдельно проверить по живому дампу Chrome 159, выставляет ли он RFC 7540 `PRIORITY` на `HEADERS` (`Exclusive`, `Weight` из `Priority: u=1`) или ограничивается RFC 9218 заголовком `Priority` — не патчить `h2` под RFC 7540 `stream_dep` до сверки.
+- [ ] **Апгрейд `boring` / `boring-sys` под срез 2027** (сейчас `5.7.2`):
   - Проверить совместимость новой версии с `patches/reqwest-boring`.
 - [ ] **Поддержка расширения `TLSEXT_TYPE_trust_anchors` (`0xca34`)**:
   - Добавить в профиль Chrome (и Firefox по мере релиза).
