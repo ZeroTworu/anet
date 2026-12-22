@@ -1,6 +1,6 @@
 # Архитектура и спецификация транспорта `imap` (ASTP over IMAPS:993)
 
-> Актуально на текущий рабочий снапшот (после @a3141da)
+> Актуально на коммит: `2a0bb76` (ветка `master`)
 
 Спецификация верифицирована серией нагрузочных тестов на боевом сервере `imap.mail.ru:993`, включая 30-минутный High-Throughput Soak-Test (346.13 МиБ суммарного трафика, 128 КБ батчи, ~0.81 Mbps Uplink / ~0.80 Mbps Downlink, 99.5% доставка, 0 ошибок, 0 троттлингов).
 
@@ -26,7 +26,7 @@
 Поэтому парные соединения на клиенте и сервере скрещиваются по папкам:
 * **На Сервере:**
   * `SRV_READER` делает `SELECT "Drafts"` и крутит только цикл `IDLE` $\leftrightarrow$ `UID FETCH` (читает Uplink), передавая прочитанные UIDs в локальный канал очистки.
-  * `SRV_WRITER` также делает `SELECT "Drafts"` один раз при старте: он отправляет Downlink-пакеты клиенту через `APPEND "Notes" (\Seen \Draft) {<len>}`, а в паузах удаляет прочитанные `SRV_READER`'ом письма в текущей папке `"Drafts"` через `UID STORE` + `UID EXPUNGE` без единого вызова `SELECT`!
+  * `SRV_WRITER` также делает `SELECT "Drafts"` при старте: он отправляет Downlink-пакеты клиенту через `APPEND "Notes" (\Seen \Draft) {<len>}`, а в паузах удаляет прочитанные `SRV_READER`'ом письма в текущей папке `"Drafts"` через `UID STORE` + `UID EXPUNGE` без переключения папки (временный `SELECT "Notes"` → `UID EXPUNGE` → `SELECT "Drafts"` выполняется только для TTL-очистки просроченных UID в `"Notes"`, не чаще раза в 10 с).
 * **На Клиенте:**
   * `CLI_READER` делает `SELECT "Notes"` и крутит только цикл `IDLE` $\leftrightarrow$ `UID FETCH` (читает Downlink), передавая прочитанные UIDs в локальный канал очистки.
   * `CLI_WRITER` также делает `SELECT "Notes"` один раз при старте: он отправляет Uplink-пакеты серверу через `APPEND "Drafts" (\Seen \Draft) {<len>}`, а в паузах удаляет прочитанные `CLI_READER`'ом письма в текущей папке `"Notes"`!
@@ -56,7 +56,7 @@
 [DOWNLINK: Сервер -> Клиент (папка "Notes")]
 +--------------------+   4. * N EXISTS -> UID FETCH          +--------------------+
 |     CLI_READER     |<--------------------------------------|    imap.mail.ru    |
-| (SELECT "Notes")   |   Subject: {Prefix} [ID: <SessID>]    |     (Port 993)     |
+| (SELECT "Notes")   |   Subject: [ID: <SessID>]             |     (Port 993)     |
 +--------------------+                                       +--------------------+
           |                                                            ^
 5. UIDs -> CLI_WRITER                                                  | 3. APPEND "Notes" (\Seen \Draft)
@@ -130,7 +130,7 @@
     * **На клиенте (`"Notes"`):** **`expunge_all_up_to` не вызывается**, так как на одном общем ящике могут одновременно работать несколько клиентов (например, 10 пользователей на 2 ящиках). Клиент удаляет **только собственные** handshake-сообщения (`initial_cleanup`) через `expunge_uids`, а в рабочем цикле `CLI_READER` помечает на удаление **только** письма с собственным `[ID: <session_id>]`.
   * **Серверная TTL-очистка просроченных писем в `"Notes"` (`notes_stale_ttl_ms = 60000`):** `SRV_WRITER` разбирает RFC 4315 `[APPENDUID <uv> <uid>]` из ответа `APPEND "Notes"` и складывает `(uid, Instant)` в очередь `appended_notes_uids`. Не чаще раза в 10 секунд (как попутно после `APPEND`, так и в паузах простоя) сервер переключает `SRV_WRITER` на `"Notes"`, удаляет UID старше `notes_stale_ttl_ms` (в том числе от аварийно упавших клиентов и неотвеченных хендшейков) и возвращает `SELECT "Drafts"`.
   * **Попутно после `APPEND` (`Piggybacked Expunge`, `expunge_batch_size = 25`):** сразу после успешного завершения `APPEND`, пока `Writer` уже удерживает слот семафора (`writer_sem`), он проверяет длину `cleanup_uids`. Если накопилось $\ge 25$ прочитанных писем, `Writer` немедленно выполняет конвейерный 1-RTT `NOOP + UID STORE + UID EXPUNGE` до освобождения `permit`;
-  * **В паузах входящего трафика ящика (`expunge_idle_delay_ms = 1500 мс`):** если очередь отправки пуста $\ge 40$ мс и в текущую папку этого ящика не приходило новых писем $\ge 1.5$ секунды (`last_rx_ms`), накопленные UIDs вычищаются фоном, даже если их меньше 25 (не блокируясь фоновыми пингами в соседней папке);
+  * **В паузах входящего трафика ящика (`expunge_idle_delay_ms = 1500 мс`):** если очередь отправки пуста $\ge 40$ мс и в текущую папку этого ящика не приходило новых писем $\ge 1.5$ секунды (`last_rx_ms`), накопленные UIDs вычищаются фоном, даже если их меньше 25 (не блокируясь фоновыми пингами в соседней папке); при ошибке очистки (как попутной, так и idle, включая idle `Notes TTL GC`) воркер сбрасывает `healthy = false` и будит ожидающие диспетчеры/батчеры через `notify_waiters()`;
   * **При штатном завершении (`Ctrl+C` / `stop_flag`):** перед отправкой финального `LOGOUT` клиентский `CLI_WRITER` принудительно сбрасывает остаток `cleanup_uids` (`< 25` писем) через `expunge_uids`, оставляя ящики полностью пустыми (`0` писем).
 
 ### 3.5. Формат письма RFC 5322 при `APPEND`
@@ -448,7 +448,7 @@ where
 2. **`transport/factory.rs`**: Добавить ветвление `TransportMode::Imap => Box::new(ImapTransport::new(config.clone(), server.clone()))`.
 3. **Вынесение `PacketBatcher` в общее пространство:** Модуль пакетирования выносится из `anet-common/src/wrtc/batcher.rs` в `anet-common/src/batcher.rs` (с реэкспортом в `wrtc` для обратной совместимости).
 4. **Связывание с VPN-стеком через `tokio::io::duplex`:**
-   В методе `ImapTransport::connect()` создаётся локальный дуплексный канал `(client_stream, internal_router) = tokio::io::duplex(DUPLEX_BUFFER_SIZE)`.
+   В методе `ImapTransport::connect()` создаётся локальный дуплексный канал `(client_stream, internal_router) = tokio::io::duplex(256 * 1024)`.
    * `client_stream` возвращается в `ConnectionResult { vpn_stream: Box::new(client_stream), ... }`.
    * `internal_router` разделяется на `(reader, writer)`: накопитель `PacketBatcher` с поддержкой QoS выгребает пакеты из `reader` и отправляет через `CLI_WRITER (APPEND "Drafts")`, а `CLI_READER (IDLE/FETCH "Notes")` распаковывает входящие батчи и инжектирует пакеты в `writer`.
 5. Создать `transport/imap.rs` со структурами конфигурации `ImapConfig` и реализацией `ClientTransport`.
@@ -457,18 +457,18 @@ where
 1. **`config.rs`**: Поле `pub imap_dsn: Option<String>` поддерживается как в `ServerCoreConfig` (`[server]`), так и в `ImapServerConfig` (`[imap]`, с `#[serde(alias = "dsn")]`); `run_imap_server` читает оба.
 2. **`server.rs`**: В методе `ANetServer::run()` добавить запуск супервизора:
    ```rust
-   if let Some(ref imap_dsn) = self.cfg.server.imap_dsn {
-       if !imap_dsn.trim().is_empty() {
-           let c = self.cfg.clone();
-           let rg = self.registry.clone();
-           let tx = client_pkt_tx.clone();
-           let auth = self.auth_handler_core.clone();
-           handle_collection.push(tokio::spawn(async move {
-               if let Err(e) = imap::run_imap_server(c, rg, tx, auth).await {
-                   error!("Fatal error: [IMAP] Server halted: {}", e);
-               }
-           }));
-       }
+   if effective_imap_dsn.is_some() { // читается из [server].imap_dsn или [imap].imap_dsn
+       let c = self.cfg.clone();
+       let rg = self.registry.clone();
+       let tx = client_pkt_tx.clone();
+       let auth = self.auth_handler_core.clone();
+       handle_collection.push(tokio::spawn(async move {
+           if let Err(e) = imap::run_imap_server(c, rg, tx, auth).await {
+               error!("Fatal error: [IMAP] Server halted: {}", e);
+           }
+       }));
+   } else {
+       info!("[IMAP Server] IMAP transport is not configured (no imap_dsn in [server] or [imap])");
    }
    ```
 3. Создать модуль `servers/imap.rs` с реализацией пула воркеров для всех ящиков из `imap_dsn`.
@@ -483,7 +483,7 @@ where
 # Тонкая настройка транспорта IMAP (секция [imap])
 # =========================================================================
 [imap]
-# Интервал перевхода в IDLE (keepalive) в состоянии покоя (мс).
+# Интервал перевхода в IDLE (keepalive) в состоянии покоя (мс, clamp: 2000..=300000).
 # По умолчанию: 10000 мс (10 секунд).
 idle_refresh_interval_ms = 10000
 
@@ -502,7 +502,7 @@ command_timeout_ms = 15000
 # По умолчанию: 15 мс.
 batch_coalesce_ms = 15
 
-# Максимальный размер одного зашифрованного пакета-черновика (КБ, от 4 до 512 КБ без переполнения u16).
+# Максимальный размер одного зашифрованного пакета-черновика (КБ, от 8 до 512 КБ без переполнения u16).
 # По умолчанию: 128 КБ.
 max_batch_kb = 128
 
@@ -538,7 +538,7 @@ imap_dsn = "imap://imap.mail.ru:993?acc=node1%40mail.ru:srv_pass1&acc=node2%40ma
 # По умолчанию: 180000 мс (3 минуты).
 session_ttl_ms = 180000
 
-# Интервал перевхода серверного воркера в IDLE в состоянии покоя (без активного трафика) (мс).
+# Интервал перевхода серверного воркера в IDLE в состоянии покоя (без активного трафика) (мс, clamp: 2000..=300000).
 # По умолчанию: 10000 мс (10 секунд).
 idle_refresh_interval_ms = 10000
 
@@ -556,7 +556,7 @@ command_timeout_ms = 15000
 # По умолчанию: 30000 мс (30 секунд).
 cleanup_interval_ms = 30000
 
-# Максимальный размер одного зашифрованного пакета-черновика (КБ, от 4 до 512 КБ без переполнения u16).
+# Максимальный размер одного зашифрованного пакета-черновика (КБ, от 8 до 512 КБ без переполнения u16).
 # По умолчанию: 128 КБ.
 max_batch_kb = 128
 
