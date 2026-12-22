@@ -410,7 +410,7 @@ sudo ./contrib/scripts/setup_warp_ktalk.sh --on     # включить WARP-ма
 sudo ./contrib/scripts/setup_warp_ktalk.sh --off    # отключить WARP (KTalk пойдёт через EXT_IF)
 sudo ./contrib/scripts/setup_warp_ktalk.sh --check  # автодетект режима, проверка маршрутов и TLS
 ```
-> **Эксплуатационная заметка (`@bc22a1f`, `wrtc.bugs.md` §6.7):** в `wgcf-profile.conf` отсутствует `PersistentKeepalive = 25`; кроме того, на проде фиксировались 40-секундные полуоткрытые зависания XMPP/Colibri WebSocket при проходе через `wgcf-profile` (в A/B-тесте с `SO_BINDTODEVICE`: 17 `Pong`, затем таймауты через `wgcf-profile` vs 25/25 `Pong` напрямую через `net0`). Для быстрого отката/проверки используйте `--off` / `--check`.
+> **Эксплуатационная заметка (`@bc22a1f`, `wrtc.bugs.md` §16.7):** в `wgcf-profile.conf` отсутствует `PersistentKeepalive = 25`; кроме того, на проде фиксировались 40-секундные полуоткрытые зависания XMPP/Colibri WebSocket при проходе через `wgcf-profile` (в A/B-тесте с `SO_BINDTODEVICE`: 17 `Pong`, затем таймауты через `wgcf-profile` vs 25/25 `Pong` напрямую через `net0`). Для быстрого отката/проверки используйте `--off` / `--check`.
 Что делает скрипт:
 1. Прописывает `Table = off` и `MTU = 1280` в `/etc/wireguard/wgcf-profile.conf`.
 2. Перезапускает интерфейс `wgcf-profile` и очищает старые правила маршрутизации.
