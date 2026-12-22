@@ -12,12 +12,13 @@ IMAP Active-Active Multi-Mailbox Round-Robin / Striping Soak & Benchmark Test
      освободившимся воркером без Head-of-Line блокировки).
   3. Динамическая привязка вторичных ящиков на сервере (SessionMailboxPool +
      Mailbox Binding Frame) и Zero-Loss Retry при сбое отдельного ящика.
-  4. Строгая изоляция UID (last_seen_uid, ленивый пакетный UID EXPUNGE по 25 шт.
-     или по тайм-ауту тишины 1500 мс) внутри каждого ящика.
-  5. Поддержка LITERAL+ (1-RTT APPEND без ожидания '+ go ahead') и адаптивного
-     IDLE + Active Poll (400 мс в окне 5 сек после трафика).
-  6. Опциональный режим --ab-test: автоматический прогон Фазы A (1 ящик, N=1)
-     и Фазы B (все N ящиков, Active-Active Striping) с таблицей прироста скорости и RTT.
+  4. Строгая изоляция UID (last_seen_uid, 1-RTT pipelined NOOP + UID STORE +
+     UID EXPUNGE пачками до 25 шт. или по тайм-ауту тишины 1500 мс) внутри каждого ящика.
+  5. Поддержка LITERAL+/LITERAL- (1-RTT APPEND с Message-ID и парсингом APPENDUID),
+     UID FETCH start:4294967295 (обход кэша '*' на Mail.ru), Greedy Fetch Drain,
+     фильтрация чужих сессий по [ID: <session_id>] и серверная TTL-очистка "Notes".
+  6. Случайный 4-байтовый session_id (аналог OsRng Client_TempID).
+  7. Опциональный режим --ab-test и явная разовая очистка старых писем --purge-existing.
 """
 
 import argparse
@@ -28,12 +29,19 @@ import json
 import logging
 import os
 import re
+import secrets
 import ssl
 import sys
 import time
 import urllib.parse
+from collections import deque
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Deque, Dict, List, Optional, Set, Tuple
+
+UINT32_MAX = 4294967295
+NOTES_GC_MIN_INTERVAL_SEC = 10.0
+MAX_TRACKED_NOTES_UIDS = 20_000
+EXPUNGE_CHUNK_SIZE = 100
 
 LOG_FILE = "imap_multi_soak.log"
 STATS_FILE = "imap_multi_soak_stats.json"
@@ -74,6 +82,8 @@ class PerMailboxMetrics:
     fetch_latencies_ms: List[float] = field(default_factory=list)
     expunge_batches_count: int = 0
     expunged_uids_count: int = 0
+    stale_notes_gc_uids: int = 0
+    skipped_foreign_uids: int = 0
     blind_window_hits: int = 0
     throttled_events: int = 0
     overquota_events: int = 0
@@ -166,6 +176,8 @@ class MultiSoakStats:
                 "fetch_p50_ms": round(percentile(m_fet_s, 0.50), 1),
                 "expunge_batches": m.expunge_batches_count,
                 "expunged_uids": m.expunged_uids_count,
+                "stale_notes_gc_uids": m.stale_notes_gc_uids,
+                "skipped_foreign_uids": m.skipped_foreign_uids,
                 "blind_window_hits": m.blind_window_hits,
                 "throttled_events": m.throttled_events,
                 "overquota_events": m.overquota_events,
@@ -242,6 +254,7 @@ class MultiSoakStats:
                 f"    APPEND RTT:  p50={percentile(m_app_s, 0.50):.1f} мс, p95={percentile(m_app_s, 0.95):.1f} мс | "
                 f"FETCH RTT: p50={percentile(m_fet_s, 0.50):.1f} мс\n"
                 f"    LazyExpunge: {m.expunge_batches_count} пачек ({m.expunged_uids_count} писем) | "
+                f"NotesGC: {m.stale_notes_gc_uids} | ForeignSkip: {m.skipped_foreign_uids} | "
                 f"BlindWin: {m.blind_window_hits} | Throttled: {m.throttled_events} | Retries: {m.retry_requeued}"
             )
         lines.append("================================================================================")
@@ -285,7 +298,13 @@ class RobustImapClient:
         self.idle_tag = ""
         self.literal_plus = False
         self.literal_minus = False
+        self.last_append_uid: Optional[int] = None
         self.logger = logging.getLogger(f"IMAP:{label}")
+
+    @staticmethod
+    def parse_append_uid(line: str) -> Optional[int]:
+        m = re.search(r"\[APPENDUID\s+\d+\s+(\d+)\]", line, re.IGNORECASE)
+        return int(m.group(1)) if m else None
 
     def next_tag(self) -> str:
         self.tag_counter += 1
@@ -397,12 +416,19 @@ class RobustImapClient:
             b64_content[i : i + 76] for i in range(0, len(b64_content), 76)
         )
 
+        domain = (
+            self.email_addr.split("@", 1)[1].strip()
+            if "@" in self.email_addr
+            else "mail.ru"
+        ) or "mail.ru"
+        msg_id = f"{secrets.token_hex(8)}@{domain}"
         date_hdr = email.utils.formatdate(localtime=True)
         msg_raw = (
             f"From: <{self.email_addr}>\r\n"
             f"To: <{self.email_addr}>\r\n"
             f"Subject: {subject}\r\n"
             f"Date: {date_hdr}\r\n"
+            f"Message-ID: <{msg_id}>\r\n"
             f"MIME-Version: 1.0\r\n"
             f"Content-Type: text/plain; charset=utf-8\r\n"
             f"Content-Transfer-Encoding: base64\r\n\r\n"
@@ -468,6 +494,7 @@ class RobustImapClient:
                 )
             raise RuntimeError(f"APPEND failed: {resp[-1].strip()}")
 
+        self.last_append_uid = self.parse_append_uid(resp[-1])
         return t_append
 
     def _check_throttle(self, line: str):
@@ -511,7 +538,22 @@ class RobustImapClient:
                 max_uid = max(max_uid, int(m.group(1)))
         return max_uid
 
+    async def get_folder_message_count(self, folder: str) -> Optional[int]:
+        tag = self.next_tag()
+        await self.send_line(f'{tag} STATUS "{folder}" (MESSAGES)')
+        resp = await self.read_until_tagged(tag)
+        if not resp[-1].startswith(f"{tag} OK"):
+            return None
+        for line in resp:
+            m = re.search(r"MESSAGES\s+(\d+)", line, re.IGNORECASE)
+            if m:
+                return int(m.group(1))
+        return None
+
     async def wait_idle_or_event(self, timeout_sec: float = 0.4) -> bool:
+        if self.pending_exists:
+            self.pending_exists = False
+            return True
         await self.enter_idle()
         got_event = False
         t_start = time.time()
@@ -523,12 +565,16 @@ class RobustImapClient:
                 try:
                     line = await asyncio.wait_for(self.readline(), timeout=remaining)
                     if re.search(r"^\*\s+\d+\s+EXISTS", line, re.IGNORECASE):
+                        self.pending_exists = False
                         got_event = True
                         break
                 except asyncio.TimeoutError:
                     break
         finally:
             await self.exit_idle()
+        if self.pending_exists:
+            self.pending_exists = False
+            got_event = True
         return got_event
 
     async def fetch_messages_robust(
@@ -537,7 +583,7 @@ class RobustImapClient:
         t0 = time.time()
         tag = self.next_tag()
         start_uid = last_uid + 1
-        await self.send_line(f"{tag} UID FETCH {start_uid}:* (UID BODY.PEEK[])")
+        await self.send_line(f"{tag} UID FETCH {start_uid}:{UINT32_MAX} (UID BODY.PEEK[])")
 
         messages = []
         new_max_uid = last_uid
@@ -602,21 +648,53 @@ class RobustImapClient:
     async def expunge_uids(self, uids: List[int]):
         if not uids:
             return
-        uid_str = ",".join(str(u) for u in uids)
+        for i in range(0, len(uids), EXPUNGE_CHUNK_SIZE):
+            chunk = uids[i : i + EXPUNGE_CHUNK_SIZE]
+            uid_str = ",".join(str(u) for u in chunk)
+            await self._pipelined_expunge_set(uid_str, len(chunk))
+
+    async def expunge_all_up_to(self, max_uid: int):
+        if max_uid <= 0:
+            return
+        await self._pipelined_expunge_set(f"1:{max_uid}", 0, record_metrics=False)
+
+    async def _pipelined_expunge_set(
+        self, uid_set: str, count_hint: int, record_metrics: bool = True
+    ):
         tag1 = self.next_tag()
-        await self.send_line(f"{tag1} UID STORE {uid_str} +FLAGS.SILENT (\\Deleted)")
-        await self.read_until_tagged(tag1)
-
         tag2 = self.next_tag()
-        await self.send_line(f"{tag2} UID EXPUNGE {uid_str}")
-        resp = await self.read_until_tagged(tag2)
-        if not resp[-1].startswith(f"{tag2} OK"):
-            tag3 = self.next_tag()
-            await self.send_line(f"{tag3} EXPUNGE")
-            await self.read_until_tagged(tag3)
+        tag3 = self.next_tag()
+        # 1-RTT конвейер: NOOP (обновляет снимок UID на Mail.ru) + UID STORE + UID EXPUNGE
+        pipelined = (
+            f"{tag1} NOOP\r\n"
+            f"{tag2} UID STORE {uid_set} +FLAGS.SILENT (\\Deleted)\r\n"
+            f"{tag3} UID EXPUNGE {uid_set}\r\n"
+        )
+        prev_pending = self.pending_exists
+        self.writer.write(pipelined.encode("utf-8"))
+        await self.writer.drain()
 
-        self.mb_metrics.expunge_batches_count += 1
-        self.mb_metrics.expunged_uids_count += len(uids)
+        # 1. Ответ NOOP
+        await self.read_until_tagged(tag1)
+        self.pending_exists = prev_pending
+
+        # 2. Ответ UID STORE
+        resp2 = await self.read_until_tagged(tag2)
+        if not resp2[-1].startswith(f"{tag2} OK"):
+            raise RuntimeError(
+                f"IMAP UID STORE \\Deleted failed on {self.email_addr}: {resp2[-1].strip()}"
+            )
+
+        # 3. Ответ UID EXPUNGE (RFC 4315), фолбэк на EXPUNGE
+        resp3 = await self.read_until_tagged(tag3)
+        if not resp3[-1].startswith(f"{tag3} OK"):
+            tag4 = self.next_tag()
+            await self.send_line(f"{tag4} EXPUNGE")
+            await self.read_until_tagged(tag4)
+
+        if record_metrics:
+            self.mb_metrics.expunge_batches_count += 1
+            self.mb_metrics.expunged_uids_count += count_hint
 
     async def close(self):
         try:
@@ -744,14 +822,52 @@ async def run_server_mailbox_worker(
     stop_event: asyncio.Event,
     use_literal_plus: bool,
     expunge_batch_size: int = 25,
-    expunge_idle_delay_sec: float = 15.0,
+    expunge_idle_delay_sec: float = 1.5,
+    notes_stale_ttl_sec: float = 60.0,
+    purge_existing: bool = False,
+    ready_event: Optional[asyncio.Event] = None,
 ):
     """
     Серверная пара воркеров (SRV_READER[i] + SRV_WRITER[i]) для одного ящика `account.index`.
-    Строго изолирует `last_seen_uid` и `cleanup_uids` папки "Drafts" внутри своего ящика.
+    Строго изолирует `last_seen_uid` и `cleanup_uids` папки "Drafts" внутри своего ящика,
+    трекает APPENDUID отправленных писем в "Notes" и чистит зависшие по `notes_stale_ttl_sec`.
     """
     idx = account.index
     mb_metrics = stats.mailboxes[idx]
+    did_purge = False
+    appended_notes_uids: Deque[Tuple[int, float]] = deque()
+    last_notes_gc_at = time.monotonic()
+
+    def drain_expired_notes_uids() -> List[int]:
+        if notes_stale_ttl_sec <= 0 or not appended_notes_uids:
+            return []
+        now_m = time.monotonic()
+        expired: List[int] = []
+        while appended_notes_uids and (now_m - appended_notes_uids[0][1]) >= notes_stale_ttl_sec:
+            uid, _ = appended_notes_uids.popleft()
+            expired.append(uid)
+        return expired
+
+    async def maybe_gc_stale_notes(srv_writer: RobustImapClient):
+        nonlocal last_notes_gc_at
+        if notes_stale_ttl_sec <= 0:
+            return
+        now_m = time.monotonic()
+        if (now_m - last_notes_gc_at) < NOTES_GC_MIN_INTERVAL_SEC:
+            return
+        stale = drain_expired_notes_uids()
+        last_notes_gc_at = now_m
+        if not stale:
+            return
+        try:
+            await srv_writer.select("Notes")
+            await srv_writer.expunge_uids(stale)
+            mb_metrics.stale_notes_gc_uids += len(stale)
+            srv_writer.logger.info(
+                f"[SRV_W#{idx}] Notes TTL GC purged {len(stale)} stale UID(s)"
+            )
+        finally:
+            await srv_writer.select("Drafts")
 
     while not stop_event.is_set():
         srv_reader = RobustImapClient(
@@ -770,10 +886,28 @@ async def run_server_mailbox_worker(
             await srv_writer.connect()
             # Гарантируем наличие обеих папок ("Notes" и "Drafts") на свежезарегистрированных ящиках
             await srv_writer.select("Notes")
+            if purge_existing and not did_purge:
+                notes_max = await srv_writer.get_max_uid()
+                if notes_max > 0:
+                    srv_writer.logger.info(
+                        f"[Mailbox #{idx}] --purge-existing: purging 'Notes' 1:{notes_max}..."
+                    )
+                    await srv_writer.expunge_all_up_to(notes_max)
             await srv_writer.select("Drafts")
+            if purge_existing and not did_purge:
+                drafts_max = await srv_writer.get_max_uid()
+                if drafts_max > 0:
+                    srv_writer.logger.info(
+                        f"[Mailbox #{idx}] --purge-existing: purging 'Drafts' 1:{drafts_max}..."
+                    )
+                    await srv_writer.expunge_all_up_to(drafts_max)
+                did_purge = True
 
             last_seen_uid = await srv_reader.get_max_uid()
             srv_reader.logger.info(f"[Mailbox #{idx}] Initial 'Drafts' baseline UID: {last_seen_uid}")
+
+            if ready_event is not None and not ready_event.is_set():
+                ready_event.set()
 
             last_rx_time = time.time()
 
@@ -792,6 +926,11 @@ async def run_server_mailbox_worker(
                             to_clean = cleanup_uids[:]
                             cleanup_uids.clear()
                             await srv_writer.expunge_uids(to_clean)
+                            await maybe_gc_stale_notes(srv_writer)
+                            slot.idle_event.set()
+                        elif slot.batch_queue.empty():
+                            slot.idle_event.clear()
+                            await maybe_gc_stale_notes(srv_writer)
                             slot.idle_event.set()
 
                         try:
@@ -803,6 +942,12 @@ async def run_server_mailbox_worker(
 
                         try:
                             await srv_writer.append_message("Notes", subj, payload)
+                            if srv_writer.last_append_uid is not None:
+                                if len(appended_notes_uids) >= MAX_TRACKED_NOTES_UIDS:
+                                    appended_notes_uids.popleft()
+                                appended_notes_uids.append(
+                                    (srv_writer.last_append_uid, time.monotonic())
+                                )
                             stats.srv_tx_batches += 1
                             stats.srv_tx_bytes += len(payload)
                             mb_metrics.srv_tx_batches += 1
@@ -813,6 +958,7 @@ async def run_server_mailbox_worker(
                                 to_clean = cleanup_uids[:]
                                 cleanup_uids.clear()
                                 await srv_writer.expunge_uids(to_clean)
+                            await maybe_gc_stale_notes(srv_writer)
                         except Exception as e:
                             srv_writer.logger.error(
                                 f"APPEND error on SRV_W#{idx}, re-queuing downlink batch: {e}"
@@ -833,9 +979,10 @@ async def run_server_mailbox_worker(
 
             writer_task = asyncio.create_task(srv_writer_loop())
             last_activity_ts = time.time()
+            force_immediate_fetch = False
 
             while not stop_event.is_set():
-                if not srv_reader.pending_exists:
+                if not force_immediate_fetch and not srv_reader.pending_exists:
                     in_active_window = (time.time() - last_activity_ts) < 5.0
                     idle_timeout = 0.4 if in_active_window else 10.0
                     got_evt = await srv_reader.wait_idle_or_event(timeout_sec=idle_timeout)
@@ -844,11 +991,14 @@ async def run_server_mailbox_worker(
                     if not got_evt and not srv_reader.pending_exists and not in_active_window:
                         continue
 
+                force_immediate_fetch = False
                 srv_reader.pending_exists = False
                 msgs, new_max, _ = await srv_reader.fetch_messages_robust(last_seen_uid)
                 last_seen_uid = new_max
 
                 if msgs:
+                    # Greedy Fetch Drain: сразу проверяем хвост без повторного входа в IDLE
+                    force_immediate_fetch = True
                     last_activity_ts = time.time()
                     last_rx_time = last_activity_ts
 
@@ -943,7 +1093,7 @@ async def run_client_mailbox_worker(
     session_id: str,
     use_literal_plus: bool,
     expunge_batch_size: int = 25,
-    expunge_idle_delay_sec: float = 15.0,
+    expunge_idle_delay_sec: float = 1.5,
 ):
     """
     Клиентская пара воркеров (CLI_READER[i] + CLI_WRITER[i]) для одного ящика `account.index`.
@@ -1035,9 +1185,11 @@ async def run_client_mailbox_worker(
 
             writer_task = asyncio.create_task(cli_writer_loop())
             last_activity_ts = time.time()
+            force_immediate_fetch = False
+            expected_sess_tag = f"[ID: {session_id}]"
 
             while not stop_event.is_set():
-                if not cli_reader.pending_exists:
+                if not force_immediate_fetch and not cli_reader.pending_exists:
                     in_active_window = (time.time() - last_activity_ts) < 5.0
                     idle_timeout = 0.4 if in_active_window else 10.0
                     got_evt = await cli_reader.wait_idle_or_event(timeout_sec=idle_timeout)
@@ -1046,15 +1198,22 @@ async def run_client_mailbox_worker(
                     if not got_evt and not cli_reader.pending_exists and not in_active_window:
                         continue
 
+                force_immediate_fetch = False
                 cli_reader.pending_exists = False
                 msgs, new_max, _ = await cli_reader.fetch_messages_robust(last_seen_uid)
                 last_seen_uid = new_max
 
                 if msgs:
+                    # Greedy Fetch Drain: сразу проверяем хвост без повторного входа в IDLE
+                    force_immediate_fetch = True
                     last_activity_ts = time.time()
                     last_rx_time = last_activity_ts
 
                 for uid, subject, payload in msgs:
+                    # Строго не удаляем чужие письма на общем ящике (как в актуальном Rust-клиенте)
+                    if expected_sess_tag not in subject:
+                        mb_metrics.skipped_foreign_uids += 1
+                        continue
                     cleanup_uids.append(uid)
                     if not payload:
                         continue
@@ -1163,6 +1322,36 @@ async def run_client_uplink_dispatcher(
         slot.dispatch_nowait(subj, payload)
 
 
+async def snapshot_mailbox_counts(
+    accounts: List[MailboxAccount],
+    host: str,
+    port: int,
+    label: str,
+) -> Dict[str, Tuple[Optional[int], Optional[int]]]:
+    counts: Dict[str, Tuple[Optional[int], Optional[int]]] = {}
+    for acc in accounts:
+        dummy_m = PerMailboxMetrics(index=acc.index, email=acc.email)
+        dummy_s = MultiSoakStats(phase_label="status-check", num_mailboxes=1)
+        cli = RobustImapClient(
+            host, port, acc.email, acc.srv_pass, f"STATUS#{acc.index}", dummy_m, dummy_s, False
+        )
+        try:
+            await cli.connect()
+            drafts = await cli.get_folder_message_count("Drafts")
+            notes = await cli.get_folder_message_count("Notes")
+            counts[acc.email] = (drafts, notes)
+            logger.info(
+                f"[STATUS {label}] {acc.email}: Drafts={drafts if drafts is not None else '?'} | "
+                f"Notes={notes if notes is not None else '?'}"
+            )
+        except Exception as e:
+            counts[acc.email] = (None, None)
+            logger.warning(f"[STATUS {label}] Failed on {acc.email}: {e}")
+        finally:
+            await cli.close()
+    return counts
+
+
 async def run_phase(
     phase_label: str,
     accounts: List[MailboxAccount],
@@ -1172,6 +1361,9 @@ async def run_phase(
     batch_kb: int,
     use_literal_plus: bool,
     max_inflight_per_box: int = 5,
+    expunge_idle_delay_sec: float = 1.5,
+    notes_stale_ttl_sec: float = 60.0,
+    purge_existing: bool = False,
 ) -> MultiSoakStats:
     stats = MultiSoakStats(
         phase_label=phase_label,
@@ -1183,7 +1375,7 @@ async def run_phase(
         stats.mailboxes[acc.index] = PerMailboxMetrics(index=acc.index, email=acc.email)
 
     stop_event = asyncio.Event()
-    session_id = f"stripe_{int(time.time()):x}"
+    session_id = secrets.token_hex(4)
     session_pool = SessionMailboxPool()
     downlink_echo_queue: asyncio.Queue = asyncio.Queue()
     retry_uplink_queue: asyncio.Queue = asyncio.Queue()
@@ -1196,8 +1388,10 @@ async def run_phase(
         f"=== ЗАПУСК ФАЗЫ '{phase_label}' | Ящиков: N={len(accounts)} | "
         f"Длительность: {duration_secs:.0f} сек | Батч: {batch_kb} КБ ==="
     )
+    before_counts = await snapshot_mailbox_counts(accounts, host, port, f"BEFORE {phase_label}")
 
     tasks = []
+    srv_ready_events = [asyncio.Event() for _ in accounts]
     # 1. Запускаем N пар серверных воркеров (SRV_READER[i] + SRV_WRITER[i])
     for i, acc in enumerate(accounts):
         tasks.append(
@@ -1212,12 +1406,26 @@ async def run_phase(
                     stats,
                     stop_event,
                     use_literal_plus,
+                    expunge_idle_delay_sec=expunge_idle_delay_sec,
+                    notes_stale_ttl_sec=notes_stale_ttl_sec,
+                    purge_existing=purge_existing,
+                    ready_event=srv_ready_events[i],
                 )
             )
         )
 
-    # Небольшая пауза, чтобы серверные воркеры успели зайти в SELECT "Drafts" до отправки Binding Frame
-    await asyncio.sleep(1.5)
+    # Ждём готовности серверных воркеров (особенно важно при --purge-existing, чтобы
+    # разовая очистка папок не удалила клиентские Binding Frame)
+    ready_timeout = 120.0 if purge_existing else 15.0
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(*(ev.wait() for ev in srv_ready_events)),
+            timeout=ready_timeout,
+        )
+    except asyncio.TimeoutError:
+        logger.warning(
+            f"Timeout ({ready_timeout:.0f}s) waiting for all server workers to become ready; continuing..."
+        )
 
     # 2. Запускаем центральный серверный диспетчер Downlink
     tasks.append(
@@ -1243,6 +1451,7 @@ async def run_phase(
                     stop_event,
                     session_id,
                     use_literal_plus,
+                    expunge_idle_delay_sec=expunge_idle_delay_sec,
                 )
             )
         )
@@ -1294,6 +1503,17 @@ async def run_phase(
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         stats.mark_finished()
+
+    after_counts = await snapshot_mailbox_counts(accounts, host, port, f"AFTER {phase_label}")
+    for acc in accounts:
+        b_d, b_n = before_counts.get(acc.email, (None, None))
+        a_d, a_n = after_counts.get(acc.email, (None, None))
+        d_diff = f"{a_d - b_d:+d}" if (a_d is not None and b_d is not None) else "?"
+        n_diff = f"{a_n - b_n:+d}" if (a_n is not None and b_n is not None) else "?"
+        logger.info(
+            f"[STATUS DELTA {phase_label}] {acc.email}: "
+            f"Drafts {b_d} -> {a_d} ({d_diff}) | Notes {b_n} -> {a_n} ({n_diff})"
+        )
 
     logger.info(stats.format_report())
     return stats
@@ -1431,6 +1651,23 @@ async def main():
         help="Лимит неподтверждённых батчей в полёте на 1 ящик (по умолчанию: 5, под реальный BDP ~4.3 батча)",
     )
     parser.add_argument(
+        "--expunge-idle-delay-sec",
+        type=float,
+        default=1.5,
+        help="Таймаут тишины перед ленивым UID EXPUNGE в секундах (по умолчанию: 1.5, как в Rust)",
+    )
+    parser.add_argument(
+        "--notes-stale-ttl-sec",
+        type=float,
+        default=60.0,
+        help="Серверный TTL очистки зависших писем в 'Notes' по APPENDUID в секундах (по умолчанию: 60, 0 = выкл)",
+    )
+    parser.add_argument(
+        "--purge-existing",
+        action="store_true",
+        help="Разово очистить все существующие письма в 'Drafts' и 'Notes' перед стартом теста (ОСТОРОЖНО на общих ящиках!)",
+    )
+    parser.add_argument(
         "--ab-test",
         action="store_true",
         help="Автоматически провести A/B сравнение: сначала прогон на 1 ящике (N=1), затем на всех N ящиках (Active-Active Striping)",
@@ -1462,6 +1699,9 @@ async def main():
             args.batch_kb,
             use_literal_plus,
             args.max_inflight_per_box,
+            expunge_idle_delay_sec=args.expunge_idle_delay_sec,
+            notes_stale_ttl_sec=args.notes_stale_ttl_sec,
+            purge_existing=args.purge_existing,
         )
         await asyncio.sleep(3.0)
         stats_multi = await run_phase(
@@ -1473,6 +1713,9 @@ async def main():
             args.batch_kb,
             use_literal_plus,
             args.max_inflight_per_box,
+            expunge_idle_delay_sec=args.expunge_idle_delay_sec,
+            notes_stale_ttl_sec=args.notes_stale_ttl_sec,
+            purge_existing=args.purge_existing,
         )
         print_ab_comparison(stats_single, stats_multi)
         results = {
@@ -1489,6 +1732,9 @@ async def main():
             args.batch_kb,
             use_literal_plus,
             args.max_inflight_per_box,
+            expunge_idle_delay_sec=args.expunge_idle_delay_sec,
+            notes_stale_ttl_sec=args.notes_stale_ttl_sec,
+            purge_existing=args.purge_existing,
         )
         results = stats_run.to_summary_dict()
 
