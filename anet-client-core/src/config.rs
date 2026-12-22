@@ -220,10 +220,6 @@ pub struct ImapConfig {
     /// Максимальный размер одного зашифрованного пакета-черновика (КБ, до 512 КБ без переполнения u16).
     pub max_batch_kb: usize,
 
-    /// Максимальное число писем, скачиваемых за одну команду `UID FETCH` (0 = без лимита).
-    /// Предотвращает 5–12 секундные блокировки TUN при накоплении пачки писем в ящике.
-    pub fetch_max_messages: usize,
-
     /// Порог количества прочитанных писем для принудительного пакетного удаления (UID STORE + UID EXPUNGE).
     pub expunge_batch_size: usize,
 
@@ -252,7 +248,6 @@ impl Default for ImapConfig {
             command_timeout_ms: 15_000,
             batch_coalesce_ms: 15,
             max_batch_kb: 128,
-            fetch_max_messages: 3,
             expunge_batch_size: 25,
             expunge_idle_delay_ms: 1_500,
             max_inflight_batches: 35,

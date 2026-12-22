@@ -198,7 +198,7 @@ block = []
 #    ?acc=user1@mail.ru:pass1&acc=user2@mail.ru:pass2 — пул аккаунтов Active-Active
 #    Переопределения параметров `[imap]` на лету:
 #      ?max_batch_kb=N (batch_kb), ?batch_coalesce_ms=N (coalesce_ms, batch_ms),
-#      ?fetch_max_messages=N (fetch_max), ?idle_active_poll_ms=N (idle_active_ms),
+#      ?idle_active_poll_ms=N (idle_active_ms),
 #      ?idle_active_window_ms=N, ?idle_refresh_interval_ms=N (idle_ms),
 #      ?expunge_batch_size=N, ?expunge_idle_delay_ms=N,
 #      ?max_inflight_batches=N (max_inflight), ?tx_queue_capacity=N,
@@ -1125,9 +1125,6 @@ batch_coalesce_ms = 15
 # Максимальный размер одной склеенной пачки IP-пакетов до шифрования (в КБ, поддерживается от 4 до 512 КБ без переполнения u16).
 # 128 КБ (~175 КБ в Base64) позволяет передавать до ~90 TCP-сегментов в одном письме и достигать 5–6 Мбит/с на пуле из 2 ящиков.
 max_batch_kb = 128
-
-# Максимальное число писем при порционном индексированном FETCH (в основном потоковом 1-RTT режиме используется UID FETCH <last+1>:4294967295)
-fetch_max_messages = 3
 
 # Порог накопления прочитанных писем для попутного пакетного удаления (UID STORE +FLAGS.SILENT (\Deleted) + UID EXPUNGE).
 # Вместо удаления по 1–3 письма после каждого FETCH клиент копит прочитанные UID и удаляет их одной пачкой.

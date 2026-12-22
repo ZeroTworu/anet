@@ -2,7 +2,7 @@
 import { ref, computed, watch } from 'vue'
 import { CreatePool, UpdatePool } from '@/api/pools'
 import { GetMailboxes } from '@/api/mailboxes'
-import type { NodePool, ProtocolType, SaveNodePoolRequest } from '@/models/pool'
+import type { ImapPoolConfig, NodePool, ProtocolType, SaveNodePoolRequest } from '@/models/pool'
 import type { Server } from '@/models/server'
 import type { ImapMailbox } from '@/models/mailbox'
 import { useAppMessage } from '@/composables/useAppMessage'
@@ -70,6 +70,63 @@ const setMailboxIds = (member: any, ids: string[]) => {
   member.port_or_url = ids.join(',')
 }
 
+const emptyImapConfig = (): ImapPoolConfig => ({
+  max_batch_kb: null,
+  batch_coalesce_ms: null,
+  idle_active_poll_ms: null,
+  idle_active_window_ms: null,
+  idle_refresh_interval_ms: null,
+  expunge_batch_size: null,
+  expunge_idle_delay_ms: null,
+  max_inflight_batches: null,
+  tx_queue_capacity: null,
+  literal_plus_auto: null,
+})
+
+const ensureImapConfig = (member: any): ImapPoolConfig => {
+  if (!member.imap_config) {
+    member.imap_config = emptyImapConfig()
+  }
+  return member.imap_config
+}
+
+const normalizeOptionalInt = (val: unknown): number | undefined => {
+  if (val === null || val === undefined || val === '') return undefined
+  const num = Number(val)
+  return Number.isFinite(num) ? Math.trunc(num) : undefined
+}
+
+const normalizeImapConfig = (cfg?: ImapPoolConfig | null): ImapPoolConfig | null => {
+  if (!cfg) return null
+  const out: ImapPoolConfig = {}
+  const maxBatchKb = normalizeOptionalInt(cfg.max_batch_kb)
+  if (maxBatchKb !== undefined) out.max_batch_kb = maxBatchKb
+  const batchCoalesceMs = normalizeOptionalInt(cfg.batch_coalesce_ms)
+  if (batchCoalesceMs !== undefined) out.batch_coalesce_ms = batchCoalesceMs
+  const idleActivePollMs = normalizeOptionalInt(cfg.idle_active_poll_ms)
+  if (idleActivePollMs !== undefined) out.idle_active_poll_ms = idleActivePollMs
+  const idleActiveWindowMs = normalizeOptionalInt(cfg.idle_active_window_ms)
+  if (idleActiveWindowMs !== undefined) out.idle_active_window_ms = idleActiveWindowMs
+  const idleRefreshIntervalMs = normalizeOptionalInt(cfg.idle_refresh_interval_ms)
+  if (idleRefreshIntervalMs !== undefined) out.idle_refresh_interval_ms = idleRefreshIntervalMs
+  const expungeBatchSize = normalizeOptionalInt(cfg.expunge_batch_size)
+  if (expungeBatchSize !== undefined) out.expunge_batch_size = expungeBatchSize
+  const expungeIdleDelayMs = normalizeOptionalInt(cfg.expunge_idle_delay_ms)
+  if (expungeIdleDelayMs !== undefined) out.expunge_idle_delay_ms = expungeIdleDelayMs
+  const maxInflightBatches = normalizeOptionalInt(cfg.max_inflight_batches)
+  if (maxInflightBatches !== undefined) out.max_inflight_batches = maxInflightBatches
+  const txQueueCapacity = normalizeOptionalInt(cfg.tx_queue_capacity)
+  if (txQueueCapacity !== undefined) out.tx_queue_capacity = txQueueCapacity
+  if (typeof cfg.literal_plus_auto === 'boolean') out.literal_plus_auto = cfg.literal_plus_auto
+  return Object.keys(out).length > 0 ? out : null
+}
+
+const literalPlusOptions = [
+  { title: 'По умолчанию (Вкл)', value: null },
+  { title: 'Вкл (1-RTT при поддержке)', value: true },
+  { title: 'Выкл (2-RTT)', value: false },
+]
+
 const wrtcModeOptions = [
   { title: 'Media Video (Fake Video Track over DTLS-SRTP / JVB) - 4K/Макс. скорость', value: 'media_video' },
   { title: 'P2P Direct (Прямой WebRTC DataChannel)', value: 'p2p_direct' },
@@ -93,6 +150,7 @@ watch(
             protocol: member.protocol || 'quic',
             port_or_url: member.port_or_url || '',
             wrtc_mode: member.wrtc_mode || 'media_video',
+            imap_config: { ...emptyImapConfig(), ...(member.imap_config || {}) },
             weight: member.weight || 1,
           })),
         }
@@ -119,6 +177,7 @@ const addNode = (serverId: string) => {
     protocol: 'quic',
     port_or_url: '',
     wrtc_mode: 'media_video',
+    imap_config: emptyImapConfig(),
     weight: 1,
   })
 }
@@ -150,6 +209,7 @@ const save = async () => {
         protocol: m.protocol,
         port_or_url: m.port_or_url?.trim() || null,
         wrtc_mode: m.protocol === 'wrtc' ? (m.wrtc_mode || 'media_video') : null,
+        imap_config: m.protocol === 'imap' ? normalizeImapConfig(m.imap_config) : null,
         weight: m.weight || 1,
       })),
     }
@@ -237,7 +297,7 @@ const close = () => {
               </div>
 
               <v-row dense align="center">
-                <v-col cols="12" sm="4">
+                <v-col cols="12" :sm="member.protocol === 'imap' ? 9 : 4">
                   <v-select
                       v-model="member.protocol"
                       :items="protocolOptions"
@@ -249,7 +309,7 @@ const close = () => {
                       hide-details
                   />
                 </v-col>
-                <v-col cols="12" sm="5">
+                <v-col v-if="member.protocol !== 'imap'" cols="12" sm="5">
                   <v-text-field
                       v-model="member.port_or_url"
                       label="Порт или URL"
@@ -299,6 +359,154 @@ const close = () => {
                       hide-details
                       @update:model-value="(val: string[]) => setMailboxIds(member, val)"
                   />
+                  <v-row dense class="mt-2">
+                    <v-col cols="12" sm="6">
+                      <v-text-field
+                          v-model.number="ensureImapConfig(member).max_batch_kb"
+                          type="number"
+                          label="max_batch_kb (8–512 КБ)"
+                          placeholder="По умолчанию: 128"
+                          min="8"
+                          max="512"
+                          clearable
+                          density="compact"
+                          variant="outlined"
+                          hide-details
+                      />
+                    </v-col>
+                    <v-col cols="12" sm="6">
+                      <v-text-field
+                          v-model.number="ensureImapConfig(member).batch_coalesce_ms"
+                          type="number"
+                          label="batch_coalesce_ms (5–100 мс)"
+                          placeholder="По умолчанию: 15"
+                          min="5"
+                          max="100"
+                          clearable
+                          density="compact"
+                          variant="outlined"
+                          hide-details
+                      />
+                    </v-col>
+                  </v-row>
+                  <v-expansion-panels variant="accordion" class="mt-2">
+                    <v-expansion-panel title="Расширенные параметры IMAP (пусто = дефолт клиента)">
+                      <v-expansion-panel-text>
+                        <v-row dense>
+                          <v-col cols="12" sm="6">
+                            <v-text-field
+                                v-model.number="ensureImapConfig(member).idle_active_poll_ms"
+                                type="number"
+                                label="idle_active_poll_ms (150–5000 мс)"
+                                placeholder="400"
+                                min="150"
+                                max="5000"
+                                clearable
+                                density="compact"
+                                variant="outlined"
+                                hide-details
+                            />
+                          </v-col>
+                          <v-col cols="12" sm="6">
+                            <v-text-field
+                                v-model.number="ensureImapConfig(member).idle_active_window_ms"
+                                type="number"
+                                label="idle_active_window_ms (1000–60000 мс)"
+                                placeholder="5000"
+                                min="1000"
+                                max="60000"
+                                clearable
+                                density="compact"
+                                variant="outlined"
+                                hide-details
+                            />
+                          </v-col>
+                          <v-col cols="12" sm="6" class="mt-2">
+                            <v-text-field
+                                v-model.number="ensureImapConfig(member).idle_refresh_interval_ms"
+                                type="number"
+                                label="idle_refresh_interval_ms (2000–300000 мс)"
+                                placeholder="10000"
+                                min="2000"
+                                max="300000"
+                                clearable
+                                density="compact"
+                                variant="outlined"
+                                hide-details
+                            />
+                          </v-col>
+                          <v-col cols="12" sm="6" class="mt-2">
+                            <v-text-field
+                                v-model.number="ensureImapConfig(member).expunge_batch_size"
+                                type="number"
+                                label="expunge_batch_size (5–200)"
+                                placeholder="25"
+                                min="5"
+                                max="200"
+                                clearable
+                                density="compact"
+                                variant="outlined"
+                                hide-details
+                            />
+                          </v-col>
+                          <v-col cols="12" sm="6" class="mt-2">
+                            <v-text-field
+                                v-model.number="ensureImapConfig(member).expunge_idle_delay_ms"
+                                type="number"
+                                label="expunge_idle_delay_ms (250–30000 мс)"
+                                placeholder="1500"
+                                min="250"
+                                max="30000"
+                                clearable
+                                density="compact"
+                                variant="outlined"
+                                hide-details
+                            />
+                          </v-col>
+                          <v-col cols="12" sm="6" class="mt-2">
+                            <v-text-field
+                                v-model.number="ensureImapConfig(member).max_inflight_batches"
+                                type="number"
+                                label="max_inflight_batches (5–250)"
+                                placeholder="35"
+                                min="5"
+                                max="250"
+                                clearable
+                                density="compact"
+                                variant="outlined"
+                                hide-details
+                            />
+                          </v-col>
+                          <v-col cols="12" sm="6" class="mt-2">
+                            <v-text-field
+                                v-model.number="ensureImapConfig(member).tx_queue_capacity"
+                                type="number"
+                                label="tx_queue_capacity (32–2048)"
+                                placeholder="256"
+                                min="32"
+                                max="2048"
+                                clearable
+                                density="compact"
+                                variant="outlined"
+                                hide-details
+                            />
+                          </v-col>
+                          <v-col cols="12" sm="6" class="mt-2">
+                            <v-select
+                                v-model="ensureImapConfig(member).literal_plus_auto"
+                                :items="literalPlusOptions"
+                                item-title="title"
+                                item-value="value"
+                                label="literal_plus_auto"
+                                density="compact"
+                                variant="outlined"
+                                hide-details
+                            />
+                          </v-col>
+                        </v-row>
+                      </v-expansion-panel-text>
+                    </v-expansion-panel>
+                  </v-expansion-panels>
                 </v-col>
               </v-row>
             </v-sheet>

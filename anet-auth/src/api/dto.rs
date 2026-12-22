@@ -465,6 +465,139 @@ pub enum DeleteRouteMapResponse {
     Error(Json<String>),
 }
 
+#[derive(Object, Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ImapPoolConfigDto {
+    #[oai(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_batch_kb: Option<i32>,
+    #[oai(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_coalesce_ms: Option<i64>,
+    #[oai(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_active_poll_ms: Option<i64>,
+    #[oai(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_active_window_ms: Option<i64>,
+    #[oai(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_refresh_interval_ms: Option<i64>,
+    #[oai(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expunge_batch_size: Option<i32>,
+    #[oai(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expunge_idle_delay_ms: Option<i64>,
+    #[oai(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_inflight_batches: Option<i32>,
+    #[oai(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tx_queue_capacity: Option<i32>,
+    #[oai(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub literal_plus_auto: Option<bool>,
+}
+
+impl ImapPoolConfigDto {
+    pub fn is_empty(&self) -> bool {
+        self.max_batch_kb.is_none()
+            && self.batch_coalesce_ms.is_none()
+            && self.idle_active_poll_ms.is_none()
+            && self.idle_active_window_ms.is_none()
+            && self.idle_refresh_interval_ms.is_none()
+            && self.expunge_batch_size.is_none()
+            && self.expunge_idle_delay_ms.is_none()
+            && self.max_inflight_batches.is_none()
+            && self.tx_queue_capacity.is_none()
+            && self.literal_plus_auto.is_none()
+    }
+
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if let Some(v) = self.max_batch_kb {
+            if !(8..=512).contains(&v) {
+                return Err("IMAP max_batch_kb must be between 8 and 512".to_string());
+            }
+        }
+        if let Some(v) = self.batch_coalesce_ms {
+            if !(5..=100).contains(&v) {
+                return Err("IMAP batch_coalesce_ms must be between 5 and 100".to_string());
+            }
+        }
+        if let Some(v) = self.idle_active_poll_ms {
+            if !(150..=5000).contains(&v) {
+                return Err("IMAP idle_active_poll_ms must be between 150 and 5000".to_string());
+            }
+        }
+        if let Some(v) = self.idle_active_window_ms {
+            if !(1000..=60_000).contains(&v) {
+                return Err("IMAP idle_active_window_ms must be between 1000 and 60000".to_string());
+            }
+        }
+        if let Some(v) = self.idle_refresh_interval_ms {
+            if !(2000..=300_000).contains(&v) {
+                return Err("IMAP idle_refresh_interval_ms must be between 2000 and 300000".to_string());
+            }
+        }
+        if let Some(v) = self.expunge_batch_size {
+            if !(5..=200).contains(&v) {
+                return Err("IMAP expunge_batch_size must be between 5 and 200".to_string());
+            }
+        }
+        if let Some(v) = self.expunge_idle_delay_ms {
+            if !(250..=30_000).contains(&v) {
+                return Err("IMAP expunge_idle_delay_ms must be between 250 and 30000".to_string());
+            }
+        }
+        if let Some(v) = self.max_inflight_batches {
+            if !(5..=250).contains(&v) {
+                return Err("IMAP max_inflight_batches must be between 5 and 250".to_string());
+            }
+        }
+        if let Some(v) = self.tx_queue_capacity {
+            if !(32..=2048).contains(&v) {
+                return Err("IMAP tx_queue_capacity must be between 32 and 2048".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn to_query_params(&self) -> Vec<String> {
+        let mut params = Vec::new();
+        if let Some(v) = self.max_batch_kb {
+            params.push(format!("max_batch_kb={v}"));
+        }
+        if let Some(v) = self.batch_coalesce_ms {
+            params.push(format!("batch_coalesce_ms={v}"));
+        }
+        if let Some(v) = self.idle_active_poll_ms {
+            params.push(format!("idle_active_poll_ms={v}"));
+        }
+        if let Some(v) = self.idle_active_window_ms {
+            params.push(format!("idle_active_window_ms={v}"));
+        }
+        if let Some(v) = self.idle_refresh_interval_ms {
+            params.push(format!("idle_refresh_interval_ms={v}"));
+        }
+        if let Some(v) = self.expunge_batch_size {
+            params.push(format!("expunge_batch_size={v}"));
+        }
+        if let Some(v) = self.expunge_idle_delay_ms {
+            params.push(format!("expunge_idle_delay_ms={v}"));
+        }
+        if let Some(v) = self.max_inflight_batches {
+            params.push(format!("max_inflight_batches={v}"));
+        }
+        if let Some(v) = self.tx_queue_capacity {
+            params.push(format!("tx_queue_capacity={v}"));
+        }
+        if let Some(v) = self.literal_plus_auto {
+            params.push(format!("literal_plus_auto={}", if v { 1 } else { 0 }));
+        }
+        params
+    }
+}
+
 #[derive(Object, Debug, Clone, Serialize, Deserialize)]
 pub struct NodePoolMemberDto {
     pub server_id: uuid::Uuid,
@@ -474,6 +607,8 @@ pub struct NodePoolMemberDto {
     pub port_or_url: Option<String>,
     #[oai(default)]
     pub wrtc_mode: Option<String>,
+    #[oai(default)]
+    pub imap_config: Option<ImapPoolConfigDto>,
     #[oai(default = "default_member_weight")]
     pub weight: i32,
 }

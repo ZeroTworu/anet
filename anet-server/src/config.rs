@@ -497,8 +497,10 @@ pub struct ImapServerConfig {
     pub max_batch_kb: usize,
     /// Задержка микро-коалесценции батчера (мс).
     pub batch_coalesce_ms: u64,
-    /// Максимальное число писем, скачиваемых за одну команду `UID FETCH` (0 = без лимита).
-    pub fetch_max_messages: usize,
+    /// TTL непрочитанных служебных писем в папке `"Notes"` на сервере (мс).
+    /// По истечении этого времени сервер удаляет собственные отправленные UID (по `APPENDUID`),
+    /// чтобы при аварийном падении клиента на общем ящике не копились мёртвые пакеты.
+    pub notes_stale_ttl_ms: u64,
     /// Порог количества прочитанных писем для принудительного пакетного удаления (UID STORE + UID EXPUNGE).
     pub expunge_batch_size: usize,
     /// Пауза отсутствия исходящего трафика перед ленивой очисткой прочитанных писем (мс).
@@ -524,7 +526,7 @@ impl Default for ImapServerConfig {
             throttle_backoff_ms: 30_000,
             max_batch_kb: 128,
             batch_coalesce_ms: 15,
-            fetch_max_messages: 3,
+            notes_stale_ttl_ms: 60_000,
             expunge_batch_size: 25,
             expunge_idle_delay_ms: 1_500,
             max_inflight_batches: 35,

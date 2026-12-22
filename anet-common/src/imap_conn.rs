@@ -143,6 +143,20 @@ pub fn extract_uid_from_fetch_meta(meta: &str) -> Option<u32> {
     None
 }
 
+/// Извлекает назначенный сервером UID из ответа `OK [APPENDUID <uidvalidity> <uid>]` (RFC 4315).
+pub fn parse_append_uid(line: &str) -> Option<u32> {
+    let start = line.find('[')?;
+    let end = line[start + 1..].find(']')? + start + 1;
+    let inner = &line[start + 1..end];
+    let mut iter = inner.split_whitespace();
+    let tag = iter.next()?;
+    if !tag.eq_ignore_ascii_case("APPENDUID") {
+        return None;
+    }
+    let _uid_validity = iter.next()?;
+    iter.next()?.parse::<u32>().ok()
+}
+
 /// Извлекает заголовок Subject и чистое тело сообщения из сырых байтов RFC 5322,
 /// после чего напрямую декодирует Base64 без промежуточного UTF-8.
 pub fn parse_rfc822_message(raw_bytes: &[u8]) -> Result<(String, Bytes)> {
@@ -414,6 +428,21 @@ where
         account_email: &str,
         timeout_dur: Duration,
     ) -> Result<Duration> {
+        let (elapsed, _) = self
+            .append_message_with_uid(folder, subject, payload_bytes, account_email, timeout_dur)
+            .await?;
+        Ok(elapsed)
+    }
+
+    /// Отправляет сообщение через `APPEND` и возвращает длительность + опциональный `APPENDUID` (RFC 4315).
+    pub async fn append_message_with_uid(
+        &mut self,
+        folder: &str,
+        subject: &str,
+        payload_bytes: &[u8],
+        account_email: &str,
+        timeout_dur: Duration,
+    ) -> Result<(Duration, Option<u32>)> {
         let t0 = Instant::now();
 
         // 1. Формируем Base64 с разбивкой по 76 символов
@@ -510,7 +539,8 @@ where
             return Err(anyhow!("IMAP APPEND step 2 failed: {}", last_line.trim()));
         }
 
-        Ok(t0.elapsed())
+        let appended_uid = parse_append_uid(last_line);
+        Ok((t0.elapsed(), appended_uid))
     }
 
     /// Входит в режим ожидания IMAP IDLE.
@@ -1748,5 +1778,25 @@ mod tests {
             .unwrap();
 
         server_task.await.unwrap();
+    }
+
+    #[test]
+    fn test_parse_append_uid() {
+        assert_eq!(
+            parse_append_uid("A0004 OK [APPENDUID 12345 678] APPEND completed\r\n"),
+            Some(678)
+        );
+        assert_eq!(
+            parse_append_uid("A0004 OK [appenduid 1 42] Done"),
+            Some(42)
+        );
+        assert_eq!(
+            parse_append_uid("A0004 OK APPEND completed\r\n"),
+            None
+        );
+        assert_eq!(
+            parse_append_uid("A0004 OK [READ-WRITE] SELECT completed\r\n"),
+            None
+        );
     }
 }

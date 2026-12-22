@@ -14,6 +14,8 @@ use base64::prelude::*;
 use bytes::{Bytes, BytesMut};
 use futures::future::BoxFuture;
 use log::{debug, info, warn};
+use rand::rngs::OsRng;
+use rand::RngCore;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -472,11 +474,6 @@ impl ImapTransport {
                                 cfg.batch_coalesce_ms = val;
                             }
                         }
-                        "fetch_max_messages" | "fetch_max" => {
-                            if let Ok(val) = v.parse::<usize>() {
-                                cfg.fetch_max_messages = val;
-                            }
-                        }
                         "idle_active_poll_ms" | "idle_active_ms" => {
                             if let Ok(val) = v.parse::<u64>() {
                                 cfg.idle_active_poll_ms = val;
@@ -887,7 +884,6 @@ async fn run_client_mailbox_worker(
     idle_quiet_timeout: Duration,
     idle_active_timeout: Duration,
     idle_active_window_ms: u64,
-    fetch_max_messages: usize,
     expunge_batch_size: usize,
     expunge_idle_delay: Duration,
     _max_inflight_batches: usize,
@@ -1012,28 +1008,29 @@ async fn run_client_mailbox_worker(
 
         let mut cli_writer = cli_writer;
 
-        // На холодном старте ящика (или после полного пересоздания сессии) очищаем старые письма
-        // `1:initial_max_uid` в папке "Notes", оставшиеся от предыдущих прерванных сессий и хендшейка.
-        // При обычном реконнекте внутри живой сессии (`!is_new_session_baseline`) НЕ трогаем
-        // `1:initial_max_uid`, так как там лежат новые Downlink-батчи, пришедшие за 2 секунды реконнекта!
+        // На холодном старте ящика (или после полного пересоздания сессии) удаляем ТОЛЬКО собственные
+        // handshake-сообщения (`initial_cleanup`), НЕ вызывая `expunge_all_up_to(initial_max_uid)`:
+        // несколько клиентов могут одновременно работать через один общий почтовый ящик, и очистка
+        // `1:initial_max_uid` стёрла бы чужие непрочитанные Downlink-пакеты и хендшейки!
+        // Зависшие пакеты аварийно упавших клиентов чистит сервер по `notes_stale_ttl_ms`.
         let (mut last_seen_uid, mut force_immediate_fetch) = if is_new_session_baseline {
-            if initial_max_uid > 0 {
+            if !initial_cleanup.is_empty() {
                 if let Err(e) = cli_writer
-                    .expunge_all_up_to(initial_max_uid, command_timeout)
+                    .expunge_uids(&initial_cleanup, command_timeout)
                     .await
                 {
                     debug!(
-                        "[IMAP Client][Box #{} ({})] Initial Notes cleanup (1:{}) failed: {e}",
-                        idx, email, initial_max_uid
+                        "[IMAP Client][Box #{} ({})] Initial handshake Notes cleanup ({:?}) failed: {e}",
+                        idx, email, initial_cleanup
                     );
-                    if !initial_cleanup.is_empty() {
-                        let mut guard = cleanup_uids.lock().await;
-                        guard.extend(initial_cleanup);
-                    }
+                    let mut guard = cleanup_uids.lock().await;
+                    guard.extend(initial_cleanup);
                 } else {
                     info!(
-                        "[IMAP Client][Box #{} ({})] Purged stale/handshake Notes messages up to UID {}",
-                        idx, email, initial_max_uid
+                        "[IMAP Client][Box #{} ({})] Purged {} own handshake Notes message(s)",
+                        idx,
+                        email,
+                        initial_cleanup.len()
                     );
                 }
             }
@@ -1289,7 +1286,6 @@ async fn run_client_mailbox_worker(
         });
 
         // Цикл CLI_READER[i]: Adaptive Short-IDLE + 1-RTT Streaming Fetch (`<last+1>:4294967295`) + Greedy Drain
-        let _ = fetch_max_messages;
         while !worker_stop.load(Ordering::Relaxed) && !stop_flag.load(Ordering::Relaxed) {
             let since_active_ms =
                 now_epoch_ms().saturating_sub(tunnel_last_activity_ms.load(Ordering::Relaxed));
@@ -1349,12 +1345,12 @@ async fn run_client_mailbox_worker(
             //   после чтения его литерала `read_exact`, еще до чтения следующего письма из TLS-сокета!
             let fetch_res = cli_reader
                 .fetch_messages_streaming(last_seen_uid, command_timeout, |msg| {
-                    if msg.subject.contains("[ID:") {
-                        streamed_uids.push(msg.uid);
-                    }
                     if !msg.subject.contains(&expected_sess_tag) {
                         return;
                     }
+                    // Удаляем строго собственные Downlink-сообщения текущей сессии,
+                    // чтобы не затереть пакеты других клиентов на общем почтовом ящике.
+                    streamed_uids.push(msg.uid);
 
                     match anet_common::transport::unwrap_packet(&cipher_cur, &msg.payload) {
                         Ok(decrypted_batch) => {
@@ -1512,7 +1508,6 @@ impl ClientTransport for ImapTransport {
         let idle_active_window_ms = imap_cfg.idle_active_window_ms.clamp(1000, 60_000);
         let coalesce_ms = imap_cfg.batch_coalesce_ms.clamp(5, 100);
         let max_batch_bytes = (imap_cfg.max_batch_kb.clamp(8, 512)) * 1024;
-        let fetch_max_messages = imap_cfg.fetch_max_messages.min(100);
         let expunge_batch_size = imap_cfg.expunge_batch_size.clamp(5, 200);
         let expunge_idle_delay =
             Duration::from_millis(imap_cfg.expunge_idle_delay_ms.clamp(250, 30_000));
@@ -1532,18 +1527,19 @@ impl ClientTransport for ImapTransport {
             .context("Failed to decode server_pub_key")?;
         let srv_id = compute_hex_id(&server_pub_bytes);
 
-        let client_priv_bytes = BASE64_STANDARD
-            .decode(&self.config.keys.private_key)
-            .context("Failed to decode client private_key")?;
-        let client_temp_id = compute_hex_id(&client_priv_bytes);
+        let mut temp_id_bytes = [0u8; 4];
+        OsRng.fill_bytes(&mut temp_id_bytes);
+        let client_temp_id = temp_id_bytes
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
 
         info!(
-            "[IMAP Client] Handshake IDs: SRV_ID={}, Client_TempID={} | Active-Active Pool accounts: {} | Batch: {} KB, FetchMax: {}, ActiveIDLE: {} ms, ExpungeBatch: {}",
+            "[IMAP Client] Handshake IDs: SRV_ID={}, Client_TempID={} | Active-Active Pool accounts: {} | Batch: {} KB, ActiveIDLE: {} ms, ExpungeBatch: {}",
             srv_id,
             client_temp_id,
             accounts.len(),
             max_batch_bytes / 1024,
-            fetch_max_messages,
             idle_active_timeout.as_millis(),
             expunge_batch_size
         );
@@ -1778,7 +1774,6 @@ impl ClientTransport for ImapTransport {
                     idle_quiet_timeout,
                     idle_active_timeout,
                     idle_active_window_ms,
-                    fetch_max_messages,
                     expunge_batch_size,
                     expunge_idle_delay,
                     max_inflight_batches,

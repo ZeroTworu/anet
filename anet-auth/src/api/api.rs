@@ -1,4 +1,4 @@
-use crate::api::dto::{Claims, NodePoolDto, NodePoolMemberDto, RouteMapDto, RouteRuleDto};
+use crate::api::dto::{Claims, ImapPoolConfigDto, NodePoolDto, NodePoolMemberDto, RouteMapDto, RouteRuleDto};
 use crate::entities::{
     node_pool_members, node_pools, node_runtime_states, route_maps, route_rules, servers,
     sessions, user_node_pools, users,
@@ -300,12 +300,19 @@ pub async fn load_pool_dto(
         .all(db)
         .await?
         .into_iter()
-        .map(|member| NodePoolMemberDto {
-            server_id: member.server_id,
-            protocol: member.protocol,
-            port_or_url: member.port_or_url,
-            wrtc_mode: member.wrtc_mode,
-            weight: member.weight.max(1) as i32,
+        .map(|member| {
+            let imap_config = member
+                .imap_config
+                .and_then(|val| serde_json::from_value::<ImapPoolConfigDto>(val).ok())
+                .filter(|cfg| !cfg.is_empty());
+            NodePoolMemberDto {
+                server_id: member.server_id,
+                protocol: member.protocol,
+                port_or_url: member.port_or_url,
+                wrtc_mode: member.wrtc_mode,
+                imap_config,
+                weight: member.weight.max(1) as i32,
+            }
         })
         .collect();
     Ok(NodePoolDto {

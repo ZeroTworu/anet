@@ -29,6 +29,7 @@ use dashmap::DashMap;
 use futures::future::BoxFuture;
 use log::{debug, info, warn};
 use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -37,6 +38,54 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, Mutex, Notify, OwnedSemaphorePermit, RwLock, Semaphore};
 
 const DEFAULT_IMAP_PORT: u16 = 993;
+const NOTES_GC_MIN_INTERVAL: Duration = Duration::from_secs(10);
+const MAX_TRACKED_NOTES_UIDS: usize = 20_000;
+
+async fn drain_expired_notes_uids(
+    queue: &Mutex<VecDeque<(u32, Instant)>>,
+    ttl: Duration,
+) -> Vec<u32> {
+    let mut guard = queue.lock().await;
+    let mut expired = Vec::new();
+    let now = Instant::now();
+    while let Some(&(uid, ts)) = guard.front() {
+        if now.saturating_duration_since(ts) >= ttl {
+            guard.pop_front();
+            expired.push(uid);
+        } else {
+            break;
+        }
+    }
+    expired
+}
+
+/// Переключает `SRV_WRITER` на `"Notes"`, удаляет просроченные отправленные UID (по `APPENDUID`)
+/// и возвращает выбранную папку обратно в `"Drafts"`.
+async fn expunge_stale_notes_uids(
+    writer: &mut ImapConn,
+    stale_uids: &[u32],
+    timeout_dur: Duration,
+) -> Result<()> {
+    writer
+        .select("Notes", timeout_dur)
+        .await
+        .context("Failed to SELECT 'Notes' for stale UID cleanup")?;
+    let mut first_err: Option<anyhow::Error> = None;
+    for chunk in stale_uids.chunks(100) {
+        if let Err(e) = writer.expunge_uids(chunk, timeout_dur).await {
+            first_err = Some(e);
+            break;
+        }
+    }
+    let restore_res = writer
+        .select("Drafts", timeout_dur)
+        .await
+        .context("Failed to restore SELECT 'Drafts' after stale Notes cleanup");
+    if let Some(e) = first_err {
+        return Err(e);
+    }
+    restore_res
+}
 
 #[inline]
 fn now_epoch_ms() -> u64 {
@@ -493,7 +542,8 @@ async fn run_mailbox_worker_pair(
     let idle_active_timeout =
         Duration::from_millis(config.imap.idle_active_poll_ms.clamp(150, 5000));
     let idle_active_window_ms = config.imap.idle_active_window_ms.clamp(1000, 60_000);
-    let fetch_max_messages = config.imap.fetch_max_messages.min(100);
+    let notes_stale_ttl =
+        Duration::from_millis(config.imap.notes_stale_ttl_ms.clamp(10_000, 3_600_000));
     let expunge_batch_size = config.imap.expunge_batch_size.clamp(5, 200);
     let expunge_idle_delay =
         Duration::from_millis(config.imap.expunge_idle_delay_ms.clamp(250, 30_000));
@@ -522,6 +572,8 @@ async fn run_mailbox_worker_pair(
     // пришедшие за 2 секунды реконнекта, и не терять накопленные UID на удаление!
     let mut persisted_last_seen_uid: Option<u32> = None;
     let cleanup_uids: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+    let appended_notes_uids: Arc<Mutex<VecDeque<(u32, Instant)>>> =
+        Arc::new(Mutex::new(VecDeque::new()));
 
     loop {
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -654,6 +706,7 @@ async fn run_mailbox_worker_pair(
         let writer_for_task = writer_mutex.clone();
         let email_writer = email.clone();
         let cleanup_uids_writer = cleanup_uids.clone();
+        let appended_notes_writer = appended_notes_uids.clone();
         let handle_for_writer = mailbox_handle.clone();
         let pools_for_writer = session_pools.clone();
         let stop_flag_writer = stop_flag.clone();
@@ -668,9 +721,10 @@ async fn run_mailbox_worker_pair(
         let writer_task = tokio::spawn(async move {
             let mut auth_rx_guard = notes_auth_rx_writer.lock().await;
             let mut data_rx_guard = notes_data_rx_writer.lock().await;
+            let mut last_notes_gc_at = Instant::now();
             info!(
-                "[IMAP Server][Box #{}] SRV_WRITER loop active for {} (Expunge batch: {}, idle delay: {:?})",
-                mailbox_idx, email_writer, expunge_batch_size, expunge_idle_delay
+                "[IMAP Server][Box #{}] SRV_WRITER loop active for {} (Expunge batch: {}, idle delay: {:?}, Notes stale TTL: {:?})",
+                mailbox_idx, email_writer, expunge_batch_size, expunge_idle_delay, notes_stale_ttl
             );
 
             while !stop_flag_writer.load(Ordering::Relaxed) {
@@ -696,7 +750,7 @@ async fn run_mailbox_worker_pair(
                     let append_res = {
                         let mut writer_guard = writer_for_task.lock().await;
                         writer_guard
-                            .append_message(
+                            .append_message_with_uid(
                                 "Notes",
                                 &msg.subject,
                                 &msg.payload,
@@ -711,14 +765,22 @@ async fn run_mailbox_worker_pair(
                     }
 
                     match append_res {
-                        Ok(lat) => {
+                        Ok((lat, appended_uid)) => {
                             srv_act_writer.store(now_epoch_ms(), Ordering::Relaxed);
                             srv_wake_writer.notify_waiters();
+                            if let Some(uid) = appended_uid {
+                                let mut notes_q = appended_notes_writer.lock().await;
+                                if notes_q.len() >= MAX_TRACKED_NOTES_UIDS {
+                                    notes_q.pop_front();
+                                }
+                                notes_q.push_back((uid, Instant::now()));
+                            }
                             debug!(
-                                "[IMAP Downlink][Box #{}] APPEND Notes OK in {:.1} ms ({} B)",
+                                "[IMAP Downlink][Box #{}] APPEND Notes OK in {:.1} ms ({} B, uid={:?})",
                                 mailbox_idx,
                                 lat.as_secs_f64() * 1000.0,
-                                msg.payload.len()
+                                msg.payload.len(),
+                                appended_uid
                             );
 
                             // Попутная пакетная очистка (Piggybacked Expunge): если за время активного потока
@@ -757,6 +819,47 @@ async fn run_mailbox_worker_pair(
                                         piggyback_clean.len(),
                                         email_writer
                                     );
+                                }
+                            }
+
+                            // Периодическая TTL-очистка просроченных писем в "Notes" (даже при непрерывной нагрузке,
+                            // чтобы пакеты аварийно упавших клиентов не копились на общем ящике).
+                            if last_notes_gc_at.elapsed() >= NOTES_GC_MIN_INTERVAL {
+                                let stale_notes = drain_expired_notes_uids(
+                                    &appended_notes_writer,
+                                    notes_stale_ttl,
+                                )
+                                .await;
+                                last_notes_gc_at = Instant::now();
+                                if !stale_notes.is_empty() {
+                                    let mut writer_guard = writer_for_task.lock().await;
+                                    if let Err(e) = expunge_stale_notes_uids(
+                                        &mut writer_guard,
+                                        &stale_notes,
+                                        command_timeout,
+                                    )
+                                    .await
+                                    {
+                                        warn!(
+                                            "[IMAP Cleanup][Box #{}] Piggybacked stale Notes TTL cleanup failed for {}: {e:#}",
+                                            mailbox_idx, email_writer
+                                        );
+                                        handle_for_writer.healthy.store(false, Ordering::Release);
+                                        drop(permit_opt);
+                                        for entry in pools_for_writer.iter() {
+                                            entry.value().pool_updated.notify_waiters();
+                                        }
+                                        stop_flag_writer.store(true, Ordering::SeqCst);
+                                        break;
+                                    } else {
+                                        debug!(
+                                            "[IMAP Cleanup][Box #{}] Purged {} stale Notes UID(s) (TTL {:?}) for {}",
+                                            mailbox_idx,
+                                            stale_notes.len(),
+                                            notes_stale_ttl,
+                                            email_writer
+                                        );
+                                    }
                                 }
                             }
 
@@ -827,6 +930,40 @@ async fn run_mailbox_worker_pair(
                                     entry.value().pool_updated.notify_waiters();
                                 }
                             }
+                        } else if last_notes_gc_at.elapsed() >= NOTES_GC_MIN_INTERVAL {
+                            let stale_notes = drain_expired_notes_uids(
+                                &appended_notes_writer,
+                                notes_stale_ttl,
+                            )
+                            .await;
+                            last_notes_gc_at = Instant::now();
+                            if !stale_notes.is_empty() {
+                                let mut writer_guard = writer_for_task.lock().await;
+                                if let Err(e) = expunge_stale_notes_uids(
+                                    &mut writer_guard,
+                                    &stale_notes,
+                                    command_timeout,
+                                )
+                                .await
+                                {
+                                    warn!(
+                                        "[IMAP Cleanup][Box #{}] Idle stale Notes TTL cleanup failed for {}: {e:#}",
+                                        mailbox_idx, email_writer
+                                    );
+                                    drop(expunge_permit);
+                                    stop_flag_writer.store(true, Ordering::SeqCst);
+                                    break;
+                                } else {
+                                    debug!(
+                                        "[IMAP Cleanup][Box #{}] Idle purged {} stale Notes UID(s) (TTL {:?}) for {}",
+                                        mailbox_idx,
+                                        stale_notes.len(),
+                                        notes_stale_ttl,
+                                        email_writer
+                                    );
+                                }
+                            }
+                            drop(expunge_permit);
                         } else {
                             drop(expunge_permit);
                         }
@@ -839,8 +976,8 @@ async fn run_mailbox_worker_pair(
         let reader_email = email.clone();
         let server_clamp_mtu = (config.network.mtu as usize).clamp(576, 1500);
         info!(
-            "[IMAP Server][Box #{}] SRV_READER loop active for {} (Active IDLE: {:?}, Quiet IDLE: {:?}, FetchMax: {})",
-            mailbox_idx, reader_email, idle_active_timeout, idle_quiet_timeout, fetch_max_messages
+            "[IMAP Server][Box #{}] SRV_READER loop active for {} (Active IDLE: {:?}, Quiet IDLE: {:?})",
+            mailbox_idx, reader_email, idle_active_timeout, idle_quiet_timeout
         );
 
         while !stop_flag.load(Ordering::Relaxed) {
@@ -898,7 +1035,6 @@ async fn run_mailbox_worker_pair(
             //   и полностью обходит залипание кэшированного `*` в «Слепом окне» Mail.ru;
             // - Для привязанных сессий Data Plane каждое скачанное письмо расшифровывается и отправляется в `tun_tx`
             //   МГНОВЕННО после чтения его литерала `read_exact`, еще до чтения следующего письма из TLS-сокета!
-            let _ = fetch_max_messages;
             let fetch_res = srv_reader
                 .fetch_messages_streaming(last_seen_uid, command_timeout, |msg| {
                     let Some((msg_srv_id, cli_token)) = extract_srv_and_cli_token(&msg.subject)

@@ -921,8 +921,13 @@ impl UsersApi {
                                                     }
                                                 }
                                                 if !acc_params.is_empty() {
+                                                    if let Some(cfg_json) = &member.imap_config {
+                                                        if let Ok(cfg) = serde_json::from_value::<crate::api::dto::ImapPoolConfigDto>(cfg_json.clone()) {
+                                                            acc_params.extend(cfg.to_query_params());
+                                                        }
+                                                    }
                                                     Some(format!(
-                                                        "imap://{}:{}?{}&batch_ms=250",
+                                                        "imap://{}:{}?{}",
                                                         first_box.host,
                                                         first_box.port,
                                                         acc_params.join("&")

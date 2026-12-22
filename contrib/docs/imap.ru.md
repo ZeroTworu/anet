@@ -1,6 +1,6 @@
 # Архитектура и спецификация транспорта `imap` (ASTP over IMAPS:993)
 
-> Актуально на @743a336
+> Актуально на текущий рабочий снапшот (после @a3141da)
 
 Спецификация верифицирована серией нагрузочных тестов на боевом сервере `imap.mail.ru:993`, включая 30-минутный High-Throughput Soak-Test (346.13 МиБ суммарного трафика, 128 КБ батчи, ~0.81 Mbps Uplink / ~0.80 Mbps Downlink, 99.5% доставка, 0 ошибок, 0 троттлингов).
 
@@ -42,8 +42,8 @@
 +--------------------+                                       |  UIDPLUS, MOVE     |
                                                              +--------------------+
                                                                        |
-                                                             2. * N EXISTS (0.1ms)
-                                                                UID FETCH <last+1>:*
+                                                             2. * N EXISTS / Adaptive IDLE
+                                                                UID FETCH <last+1>:4294967295
                                                                        V
                                                              +--------------------+
                                                              |     SRV_READER     |
@@ -80,10 +80,12 @@
 ### 3.1. Защита от гонки «Слепого окна» (`pending_exists`) и отказ от `async-imap`
 В готовом крейте `async-imap` метод `session.uid_fetch()` поглощает нетегированные ответы `* <N> EXISTS` внутри стрима `Fetch`, не уведомляя вызывающий код. При следующем входе в `IDLE` сервер `imap.mail.ru` повторно `* EXISTS` не присылает, что приводит к зависанию туннеля.
 
-Поэтому транспорт `imap` реализует собственный легковесный клиент `ImapConn` (~150 строк кода) напрямую поверх `tokio::io::BufReader<tokio_boring::SslStream<TcpStream>>`:
+Поэтому транспорт `imap` реализует собственный нативный клиент `ImapConn` (`anet-common/src/imap_conn.rs`) напрямую поверх `tokio::io::BufReader<AnetTlsStream<TcpStream>>`:
 1. Низкоуровневый метод `read_line()` проверяет **каждую** входящую строку от сервера (включая строки, приходящие во время `DONE` и `UID FETCH`).
 2. Если строка соответствует `^\*\s+\d+\s+EXISTS`, немедленно взводится флаг `self.pending_exists = true`.
 3. Перед входом в `IDLE` метод `wait_idle_or_pending()` проверяет `if self.pending_exists`: если флаг уже взведён, воркер **пропускает фазу `IDLE` / `DONE`** (экономя ~250 мс) и мгновенно переходит к следующему `UID FETCH`!
+
+> **Явное ограничение (`pending_exists` при `NOOP`):** методы `expunge_uids` и `expunge_all_up_to` в `anet-common/src/imap_conn.rs` сохраняют и восстанавливают предыдущее значение `self.pending_exists` вокруг `NOOP`. В текущей архитектуре это безопасно, потому что очистку выполняет **только** отдельное `WRITER`-соединение (оно не делает `FETCH`), но вызывать `expunge_uids`/`expunge_all_up_to` на `READER`-соединении без изменения этой логики нельзя — событие `* N EXISTS` от `NOOP` будет затёрто.
 
 ### 3.2. Потоковая 1-RTT выборка с числовой верхней границей (`UID FETCH <last_uid + 1>:4294967295 (UID BODY.PEEK[])`)
 Натурные бенчмарки на живом `imap.mail.ru:993` выявили фундаментальный баг кэширования символа `*` в серверной реализации Mail.ru:
@@ -123,7 +125,10 @@
   ```
   `NOOP` принудительно обновляет снимок папки (`* N EXISTS`), после чего `UID STORE` и `UID EXPUNGE` в том же пакете гарантированно удаляют 100% прочитанных писем (`* N EXPUNGE`).
 * Триггеры очистки:
-  * **Холодный старт (`expunge_all_up_to(initial_max_uid)` за 1 RTT):** при первичном старте сессии (на клиенте для `"Notes"` и на сервере для `"Drafts"`) воркер отправляет конвейерный `NOOP + UID STORE 1:<initial_max_uid> +FLAGS.SILENT (\Deleted) + UID EXPUNGE 1:<initial_max_uid>`, за 1 RTT вычищая любые старые письма от прерванных сессий (`Ctrl+C` / `SIGKILL`) и служебные кадры хендшейка;
+  * **Холодный старт (безопасная изоляция общих ящиков):**
+    * **На сервере (`"Drafts"`):** выполняется `expunge_all_up_to(initial_max_uid)` за 1 RTT (один сервер владеет очередью `"Drafts"`).
+    * **На клиенте (`"Notes"`):** **`expunge_all_up_to` не вызывается**, так как на одном общем ящике могут одновременно работать несколько клиентов (например, 10 пользователей на 2 ящиках). Клиент удаляет **только собственные** handshake-сообщения (`initial_cleanup`) через `expunge_uids`, а в рабочем цикле `CLI_READER` помечает на удаление **только** письма с собственным `[ID: <session_id>]`.
+  * **Серверная TTL-очистка просроченных писем в `"Notes"` (`notes_stale_ttl_ms = 60000`):** `SRV_WRITER` разбирает RFC 4315 `[APPENDUID <uv> <uid>]` из ответа `APPEND "Notes"` и складывает `(uid, Instant)` в очередь `appended_notes_uids`. Не чаще раза в 10 секунд (как попутно после `APPEND`, так и в паузах простоя) сервер переключает `SRV_WRITER` на `"Notes"`, удаляет UID старше `notes_stale_ttl_ms` (в том числе от аварийно упавших клиентов и неотвеченных хендшейков) и возвращает `SELECT "Drafts"`.
   * **Попутно после `APPEND` (`Piggybacked Expunge`, `expunge_batch_size = 25`):** сразу после успешного завершения `APPEND`, пока `Writer` уже удерживает слот семафора (`writer_sem`), он проверяет длину `cleanup_uids`. Если накопилось $\ge 25$ прочитанных писем, `Writer` немедленно выполняет конвейерный 1-RTT `NOOP + UID STORE + UID EXPUNGE` до освобождения `permit`;
   * **В паузах входящего трафика ящика (`expunge_idle_delay_ms = 1500 мс`):** если очередь отправки пуста $\ge 40$ мс и в текущую папку этого ящика не приходило новых писем $\ge 1.5$ секунды (`last_rx_ms`), накопленные UIDs вычищаются фоном, даже если их меньше 25 (не блокируясь фоновыми пингами в соседней папке);
   * **При штатном завершении (`Ctrl+C` / `stop_flag`):** перед отправкой финального `LOGOUT` клиентский `CLI_WRITER` принудительно сбрасывает остаток `cleanup_uids` (`< 25` писем) через `expunge_uids`, оставляя ящики полностью пустыми (`0` писем).
@@ -136,7 +141,7 @@ From: <account_email>
 To: <account_email>
 Subject: {subject_prefix} [ID: <TargetID>]
 Date: <RFC2822_Date>
-Message-ID: <<random_hex>@mail.ru>
+Message-ID: <<random_hex>@<account_domain>>  (домен берётся из email аккаунта, фолбэк — mail.ru)
 MIME-Version: 1.0
 Content-Type: text/plain; charset=utf-8
 Content-Transfer-Encoding: base64
@@ -171,7 +176,7 @@ Content-Transfer-Encoding: base64
 
 ### 3.9. Автоматический детект `LITERAL+` / `LITERAL-` (1-RTT APPEND)
 При вызове `LOGIN` метод `detect_capabilities()` анализирует ответ сервера:
-* Если почтовый провайдер поддерживает RFC 7888 / RFC 2088 (`LITERAL+` или `LITERAL-`), команда `APPEND` отправляет длину с плюсом `{size+}\r\n` и MIME-тело сообщения **в одном TLS-буфере за 1 RTT** без ожидания синхронизирующего ответа `+ go ahead`.
+* Если почтовый провайдер поддерживает RFC 7888 / RFC 2088 (`LITERAL+`, либо `LITERAL-` при размере сообщения `msg_len <= 4096` байт), команда `APPEND` отправляет длину с плюсом `{size+}\r\n` и MIME-тело сообщения **в одном TLS-буфере за 1 RTT** без ожидания синхронизирующего ответа `+ go ahead`.
 * На серверах без поддержки `LITERAL+` (например, `imap.mail.ru`) клиент автоматически сохраняет надежный 2-шаговый протокол с ожиданием `+`.
 
 #### 3.10. Определение базового максимального UID (`UID FETCH * (UID)`)
@@ -203,7 +208,7 @@ Content-Transfer-Encoding: base64
 Тема письма формируется динамически: `Subject: {Template_Prefix} [ID: <TargetID>]`
 * **На этапе Handshake (Фаза 1 и Фаза 3):**
   * Клиент $\to$ Сервер (`Drafts`): `Subject: {Prefix} [ID: <SRV_ID>:<Client_TempID>]`
-    где `SRV_ID` — первые 8 hex-символов от `SHA256(server_pub_key_bytes)`, а `Client_TempID` — первые 8 hex-символов от `SHA256(client_ephemeral_or_pub_key)`.
+    где `SRV_ID` — первые 8 hex-символов от `SHA256(server_pub_key_bytes)`, а `Client_TempID` — случайные 4 байта (`OsRng`, 8 hex-символов) на каждое подключение клиента (приватный ключ клиента в `Subject` и логах не участвует).
   * Сервер $\to$ Клиент (`Notes`, Фаза 2 и Фаза 4): `Subject: [ID: <Client_TempID>]` (в приватной папке `"Notes"` префикс шаблона избыточен).
 * **На этапе Data Plane (после завершения Фазы 4 и получения `session_id`):**
   * Клиент $\to$ Сервер (`Drafts`): `Subject: {Prefix} [ID: <SRV_ID>:<session_id>]`
@@ -274,6 +279,9 @@ if let Some(client_info) = local_sessions.get(cli_token).cloned()
                 continue;
             }
             let pkt_len = pkt.len();
+            // Реализация использует `tun_tx.try_send(pkt)` с фолбэком `timeout(150ms, tun_tx.send(pkt))`;
+            // при истечении 150 мс пакет тихо отбрасывается. (На клиенте при заполнении `downlink_tun_tx`
+            // чанки откладываются в `deferred_tun_chunks` и досылаются блокирующим `.send().await` после FETCH.)
             if worker_ctx.tun_tx.try_send(pkt).is_ok() {
                 worker_ctx.registry.record_rx(&client_info, pkt_len, "imap");
             }
@@ -299,7 +307,7 @@ match worker_ctx.auth_handler.process_handshake_packet(raw_payload, fake_addr, "
             tokio::spawn(async move {
                 // Задача Downlink: собирает пакеты из rx_router в PacketBatcher с приоритизацией QoS,
                 // шифрует одним вызовом wrap_packet_slice (до 128..512 КБ) и передает через APPEND в "Notes"
-                // с темой Subject: "{Prefix} [ID: <session_id>]"
+                // с темой Subject: "[ID: <session_id>]" (без префикса)
                 run_client_downlink_batcher(&mut rx_router, c_info, writer_tx).await;
             });
         }
@@ -343,18 +351,21 @@ pub struct Model {
 }
 ```
 
-### 6.2. Изменения в `anet-webui` (Frontend)
-1. **Справочник ящиков:** Создать раздел в UI для управления пулом почтовых ящиков (CRUD операции).
-2. **Настройка пулов (Node Pools):** В компоненте `PoolModal.vue` добавить протокол `IMAP`.
-3. При выборе протокола `IMAP` отображать выпадающий список (Multiple Select) для выбора ящиков из справочника БД. Выбранные ID ящиков сериализуются через запятую в поле `port_or_url` таблицы `node_pool_members`.
+### 6.2. Изменения в `anet-webui` (Frontend) и `node_pool_members.imap_config`
+1. **Справочник ящиков:** раздел `/mailboxes` (`Mailboxes.vue`, `MailboxModal.vue`) для CRUD-управления пулом почтовых ящиков.
+2. **Настройка пулов (Node Pools):** в `PoolModal.vue` для протокола `IMAP`:
+   * скрыто сырое поле `port_or_url` с UUID;
+   * отображается Multiple Select для выбора ящиков из справочника БД (UUID сериализуются через запятую в `node_pool_members.port_or_url`);
+   * отображаются основные параметры `max_batch_kb` и `batch_coalesce_ms` + раскрывающийся блок «Расширенные параметры IMAP» для остальных 8 полей (`idle_active_poll_ms`, `idle_active_window_ms`, `idle_refresh_interval_ms`, `expunge_batch_size`, `expunge_idle_delay_ms`, `max_inflight_batches`, `tx_queue_capacity`, `literal_plus_auto`).
+3. **Хранение в БД:** nullable JSONB-колонка `node_pool_members.imap_config` (миграция `m20261222_000034_add_imap_config_to_pool_members`). Незаданные поля не записываются, и клиент использует свои дефолты.
 
 ### 6.3. Сборка DSN «на лету» (`anet-auth/src/api/users.rs`)
 При вызове эндпоинта генерации `client.toml` (`download_config`):
 1. Бэкенд обрабатывает `ProtocolType::Imap` в блоке генерации серверов.
 2. Извлекает ID ящиков из `port_or_url`, загружает активные записи из `imap_mailboxes`, дешифрует клиентские пароли через `DbEncryptor::decrypt()`.
-3. Формирует строку DSN:
-   `imap://imap.mail.ru:993?acc=user1%40mail.ru:client_pass1&acc=user2%40mail.ru:client_pass2&batch_ms=250`
-   и экспортирует её в блок `[[servers]]` файла `client.toml`.
+3. Формирует строку DSN без хардкода `batch_ms=250`, дописывая **только** явно заданные поля из `node_pool_members.imap_config`:
+   `imap://imap.mail.ru:993?acc=user1%40mail.ru:client_pass1&acc=user2%40mail.ru:client_pass2`
+   (или с дополнительными query-параметрами, например `&max_batch_kb=128&batch_coalesce_ms=15`).
 
 ---
 
@@ -399,7 +410,8 @@ pub fn build_email_ssl_connector_with_config(
          ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256"
     )?;
 
-    // Пост-квантовые группы обмена ключами
+    // Пост-квантовые группы обмена ключами (в реальном коде есть фолбэк на X25519:P-256:P-384;
+    // для IP-литералов в connect_email_tls_with_config отключаются SNI и проверка hostname)
     let _ = builder.set_curves_list("X25519MLKEM768:X25519:P-256:P-384");
 
     // Политика проверки сертификата сервера
@@ -440,7 +452,7 @@ where
 5. Создать `transport/imap.rs` со структурами конфигурации `ImapConfig` и реализацией `ClientTransport`.
 
 ### 7.3. Сервер (`anet-server`)
-1. **`config.rs`**: В структуру `ServerCoreConfig` добавить поле `pub imap_dsn: Option<String>`.
+1. **`config.rs`**: Поле `pub imap_dsn: Option<String>` поддерживается как в `ServerCoreConfig` (`[server]`), так и в `ImapServerConfig` (`[imap]`, с `#[serde(alias = "dsn")]`); `run_imap_server` читает оба.
 2. **`server.rs`**: В методе `ANetServer::run()` добавить запуск супервизора:
    ```rust
    if let Some(ref imap_dsn) = self.cfg.server.imap_dsn {
@@ -491,10 +503,6 @@ batch_coalesce_ms = 15
 # Максимальный размер одного зашифрованного пакета-черновика (КБ, от 4 до 512 КБ без переполнения u16).
 # По умолчанию: 128 КБ.
 max_batch_kb = 128
-
-# Максимальное число писем при порционном индексированном FETCH (в основном потоковом 1-RTT режиме используется UID FETCH <last+1>:4294967295).
-# По умолчанию: 3.
-fetch_max_messages = 3
 
 # Порог накопления прочитанных писем для попутного пакетного удаления (UID STORE +FLAGS.SILENT (\Deleted) + UID EXPUNGE).
 expunge_batch_size = 25
@@ -553,9 +561,11 @@ max_batch_kb = 128
 # Задержка микро-коалесценции батчера перед отправкой первого письма (мс, 5..100).
 batch_coalesce_ms = 15
 
-# Максимальное число писем при порционном индексированном FETCH (в основном потоковом 1-RTT режиме используется UID FETCH <last+1>:4294967295).
-# По умолчанию: 3.
-fetch_max_messages = 3
+# TTL непрочитанных служебных писем в папке "Notes" на сервере (мс).
+# По истечении этого времени сервер удаляет собственные отправленные UID (по APPENDUID),
+# чтобы на общих ящиках не накапливались пакеты аварийно упавших клиентов.
+# По умолчанию: 60000 мс (60 секунд).
+notes_stale_ttl_ms = 60000
 
 # Порог накопления прочитанных писем для попутного пакетного удаления (UID STORE +FLAGS.SILENT (\Deleted) + UID EXPUNGE).
 expunge_batch_size = 25
@@ -590,12 +600,12 @@ throttle_backoff_ms = 30000
 4. **Потоковая 1-RTT выборка `fetch_messages_streaming` (`<last_seen_uid + 1>:4294967295`) и безусловный `Greedy Fetch Drain`:** Никогда не использовать `SEARCH`, `RFC822.PEEK` или символ `*` в `UID FETCH <start>:*` (из-за бага кэширования `*` на Mail.ru в «Слепом окне» и 175 КБ дубликатов на пустых опросах). Использовать явную числовую верхнюю границу `UID FETCH <last_seen_uid + 1>:4294967295 (UID BODY.PEEK[])` с продлением дедлайна на каждый литерал и потоковой передачей каждого прочитанного письма в `TUN` прямо внутри callback `on_message`. После любого непустого `FETCH` взводить `force_immediate_fetch = true` для мгновенного повторного опроса без захода в `IDLE`.
 5. **QoS Fast-Lane, Lossless Linux TSQ Backpressure и Self-Clocking Batcher:** В `PacketBatcher` выделена приоритетная очередь для ICMP, внутритуннельных зондов 0x414E, DNS (53/853), TCP SYN/FIN/RST/ACK и мелких пакетов $\le 256$ байт. Приоритетные пакеты всегда кладутся в начало батча. Для bulk-пакетов **запрещён** деструктивный сброс `pop_front`: как только `PacketBatcher` набирает `max_batch_kb = 128 КБ`, диспетчер приостанавливает вычитку `bulk_rx` до освобождения `Writer`-слота, позволяя механизму Linux TCP Small Queues (`TSQ`) естественно сдерживать локальные сокеты без потерь пакетов (`Retr = 0`).
 6. **Поддержка батчей > 64 КБ (`LARGE_PACKET_LEN_SENTINEL`):** При размере буфера $\ge 65535$ байт в поле длины ASTP записывается `0xFFFF`, а фактическая длина извлекается из `plaintext_len - 10`.
-7. **Конвейерный 1-RTT `NOOP + UID STORE + UID EXPUNGE` и зачистка на старте/выходе:** В `ImapConn::expunge_uids` обязательно отправлять `NOOP`, `UID STORE <uids> +FLAGS.SILENT (\Deleted)` и `UID EXPUNGE <uids>` в одном буфере за 1 RTT (так как без `NOOP` сессия `WRITER` на Mail.ru не видит новых писем в выбранной папке и молча игнорирует `UID STORE`/`UID EXPUNGE`). Вычищать прочитанные UID пачками по `expunge_batch_size = 25` попутно сразу после `APPEND`, в паузах входящего потока `expunge_idle_delay_ms = 1500 мс`, при холодном старте (`expunge_all_up_to(initial_max_uid)`) и перед отправкой `LOGOUT` при завершении работы.
+7. **Конвейерный 1-RTT `NOOP + UID STORE + UID EXPUNGE` и зачистка на старте/выходе:** В `ImapConn::expunge_uids` обязательно отправлять `NOOP`, `UID STORE <uids> +FLAGS.SILENT (\Deleted)` и `UID EXPUNGE <uids>` в одном буфере за 1 RTT (так как без `NOOP` сессия `WRITER` на Mail.ru не видит новых писем в выбранной папке и молча игнорирует `UID STORE`/`UID EXPUNGE`). Вычищать прочитанные UID пачками по `expunge_batch_size = 25` попутно сразу после `APPEND`, в паузах входящего потока `expunge_idle_delay_ms = 1500 мс`, при холодном старте (сервер: `expunge_all_up_to(initial_max_uid)` в `"Drafts"`; клиент: только собственные handshake-UID в `"Notes"`; зависшие `"Notes"` чистит сервер по `notes_stale_ttl_ms`) и перед отправкой `LOGOUT` при завершении работы.
 8. **Автодетект `LITERAL+`:** По отклику команды `CAPABILITY` после `LOGIN` проверять поддержку `LITERAL+`/`LITERAL-`. Если поддерживается — выполнять `APPEND` в 1 RTT (`{len+}\r\n<body_bytes>`), экономя один сетевой round-trip на каждую отправку.
 9. **Управление окном в полёте и буферами TUN:** Поддерживать окно `max_inflight_batches = 35` и ёмкость очереди `tx_queue_capacity = 256` (вмещает полное окно BDP при TCP Slow-Start без дропов).
 10. **Active-Active Multi-Mailbox Striping, Self-Healing и сохранение `persisted_last_seen_uid` при реконнекте (Клиент):** Если в `dsn` передано $N \ge 2$ почтовых ящиков (`?acc=box1&acc=box2...`), клиент выполняет первичный ASTP-хендшейк через первый доступный ящик, после чего параллельно поднимает пары воркеров (`CLI_WRITER[i]` + `CLI_READER[i]`) на всех $N$ ящиках в режиме **Self-Clocking Round-Robin**. Состояние `persisted_last_seen_uid: Option<u32>` и очередь `cleanup_uids: Arc<Mutex<Vec<u32>>>` обязаны храниться **вне** цикла переподключения `run_client_mailbox_worker`: при реконнекте после сетевого `EOF` воркер восстанавливает прежний `last_seen_uid = persisted_last_seen_uid` (не перезаписывая его новым `initial_max_uid` из `get_max_uid()`) и взводит `force_immediate_fetch = true`, мгновенно дочитывая все батчи, пришедшие в `"Notes"` за время реконнекта, без потери TCP-сегментов и без утечки неудалённых писем.
-11. **Мультиплексирование, Dynamic Mailbox Affinity и сохранение `persisted_last_seen_uid` при реконнекте (Сервер):** Сервер спавнит независимые пары воркеров (`SRV_READER[i]` + `SRV_WRITER[i]`) для каждого почтового ящика из `imap_dsn` параллельно. Каналы `notes_auth_tx`/`notes_data_tx`, буфер `pending_retry_msg`, а также `persisted_last_seen_uid` и `cleanup_uids` создаются **вне** цикла переподключения `run_mailbox_worker_pair`. Благодаря этому переподключение `SRV_READER`/`SRV_WRITER` не пропускает ни одного Uplink-батча, пришедшего за 2 секунды реконнекта, и не теряет накопленные UID на удаление.
-12. **Инициализация базового UID (`UID FETCH * (UID)`) и стартовая зачистка `1:<initial_max_uid>`:** При холодном старте (`persisted_last_seen_uid.is_none()`) сразу после `SELECT` выполнять запрос максимального UID в папке, вычищать старые письма `1:<initial_max_uid>` через `expunge_all_up_to` и начинать выборку строго с `last_seen_uid = initial_max_uid`.
+11. **Мультиплексирование, Dynamic Mailbox Affinity и сохранение `persisted_last_seen_uid` при реконнекте (Сервер):** *(при выходе из `SRV_WRITER` выполняется `notes_data_rx.try_recv()` — поскольку ёмкость `notes_data_tx` равна `1`, в канале не бывает больше одного пакета; единственный краевой случай: если `pending_retry_msg` уже занят батчем с упавшего `APPEND`, второй батч из канала отбрасывается и восстанавливается ретрансмитом TCP.)* Сервер спавнит независимые пары воркеров (`SRV_READER[i]` + `SRV_WRITER[i]`) для каждого почтового ящика из `imap_dsn` параллельно. Каналы `notes_auth_tx`/`notes_data_tx`, буфер `pending_retry_msg`, а также `persisted_last_seen_uid` и `cleanup_uids` создаются **вне** цикла переподключения `run_mailbox_worker_pair`. Благодаря этому переподключение `SRV_READER`/`SRV_WRITER` не пропускает ни одного Uplink-батча, пришедшего за 2 секунды реконнекта, и не теряет накопленные UID на удаление.
+12. **Инициализация базового UID (`UID FETCH * (UID)`) и безопасная стартовая зачистка:** При холодном старте (`persisted_last_seen_uid.is_none()`) сразу после `SELECT` выполнять запрос максимального UID в папке и начинать выборку строго с `last_seen_uid = initial_max_uid`. Сервер в `"Drafts"` вызывает `expunge_all_up_to(initial_max_uid)`. Клиент в `"Notes"` **`expunge_all_up_to` не вызывает** (ящик может быть общим), а удаляет только собственные handshake-UID (`expunge_uids(&initial_cleanup)`); просроченные письма в `"Notes"` чистит сервер по `notes_stale_ttl_ms`.
 13. **Разделение пространств AEAD-нонсов C2S и S2C (`CLIENT_SEQUENCE_START`):** Поскольку `Uplink` (клиент $\to$ сервер) и `Downlink` (сервер $\to$ клиент) используют общий сессионный ключ `shared_key` и 4-байтовый `nonce_prefix`, счётчик пакетов клиента инициализируется с установленным старшим битом `CLIENT_SEQUENCE_START = 1u64 << 63` (`0x8000_0000_0000_0000`), а счётчик сервера — с `SERVER_SEQUENCE_START = 0`. Это гарантирует нулевое пересечение пар `(Key, Nonce)` в ChaCha20-Poly1305 при сохранении 100% совместимости с форматом заголовка ASTP.
 14. **Защита `fetch_messages_robust` от зависаний, `NO/BAD` и OOM:**
     * Тегированные ответы `{tag} NO` и `{tag} BAD` на команду `UID FETCH` немедленно возвращают `Err(...)` для запуска цикла переподключения/Failover (вместо молчаливого возврата пустого списка).

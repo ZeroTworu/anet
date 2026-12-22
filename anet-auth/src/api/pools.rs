@@ -34,6 +34,11 @@ fn validate_pool_request(req: &SaveNodePoolRequest) -> std::result::Result<(), S
     }
     
     for member in &req.members {
+        if member.protocol == crate::entities::ProtocolType::Imap {
+            if let Some(ref cfg) = member.imap_config {
+                cfg.validate()?;
+            }
+        }
         if let Some(url_str) = &member.port_or_url {
             if member.protocol == crate::entities::ProtocolType::Ws
                 || member.protocol == crate::entities::ProtocolType::Ahttp
@@ -140,12 +145,22 @@ impl PoolsApi {
             Err(e) => return SaveNodePoolResponse::Error(Json(e.to_string())),
         };
         for member in &req.0.members {
+            let imap_config_json = if member.protocol == crate::entities::ProtocolType::Imap {
+                member
+                    .imap_config
+                    .as_ref()
+                    .filter(|cfg| !cfg.is_empty())
+                    .and_then(|cfg| serde_json::to_value(cfg).ok())
+            } else {
+                None
+            };
             if let Err(e) = (node_pool_members::ActiveModel {
                 pool_id: Set(pool.id),
                 server_id: Set(member.server_id),
                 protocol: Set(member.protocol),
                 port_or_url: Set(member.port_or_url.clone()),
                 wrtc_mode: Set(member.wrtc_mode.clone()),
+                imap_config: Set(imap_config_json),
                 weight: Set(member.weight),
             })
                 .insert(&txn)
@@ -202,12 +217,22 @@ impl PoolsApi {
             return SaveNodePoolResponse::Error(Json(e.to_string()));
         }
         for member in &req.0.members {
+            let imap_config_json = if member.protocol == crate::entities::ProtocolType::Imap {
+                member
+                    .imap_config
+                    .as_ref()
+                    .filter(|cfg| !cfg.is_empty())
+                    .and_then(|cfg| serde_json::to_value(cfg).ok())
+            } else {
+                None
+            };
             if let Err(e) = (node_pool_members::ActiveModel {
                 pool_id: Set(id.0),
                 server_id: Set(member.server_id),
                 protocol: Set(member.protocol),
                 port_or_url: Set(member.port_or_url.clone()),
                 wrtc_mode: Set(member.wrtc_mode.clone()),
+                imap_config: Set(imap_config_json),
                 weight: Set(member.weight),
             })
                 .insert(&txn)

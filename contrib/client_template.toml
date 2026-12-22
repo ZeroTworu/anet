@@ -47,7 +47,7 @@ interval_minutes = 1
 #   AHTTP: ?stream=1|0, ?poll=1|0, ?cdn=1 (48 КБ + ?poll=1), ?method=POST, ?budget=BYTES, ?pool=N
 #   WSS:   ?pool=N / ?mux=N (1..8)
 #   QUIC:  ?mask=none|xor|rtp_vp8, ?hop_interval=120..300, ?hop_ports=20000..30000
-#   IMAP:  ?acc=user:pass&acc=..., ?max_batch_kb=N, ?batch_coalesce_ms=N, ?fetch_max_messages=N,
+#   IMAP:  ?acc=user:pass&acc=..., ?max_batch_kb=N, ?batch_coalesce_ms=N,
 #          ?idle_active_poll_ms=N, ?idle_active_window_ms=N, ?idle_refresh_interval_ms=N,
 #          ?expunge_batch_size=N, ?expunge_idle_delay_ms=N, ?max_inflight_batches=N,
 #          ?tx_queue_capacity=N, ?literal_plus_auto=1|0
@@ -548,9 +548,6 @@ batch_coalesce_ms = 15
 
 # Максимальный размер одной склеенной пачки IP-пакетов до шифрования (в КБ, от 4 до 512 КБ без переполнения u16)
 max_batch_kb = 128
-
-# Максимальное число писем при порционном индексированном FETCH (в основном потоковом 1-RTT режиме используется UID FETCH <last+1>:4294967295)
-fetch_max_messages = 3
 
 # Порог накопления прочитанных писем для попутного пакетного удаления (UID STORE +FLAGS.SILENT (\Deleted) + UID EXPUNGE)
 expunge_batch_size = 25
