@@ -8,28 +8,28 @@ import * as directives from 'vuetify/directives'
 import '@mdi/font/css/materialdesignicons.css'
 import { createVuetify, type ThemeDefinition } from 'vuetify'
 
-// Общая гамма панели: тёмный уголь с зелёным подтоном (не чистый чёрный)
-// и один акцент — эмеральд. Оттенки согласованы с App.vue.
+// Общая гамма панели: нейтральный тёмный графит и фирменный оранжевый акцент (#FA6003),
+// согласованные с круглым логотипом AN. Семантические статусы (success/online) остаются зелёными.
 const dark: ThemeDefinition = {
   dark: true,
   colors: {
-    background: '#0F1211',
-    surface: '#1E2221',
-    'surface-variant': '#232827',
-    'on-surface': '#E8EBEA',
-    'on-background': '#E8EBEA',
-    'on-surface-variant': '#9AA5A0',
-    outline: '#3A403E',
-    'outline-variant': '#2A2F2E',
-    primary: '#2BB894',
-    'primary-darken-1': '#249E7E',
-    'on-primary': '#FFFFFF',
-    secondary: '#2A2F2E',
-    'on-secondary': '#E8EBEA',
+    background: '#0E0E0F',
+    surface: '#18181A',
+    'surface-variant': '#212124',
+    'on-surface': '#ECECED',
+    'on-background': '#ECECED',
+    'on-surface-variant': '#A1A1A6',
+    outline: '#343438',
+    'outline-variant': '#262629',
+    primary: '#FA6003',
+    'primary-darken-1': '#D95000',
+    'on-primary': '#0B0B0C',
+    secondary: '#262629',
+    'on-secondary': '#ECECED',
     success: '#2BB894',
     warning: '#D9A441',
     error: '#E5756F',
-    info: '#4FBF9B',
+    info: '#FA6003',
   },
 }
 

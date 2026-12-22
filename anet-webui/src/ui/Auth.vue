@@ -1,13 +1,17 @@
 <template>
-  <v-container fluid class="fill-height d-flex align-center justify-center" style="min-height: 100vh; background-color: #0c0e0d;">
+  <v-container fluid class="fill-height d-flex align-center justify-center" style="min-height: 100vh; background-color: #0B0B0C;">
     <v-card width="100%" max-width="400" class="pa-8" rounded="xl" border elevation="12">
       <!-- Брендированная шапка входа -->
       <div class="text-center mb-8">
-        <v-avatar color="primary" size="56" class="mb-3 text-h5 font-weight-bold" style="color: #fff !important;">
-          A
-        </v-avatar>
-        <h1 class="text-h5 font-weight-bold text-primary" style="font-family: monospace; letter-spacing: 1.5px; text-transform: uppercase;">
-          ANet VPN
+        <img
+            src="/anet-logo.png"
+            alt="ANet"
+            width="64"
+            height="64"
+            class="d-block mx-auto mb-3"
+        />
+        <h1 class="text-h5 font-weight-bold text-primary" style="font-family: monospace; letter-spacing: 2px; text-transform: uppercase;">
+          ANet
         </h1>
         <p class="text-caption text-medium-emphasis mt-1">
           Control Plane Management Panel

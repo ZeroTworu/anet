@@ -107,7 +107,7 @@ onMounted(() => {
         subtitle="Управление учетными записями пользователей, Email/паролями, тарифами и привязками к группам"
       >
         <template #title>
-          <h1 class="text-h5 font-weight-bold">ANet VPN Clients (Пользователи)</h1>
+          <h1 class="text-h5 font-weight-bold">ANet Clients (Пользователи)</h1>
         </template>
       </v-list-item>
     </div>

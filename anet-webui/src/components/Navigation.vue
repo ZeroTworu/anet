@@ -32,7 +32,7 @@ const groups = computed(() => [...new Set(navigation.map(item => item.group))])
   <v-navigation-drawer :model-value="modelValue" @update:model-value="emit('update:modelValue', $event)">
     <v-list-item title="ANet" subtitle="Control Plane" link @click="router.push('/overview')">
       <template #prepend>
-        <v-avatar color="primary" size="34">A</v-avatar>
+        <v-avatar size="34" rounded="circle"><v-img src="/anet-logo.png" alt="ANet" /></v-avatar>
       </template>
     </v-list-item>
     <v-divider />
