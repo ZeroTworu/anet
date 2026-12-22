@@ -882,6 +882,9 @@ jobs:
     steps:
       - uses: "actions/checkout@v6"
 
+      - name: "Set up Docker Buildx"
+        uses: "docker/setup-buildx-action@v3"
+
       - name: "Log in to GitHub Container Registry"
         uses: "docker/login-action@v3"
         with:
@@ -898,14 +901,38 @@ jobs:
             type=raw,value=latest
             type=sha,format=short
 
-      - name: "Build and push WebUI Docker image"
-        uses: "docker/build-push-action@v5"
+      - name: "Build WebUI Docker image"
+        uses: "docker/build-push-action@v6"
         with:
           context: "."
           file: "./contrib/docker/Dockerfile.webui"
-          push: true
+          load: true
+          provenance: false
+          sbom: false
           tags: "${{ steps.meta.outputs.tags }}"
           labels: "${{ steps.meta.outputs.labels }}"
+
+      - name: "Push WebUI image to GHCR"
+        env:
+          IMAGE_TAGS: "${{ steps.meta.outputs.tags }}"
+        run: |
+          printf '%s\n' "$IMAGE_TAGS" | while IFS= read -r tag; do
+            [ -z "$tag" ] && continue
+            ok=0
+            for attempt in 1 2 3; do
+              echo "Pushing $tag (attempt $attempt/3)..."
+              if docker push "$tag"; then
+                ok=1
+                break
+              fi
+              echo "Push failed for $tag, retrying in 5s..."
+              sleep 5
+            done
+            if [ "$ok" -ne 1 ]; then
+              echo "Failed to push $tag after 3 attempts"
+              exit 1
+            fi
+          done
 
   build-push-auth-docker:
     name: "Build & Push Auth Backend to GHCR"
@@ -916,6 +943,9 @@ jobs:
       packages: write
     steps:
       - uses: "actions/checkout@v6"
+
+      - name: "Set up Docker Buildx"
+        uses: "docker/setup-buildx-action@v3"
 
       - name: "Log in to GitHub Container Registry"
         uses: "docker/login-action@v3"
@@ -933,14 +963,38 @@ jobs:
             type=raw,value=latest
             type=sha,format=short
 
-      - name: "Build and push Auth Backend Docker image"
-        uses: "docker/build-push-action@v5"
+      - name: "Build Auth Backend Docker image"
+        uses: "docker/build-push-action@v6"
         with:
           context: "."
           file: "./contrib/docker/Dockerfile.auth"
-          push: true
+          load: true
+          provenance: false
+          sbom: false
           tags: "${{ steps.meta.outputs.tags }}"
           labels: "${{ steps.meta.outputs.labels }}"
+
+      - name: "Push Auth Backend image to GHCR"
+        env:
+          IMAGE_TAGS: "${{ steps.meta.outputs.tags }}"
+        run: |
+          printf '%s\n' "$IMAGE_TAGS" | while IFS= read -r tag; do
+            [ -z "$tag" ] && continue
+            ok=0
+            for attempt in 1 2 3; do
+              echo "Pushing $tag (attempt $attempt/3)..."
+              if docker push "$tag"; then
+                ok=1
+                break
+              fi
+              echo "Push failed for $tag, retrying in 5s..."
+              sleep 5
+            done
+            if [ "$ok" -ne 1 ]; then
+              echo "Failed to push $tag after 3 attempts"
+              exit 1
+            fi
+          done
   build-linux-gui:
     name: "Build Linux GUI Client (Amd64)"
     runs-on: "ubuntu-24.04"
