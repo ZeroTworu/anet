@@ -1,0 +1,23 @@
+/* Фикс наложения resting label на placeholder и залипания плавающего label в Firefox 160+/161+. */
+.v-input .v-field.v-field--active .v-label.v-field-label:not(.v-field-label--floating) {
+  visibility: hidden !important;
+}
+
+.v-input .v-field.v-field--active .v-label.v-field-label--floating {
+  visibility: visible !important;
+}
+
+.v-text-field .v-field:not(.v-field--no-label, .v-field--active) input::placeholder,
+.v-textarea .v-field:not(.v-field--no-label, .v-field--active) textarea::placeholder {
+  opacity: 0 !important;
+}
+
+.v-text-field .v-field:not(.v-field--no-label, .v-field--active) input::-moz-placeholder,
+.v-textarea .v-field:not(.v-field--no-label, .v-field--active) textarea::-moz-placeholder {
+  opacity: 0 !important;
+}
+
+.v-text-field .v-field:not(.v-field--no-label, .v-field--active) input::-webkit-input-placeholder,
+.v-textarea .v-field:not(.v-field--no-label, .v-field--active) textarea::-webkit-input-placeholder {
+  opacity: 0 !important;
+}

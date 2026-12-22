@@ -366,6 +366,7 @@ const close = () => {
                           type="number"
                           label="max_batch_kb (8–512 КБ)"
                           placeholder="По умолчанию: 128"
+                          persistent-placeholder
                           min="8"
                           max="512"
                           clearable
@@ -380,6 +381,7 @@ const close = () => {
                           type="number"
                           label="batch_coalesce_ms (5–100 мс)"
                           placeholder="По умолчанию: 15"
+                          persistent-placeholder
                           min="5"
                           max="100"
                           clearable
@@ -399,6 +401,7 @@ const close = () => {
                                 type="number"
                                 label="idle_active_poll_ms (150–5000 мс)"
                                 placeholder="400"
+                                persistent-placeholder
                                 min="150"
                                 max="5000"
                                 clearable
@@ -413,6 +416,7 @@ const close = () => {
                                 type="number"
                                 label="idle_active_window_ms (1000–60000 мс)"
                                 placeholder="5000"
+                                persistent-placeholder
                                 min="1000"
                                 max="60000"
                                 clearable
@@ -427,6 +431,7 @@ const close = () => {
                                 type="number"
                                 label="idle_refresh_interval_ms (2000–300000 мс)"
                                 placeholder="10000"
+                                persistent-placeholder
                                 min="2000"
                                 max="300000"
                                 clearable
@@ -441,6 +446,7 @@ const close = () => {
                                 type="number"
                                 label="expunge_batch_size (5–200)"
                                 placeholder="25"
+                                persistent-placeholder
                                 min="5"
                                 max="200"
                                 clearable
@@ -455,6 +461,7 @@ const close = () => {
                                 type="number"
                                 label="expunge_idle_delay_ms (250–30000 мс)"
                                 placeholder="1500"
+                                persistent-placeholder
                                 min="250"
                                 max="30000"
                                 clearable
@@ -469,6 +476,7 @@ const close = () => {
                                 type="number"
                                 label="max_inflight_batches (5–250)"
                                 placeholder="35"
+                                persistent-placeholder
                                 min="5"
                                 max="250"
                                 clearable
@@ -483,6 +491,7 @@ const close = () => {
                                 type="number"
                                 label="tx_queue_capacity (32–2048)"
                                 placeholder="256"
+                                persistent-placeholder
                                 min="32"
                                 max="2048"
                                 clearable
