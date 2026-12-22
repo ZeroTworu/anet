@@ -959,6 +959,10 @@ where
     /// Команда `NOOP` перед `UID STORE` обязательна для `imap.mail.ru`: поскольку соединение `WRITER`
     /// выполняет только `APPEND` в противоположную папку, без `NOOP` его снимок выбранной папки устаревает,
     /// и `imap.mail.ru` молча игнорирует `UID STORE` / `UID EXPUNGE` для всех новых писем.
+    ///
+    /// **ВАЖНО (вызывать ТОЛЬКО на `WRITER`!):** НЕ вызывайте этот метод на соединении `READER`.
+    /// После `NOOP` метод намеренно восстанавливает `self.pending_exists = prev_pending`, поэтому
+    /// на `READER` пришедшее во время `NOOP` событие `* N EXISTS` будет потеряно.
     pub async fn expunge_uids(&mut self, uids: &[u32], timeout_dur: Duration) -> Result<()> {
         if uids.is_empty() {
             return Ok(());
@@ -1022,6 +1026,10 @@ where
     /// (`NOOP` + `UID STORE 1:<max_uid> +FLAGS.SILENT (\Deleted)` + `UID EXPUNGE 1:<max_uid>`).
     /// Используется при холодном старте сервера в `"Drafts"` для очистки старых писем от прерванных сессий
     /// (клиент в `"Notes"` его не вызывает, чтобы не затронуть чужие сессии на общем ящике).
+    ///
+    /// **ВАЖНО (вызывать ТОЛЬКО на `WRITER`!):** НЕ вызывайте этот метод на соединении `READER`.
+    /// После `NOOP` метод намеренно восстанавливает `self.pending_exists = prev_pending`, поэтому
+    /// на `READER` пришедшее во время `NOOP` событие `* N EXISTS` будет потеряно.
     pub async fn expunge_all_up_to(&mut self, max_uid: u32, timeout_dur: Duration) -> Result<()> {
         if max_uid == 0 {
             return Ok(());
