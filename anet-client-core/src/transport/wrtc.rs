@@ -1194,6 +1194,8 @@ impl ClientTransport for WrtcTransport {
             let mut cached_p2p: Option<Arc<P2pSession>> = None;
             let mut dl_video_stalled = false;
             let mut direct_udp_confirmed = false;
+            let mut pc_connected_ever = false;
+            let mut dtls_stuck_warned = false;
             let uplink_started_at = TokioInstant::now();
             let mut last_stall_check_at = TokioInstant::now();
             let mut last_sender_limit_refresh_at: Option<TokioInstant> = None;
@@ -1598,12 +1600,12 @@ impl ClientTransport for WrtcTransport {
                             };
                             peer_tx.set_p2p_alive(p2p_is_ready);
                         }
-                        if !auto_turns_applied
-                            && !direct_udp_confirmed
-                            && peer_tx.is_connected.load(Ordering::Relaxed)
-                        {
-                            direct_udp_confirmed = true;
-                            clear_auto_turns(&domain_for_fallback);
+                        if peer_tx.is_connected.load(Ordering::Relaxed) {
+                            pc_connected_ever = true;
+                            if !auto_turns_applied && !direct_udp_confirmed {
+                                direct_udp_confirmed = true;
+                                clear_auto_turns(&domain_for_fallback);
+                            }
                         }
                         if !turns_already_enabled
                             && can_auto_turns_opt_in
@@ -1623,6 +1625,30 @@ impl ClientTransport for WrtcTransport {
                             ));
                             mark_auto_turns(&domain_for_fallback);
                             break;
+                        }
+                        if !pc_connected_ever
+                            && !peer_tx.is_connected.load(Ordering::Relaxed)
+                            && matches!(wrtc_mode, WrtcMode::MediaVideo | WrtcMode::Auto)
+                            && uplink_started_at.elapsed() >= Duration::from_secs(15)
+                        {
+                            if !dtls_stuck_warned {
+                                dtls_stuck_warned = true;
+                                warn!(
+                                    "[WRTC Client] PeerConnection still not Connected after {:?} (DTLS may be stuck on Flight 5) | tier={} | cands={:?} | has_ws={} | dc_open={} | {}",
+                                    uplink_started_at.elapsed(),
+                                    peer_tx.ice_tier_summary,
+                                    peer_tx.local_candidates_summary,
+                                    peer_tx.has_ws.load(Ordering::Relaxed),
+                                    peer_tx.dc_is_open.load(Ordering::Relaxed),
+                                    peer_tx.video_diag_summary(),
+                                );
+                            }
+                            if wrtc_mode == WrtcMode::MediaVideo {
+                                emit_warn(
+                                    "[WRTC Client] DTLS/PeerConnection stuck in Connecting for 15s; reconnecting...",
+                                );
+                                break;
+                            }
                         }
                         if let Some(reason) = peer_tx.check_dead_reason() {
                             warn!("[WRTC Client] Watchdog detected dead WebRTC session ({reason}). Reconnecting...");

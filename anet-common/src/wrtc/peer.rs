@@ -13,7 +13,7 @@ use crate::consts::{
     WRTC_OPUS_CLOCK_RATE, WRTC_OPUS_PAYLOAD_TYPE, WRTC_OPUS_SILENCE_FRAME,
     WRTC_OUTGOING_BULK_CHANNEL_CAPACITY, WRTC_P2P_CHANNEL_CAPACITY,
     WRTC_REASSERT_FORCE_KEYFRAMES, WRTC_TWCC_RECEIVER_INTERVAL_MS, WRTC_VIDEO_CHANNEL_CAPACITY,
-    WRTC_VIDEO_SSRC_SWITCH_GRACE_MS, WRTC_VP8_CLOCK_RATE, WRTC_VP8_FALLBACK_PAYLOAD_TYPE,
+    WRTC_VP8_CLOCK_RATE, WRTC_VP8_FALLBACK_PAYLOAD_TYPE,
     WRTC_VP8_PRIMARY_PAYLOAD_TYPE, WRTC_WS_BULK_CHANNEL_CAPACITY, WRTC_WS_CTRL_CHANNEL_CAPACITY,
 };
 use crate::http_help::BrowserProfile;
@@ -887,19 +887,10 @@ impl PeerConnectionEventHandler for PeerEvents {
 
                                 let exp = expected_ssrc.load(Ordering::Relaxed);
                                 if exp != 0 && pkt.header.ssrc != exp {
-                                    let last = last_rx_ms.load(Ordering::Relaxed);
-                                    if last != 0
-                                        && now_ms.saturating_sub(last)
-                                            < WRTC_VIDEO_SSRC_SWITCH_GRACE_MS
-                                    {
-                                        diag.drop_ssrc.fetch_add(1, Ordering::Relaxed);
-                                        continue;
-                                    }
-                                    expected_ssrc.store(pkt.header.ssrc, Ordering::Relaxed);
-                                    info!(
-                                        "[WRTC Media Video IN] Re-binding expected peer video SSRC: {} -> {}",
-                                        exp, pkt.header.ssrc
-                                    );
+                                    // Не перепривязываем закреплённый beacon/Jingle SSRC сервера на чужого пира:
+                                    // иначе пакеты другого anet-клиента сбрасывают last_rx_ms и скрывают video-rx-stall.
+                                    diag.drop_ssrc.fetch_add(1, Ordering::Relaxed);
+                                    continue;
                                 }
 
                                 last_rx_ms.store(now_ms, Ordering::Relaxed);
@@ -1320,7 +1311,14 @@ fn format_x509_utc(unix_secs: i64) -> String {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + if month <= 2 { 1 } else { 0 };
-    format!("{year:04}{month:02}{day:02}{hour:02}{minute:02}{second:02}Z")
+    if (1950..=2049).contains(&year) {
+        format!(
+            "{:02}{month:02}{day:02}{hour:02}{minute:02}{second:02}Z",
+            year % 100
+        )
+    } else {
+        format!("{year:04}{month:02}{day:02}{hour:02}{minute:02}{second:02}Z")
+    }
 }
 
 /// Генерирует Chrome-совместимый самоподписанный DTLS X.509 сертификат WebRTC:
@@ -4253,12 +4251,7 @@ impl WrtcPeer {
 
     pub fn mark_video_rx_verified(&self) {
         let now_ms = (self.start_instant.elapsed().as_millis() as u64).max(1);
-        let prev = self.last_video_rx_ms.swap(now_ms, Ordering::Relaxed);
-        if prev == 0 || now_ms.saturating_sub(prev) >= 3_000 {
-            if self.expected_peer_video_ssrc.swap(0, Ordering::Relaxed) != 0 {
-                info!("[WRTC Media] Re-bound video RX SSRC dynamically after primary SSRC silence");
-            }
-        }
+        self.last_video_rx_ms.store(now_ms, Ordering::Relaxed);
     }
 
     pub async fn add_remote_ssrcs(&self, audio_ssrcs: &[u32], video_ssrcs: &[u32]) {
@@ -4720,6 +4713,17 @@ mod tests {
         );
         let serial_bn = parsed.serial_number().to_bn().unwrap();
         assert!(!serial_bn.is_negative());
+        // RFC 5280 §4.1.2.5.1: даты до 2050 года обязаны кодироваться как UTCTime (0x17, len=13).
+        let utc_time_tags = der.as_ref().windows(2).filter(|w| *w == [0x17, 0x0d]).count();
+        assert!(
+            utc_time_tags >= 2,
+            "expected UTCTime (0x17 0x0d) for both validity dates, got {utc_time_tags}"
+        );
+        let gen_time_tags = der.as_ref().windows(2).filter(|w| *w == [0x18, 0x0f]).count();
+        assert_eq!(
+            gen_time_tags, 0,
+            "DTLS cert before 2050 must not encode validity as GeneralizedTime"
+        );
 
         cfg.dtls_cert_key_type = "ecdsa_p384".to_string();
         cfg.dtls_cert_common_name = "CustomCN".to_string();
