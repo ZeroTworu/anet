@@ -11,6 +11,7 @@ use anet_common::transport::{
     symmetric_ip_flow_hash, unwrap_packet, unwrap_packet_with_seq, wrap_packet_padded,
     wrap_packet_slice,
 };
+use anet_common::boring_tls::AbortableTlsStream;
 use anet_common::transport_trait::VpnStream;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -36,6 +37,19 @@ use tokio_tungstenite::tungstenite::protocol::{
 use tokio_tungstenite::{WebSocketStream, client_async_with_config};
 
 type ClientSocket = WebSocketStream<Box<dyn VpnStream>>;
+
+struct ManagedWsSocket {
+    socket: ClientSocket,
+    suppress_close_notify: Option<Arc<AtomicBool>>,
+}
+
+impl ManagedWsSocket {
+    fn suppress_close_notify(&self) {
+        if let Some(ref flag) = self.suppress_close_notify {
+            flag.store(true, Ordering::Release);
+        }
+    }
+}
 
 async fn send_ws_with_timeout<S>(
     sink: &mut S,
@@ -417,6 +431,7 @@ async fn try_open_h2_ws_socket<S>(
     url: &str,
     profile: &BrowserProfile,
     ws_config: WebSocketConfig,
+    decoy_timeout: Duration,
 ) -> Result<Option<ClientSocket>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -457,14 +472,14 @@ where
         // пока поверх HTTP/1.1 работает WebSocket — ровно как вкладка браузера.
         if let Ok(decoy_req) = profile.build_h2_decoy_get_request(url) {
             if let Some(mut ready_decoy) =
-                tokio::time::timeout(Duration::from_secs(2), send_req.ready())
+                tokio::time::timeout(decoy_timeout, send_req.ready())
                     .await
                     .ok()
                     .and_then(|r| r.ok())
             {
                 if let Ok((resp_fut, _)) = ready_decoy.send_request(decoy_req, true) {
                     if let Ok(Ok(resp)) =
-                        tokio::time::timeout(Duration::from_secs(2), resp_fut).await
+                        tokio::time::timeout(decoy_timeout, resp_fut).await
                     {
                         profile.store_response_cookies(url, resp.headers());
                         let mut body = resp.into_body();
@@ -472,7 +487,7 @@ where
                         tokio::spawn(async move {
                             let _hold_h2 = ready_decoy;
                             let mut drained = 0usize;
-                            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                            let _ = tokio::time::timeout(decoy_timeout, async {
                                 while drained < 256 * 1024 {
                                     match body.data().await {
                                         Some(Ok(chunk)) => {
@@ -530,8 +545,10 @@ async fn open_ws_socket(
     targets: &PinnedTargets,
     profile: &BrowserProfile,
     ws_cfg: &ClientWsConfig,
-) -> Result<(ClientSocket, Option<IpAddr>)> {
+) -> Result<(ManagedWsSocket, Option<IpAddr>)> {
     let handshake_timeout = ws_cfg.handshake_timeout();
+    let decoy_timeout = ws_cfg.h2_decoy_timeout();
+    let close_notify_on_forced = ws_cfg.close_notify_on_forced_close;
     tokio::time::timeout(handshake_timeout, async {
         let url = server.websocket_url()?;
         let target_host = url.parse::<http::Uri>()?.host().unwrap_or("").to_string();
@@ -561,8 +578,19 @@ async fn open_ws_socket(
                 .await
                 .context("BoringSSL H2/WS TLS handshake failed")?;
 
-            if tls_stream.ssl().selected_alpn_protocol() == Some(b"h2".as_slice()) {
-                match try_open_h2_ws_socket(tls_stream, &url, profile, make_ws_config(ws_cfg)).await
+            let is_h2 = tls_stream.ssl().selected_alpn_protocol() == Some(b"h2".as_slice());
+            let suppress_flag = Arc::new(AtomicBool::new(false));
+            let abortable_tls = AbortableTlsStream::new(tls_stream, suppress_flag.clone());
+
+            if is_h2 {
+                match try_open_h2_ws_socket(
+                    abortable_tls,
+                    &url,
+                    profile,
+                    make_ws_config(ws_cfg),
+                    decoy_timeout,
+                )
+                .await
                 {
                     Ok(Some(socket)) => {
                         let prev = targets.h2_ws_state.swap(H2_WS_SUPPORTED, Ordering::AcqRel);
@@ -572,7 +600,13 @@ async fn open_ws_socket(
                                 targets.endpoint_label
                             );
                         }
-                        return Ok((socket, Some(peer_ip)));
+                        return Ok((
+                            ManagedWsSocket {
+                                socket,
+                                suppress_close_notify: Some(suppress_flag),
+                            },
+                            Some(peer_ip),
+                        ));
                     }
                     Ok(None) => {
                         targets.h2_ws_state.store(H2_WS_UNSUPPORTED, Ordering::Release);
@@ -585,6 +619,9 @@ async fn open_ws_socket(
                         tokio::time::sleep(Duration::from_millis(bootstrap_ms)).await;
                     }
                     Err(e) => {
+                        if !close_notify_on_forced {
+                            suppress_flag.store(true, Ordering::Release);
+                        }
                         targets.h2_ws_state.store(H2_WS_UNSUPPORTED, Ordering::Release);
                         warn!(
                             "[WS] HTTP/2 Extended CONNECT probe failed ({e:#}); falling back to HTTP/1.1 Upgrade"
@@ -595,11 +632,23 @@ async fn open_ws_socket(
                 // Сервер сам выбрал http/1.1 при клиентском ALPN ["h2", "http/1.1"]:
                 // сразу делаем HTTP/1.1 Upgrade по уже открытому TLS-соединению (0 лишних RTT).
                 let request = profile.build_ws_request(&url, None)?;
-                let stream: Box<dyn VpnStream> = Box::new(tls_stream);
+                let stream: Box<dyn VpnStream> = Box::new(abortable_tls);
                 let (socket, response) =
-                    client_async_with_config(request, stream, Some(make_ws_config(ws_cfg))).await?;
+                    client_async_with_config(request, stream, Some(make_ws_config(ws_cfg)))
+                        .await
+                        .inspect_err(|_| {
+                            if !close_notify_on_forced {
+                                suppress_flag.store(true, Ordering::Release);
+                            }
+                        })?;
                 profile.store_response_cookies(&url, response.headers());
-                return Ok((socket, Some(peer_ip)));
+                return Ok((
+                    ManagedWsSocket {
+                        socket,
+                        suppress_close_notify: Some(suppress_flag),
+                    },
+                    Some(peer_ip),
+                ));
             }
         }
 
@@ -610,6 +659,7 @@ async fn open_ws_socket(
         let (tcp_stream, peer_ip) = targets.connect_tcp(handshake_timeout).await?;
         tcp_stream.set_nodelay(true)?;
 
+        let mut suppress_opt = None;
         let stream: Box<dyn VpnStream> = if is_tls {
             info!(
                 "[WS] CONNECTING TO: {} (pinned IP: {}), HOST: {} (HTTP/1.1 Upgrade)",
@@ -619,16 +669,32 @@ async fn open_ws_socket(
                 .connect_ws_tls(&target_host, tcp_stream)
                 .await
                 .context("BoringSSL TLS handshake failed")?;
-            Box::new(tls_stream)
+            let suppress_flag = Arc::new(AtomicBool::new(false));
+            suppress_opt = Some(suppress_flag.clone());
+            Box::new(AbortableTlsStream::new(tls_stream, suppress_flag))
         } else {
             Box::new(tcp_stream)
         };
 
         let (socket, response) =
-            client_async_with_config(request, stream, Some(make_ws_config(ws_cfg))).await?;
+            client_async_with_config(request, stream, Some(make_ws_config(ws_cfg)))
+                .await
+                .inspect_err(|_| {
+                    if !close_notify_on_forced {
+                        if let Some(ref flag) = suppress_opt {
+                            flag.store(true, Ordering::Release);
+                        }
+                    }
+                })?;
         profile.store_response_cookies(&url, response.headers());
 
-        Ok((socket, Some(peer_ip)))
+        Ok((
+            ManagedWsSocket {
+                socket,
+                suppress_close_notify: suppress_opt,
+            },
+            Some(peer_ip),
+        ))
     })
     .await
     .context("WebSocket connect/upgrade timed out")?
@@ -640,16 +706,34 @@ async fn connect_authenticated(
     targets: &PinnedTargets,
     profile: &BrowserProfile,
     resume_session_id: Option<String>,
-) -> Result<(ClientSocket, anet_common::protocol::AuthResponse, [u8; 32], Option<IpAddr>)> {
-    let (socket, peer_ip) = open_ws_socket(server, targets, profile, &config.websocket).await?;
+) -> Result<(ManagedWsSocket, anet_common::protocol::AuthResponse, [u8; 32], Option<IpAddr>)> {
+    let (managed, peer_ip) = open_ws_socket(server, targets, profile, &config.websocket).await?;
+    let suppress_close_notify = managed.suppress_close_notify.clone();
     let channel = WebSocketAuthChannel {
-        socket: Mutex::new(socket),
+        socket: Mutex::new(managed.socket),
         write_timeout: config.websocket.write_timeout(),
     };
     let auth =
         AuthHandler::new_with_resume(config, server.server_pub_key.as_deref(), resume_session_id)?;
-    let (response, key) = auth.authenticate_once(&channel).await?;
-    Ok((channel.socket.into_inner(), response, key, peer_ip))
+    match auth.authenticate_once(&channel).await {
+        Ok((response, key)) => Ok((
+            ManagedWsSocket {
+                socket: channel.socket.into_inner(),
+                suppress_close_notify,
+            },
+            response,
+            key,
+            peer_ip,
+        )),
+        Err(e) => {
+            if !config.websocket.close_notify_on_forced_close {
+                if let Some(ref flag) = suppress_close_notify {
+                    flag.store(true, Ordering::Release);
+                }
+            }
+            Err(e)
+        }
+    }
 }
 
 async fn connect_pool_member(
@@ -658,13 +742,23 @@ async fn connect_pool_member(
     profile: &BrowserProfile,
     ws_cfg: &ClientWsConfig,
     pool_gen: &PoolGeneration,
-) -> std::result::Result<ClientSocket, MuxBindError> {
+) -> std::result::Result<ManagedWsSocket, MuxBindError> {
     let timeout_dur = ws_cfg.handshake_timeout();
     let write_timeout = ws_cfg.write_timeout();
-    tokio::time::timeout(timeout_dur, async {
-        let (mut socket, _) = open_ws_socket(server, targets, profile, ws_cfg)
+    let suppress_holder: Arc<std::sync::Mutex<Option<Arc<AtomicBool>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let suppress_holder_inner = suppress_holder.clone();
+    let res = tokio::time::timeout(timeout_dur, async {
+        let (managed, _) = open_ws_socket(server, targets, profile, ws_cfg)
             .await
             .map_err(MuxBindError::Transport)?;
+        if let Ok(mut g) = suppress_holder_inner.lock() {
+            *g = managed.suppress_close_notify.clone();
+        }
+        let ManagedWsSocket {
+            mut socket,
+            suppress_close_notify,
+        } = managed;
         let sid_bytes = pool_gen.session_id.as_bytes();
         let claim = format!("BIND:{}", pool_gen.session_id);
         let seq = pool_gen.tx_sequence.fetch_add(1, Ordering::Relaxed);
@@ -705,7 +799,10 @@ async fn connect_pool_member(
                             "WS_MUX_ACK session_id mismatch"
                         )));
                     }
-                    return Ok(socket);
+                    return Ok(ManagedWsSocket {
+                        socket,
+                        suppress_close_notify,
+                    });
                 }
                 Some(Ok(Message::Ping(data))) => {
                     send_ws_with_timeout(&mut socket, Message::Pong(data), write_timeout)
@@ -722,8 +819,32 @@ async fn connect_pool_member(
             }
         }
     })
-    .await
-    .map_err(|_| MuxBindError::Transport(anyhow::anyhow!("WS_MUX_BIND timed out")))?
+    .await;
+    match res {
+        Ok(Ok(managed)) => Ok(managed),
+        Ok(Err(e)) => {
+            if !ws_cfg.close_notify_on_forced_close {
+                if let Ok(g) = suppress_holder.lock() {
+                    if let Some(ref flag) = *g {
+                        flag.store(true, Ordering::Release);
+                    }
+                }
+            }
+            Err(e)
+        }
+        Err(_) => {
+            if !ws_cfg.close_notify_on_forced_close {
+                if let Ok(g) = suppress_holder.lock() {
+                    if let Some(ref flag) = *g {
+                        flag.store(true, Ordering::Release);
+                    }
+                }
+            }
+            Err(MuxBindError::Transport(anyhow::anyhow!(
+                "WS_MUX_BIND timed out"
+            )))
+        }
+    }
 }
 
 fn session_lifetime(server: &ServerConfig) -> Duration {
@@ -732,21 +853,25 @@ fn session_lifetime(server: &ServerConfig) -> Duration {
     Duration::from_secs(rand::rngs::OsRng.gen_range(min..=max))
 }
 
-async fn close_browser_session(socket: &mut ClientSocket, ws_cfg: &ClientWsConfig) {
+async fn close_browser_session(managed: &mut ManagedWsSocket, ws_cfg: &ClientWsConfig) {
     let close = CloseFrame {
         code: CloseCode::Normal,
         reason: "".into(),
     };
-    if send_ws_with_timeout(socket, Message::Close(Some(close)), ws_cfg.write_timeout())
-        .await
-        .is_err()
+    if send_ws_with_timeout(
+        &mut managed.socket,
+        Message::Close(Some(close)),
+        ws_cfg.write_timeout(),
+    )
+    .await
+    .is_err()
     {
         return;
     }
 
     let _ = tokio::time::timeout(ws_cfg.close_timeout(), async {
         loop {
-            match socket.next().await {
+            match managed.socket.next().await {
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                 _ => {}
             }
@@ -859,7 +984,7 @@ async fn run_downlink_sink(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_client_socket(
-    socket: ClientSocket,
+    managed: ManagedWsSocket,
     pool_gen: Arc<PoolGeneration>,
     slot_tx_rx: &mut mpsc::Receiver<Bytes>,
     slot_ready: Arc<Vec<AtomicBool>>,
@@ -875,6 +1000,10 @@ async fn run_client_socket(
         flag.store(true, Ordering::Release);
     }
 
+    let ManagedWsSocket {
+        socket,
+        suppress_close_notify,
+    } = managed;
     let (mut ws_sink, mut ws_stream) = socket.split();
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Message>(16);
     let (socket_stop_tx, mut socket_stop_rx) = watch::channel(false);
@@ -1122,8 +1251,11 @@ async fn run_client_socket(
             reason: "".into(),
         };
         let _ = send_ws_with_timeout(&mut ws_sink, Message::Close(Some(close)), write_timeout).await;
-    } else {
         close_ws_with_timeout(&mut ws_sink, close_timeout).await;
+    } else if ws_cfg.close_notify_on_forced_close {
+        close_ws_with_timeout(&mut ws_sink, close_timeout).await;
+    } else if let Some(ref flag) = suppress_close_notify {
+        flag.store(true, Ordering::Release);
     }
 
     if let Some(flag) = slot_ready.get(slot_idx) {
@@ -1140,7 +1272,7 @@ async fn run_client_socket(
 async fn run_slot_worker(
     slot_idx: usize,
     pool_size: usize,
-    mut initial_socket: Option<ClientSocket>,
+    mut initial_socket: Option<ManagedWsSocket>,
     mut gen_rx: watch::Receiver<Arc<PoolGeneration>>,
     gen_tx: Arc<watch::Sender<Arc<PoolGeneration>>>,
     reauth_lock: Arc<Mutex<()>>,
@@ -1181,6 +1313,11 @@ async fn run_slot_worker(
 
     loop {
         if *global_stop_rx.borrow() {
+            if !ws_cfg.close_notify_on_forced_close {
+                if let Some(ref s) = initial_socket {
+                    s.suppress_close_notify();
+                }
+            }
             break;
         }
 
@@ -1294,6 +1431,9 @@ async fn run_slot_worker(
                             {
                                 Ok(p) => p,
                                 Err(_) => {
+                                    if !ws_cfg.close_notify_on_forced_close {
+                                        new_sock.suppress_close_notify();
+                                    }
                                     health_pause.store(false, Ordering::Release);
                                     let _ = global_stop_tx.send(true);
                                     break;
@@ -1354,6 +1494,9 @@ async fn run_slot_worker(
                     let new_nonce: [u8; 4] = match new_resp.nonce_prefix.as_slice().try_into() {
                         Ok(p) => p,
                         Err(_) => {
+                            if !ws_cfg.close_notify_on_forced_close {
+                                new_sock.suppress_close_notify();
+                            }
                             health_pause.store(false, Ordering::Release);
                             let _ = global_stop_tx.send(true);
                             break;
@@ -1452,7 +1595,7 @@ async fn reconnect_astp_session(
     expected_gateway: &str,
     logical_session_id: &str,
     global_stop_rx: &mut watch::Receiver<bool>,
-) -> Option<(ClientSocket, anet_common::protocol::AuthResponse, [u8; 32])> {
+) -> Option<(ManagedWsSocket, anet_common::protocol::AuthResponse, [u8; 32])> {
     let ws_cfg = &config.websocket;
     let deadline = Instant::now() + ws_cfg.effective_reconnect_timeout(server.timeout_secs);
     let attempt_timeout = ws_cfg.handshake_timeout();

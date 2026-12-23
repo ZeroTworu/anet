@@ -175,6 +175,8 @@ struct Config {
     tls_ech_grease: bool,
     #[cfg(feature = "__rustls")]
     tls_alps_h2: bool,
+    #[cfg(feature = "__rustls")]
+    tls_suppress_close_notify: Option<Arc<std::sync::atomic::AtomicBool>>,
     connect_timeout: Option<Duration>,
     connection_verbose: bool,
     pool_idle_timeout: Option<Duration>,
@@ -406,6 +408,8 @@ impl ClientBuilder {
                 tls_ech_grease: false,
                 #[cfg(feature = "__rustls")]
                 tls_alps_h2: false,
+                #[cfg(feature = "__rustls")]
+                tls_suppress_close_notify: None,
             },
         }
     }
@@ -657,6 +661,7 @@ impl ClientBuilder {
                     conn.enable_ech_grease = config.tls_ech_grease;
                     conn.enable_alps_h2 = config.tls_alps_h2;
                     conn.tls_frag = config.tls_hello_frag;
+                    conn.suppress_close_notify = config.tls_suppress_close_notify.clone();
                     #[cfg(feature = "http3")]
                     {
                         let mut h3_tls = conn.clone();
@@ -708,6 +713,7 @@ impl ClientBuilder {
                     conn.enable_ech_grease = config.tls_ech_grease;
                     conn.enable_alps_h2 = config.tls_alps_h2;
                     conn.tls_frag = config.tls_hello_frag;
+                    conn.suppress_close_notify = config.tls_suppress_close_notify.clone();
                     #[cfg(feature = "http3")]
                     {
                         let mut h3_tls = conn.clone();
@@ -757,6 +763,7 @@ impl ClientBuilder {
                     conn.enable_ech_grease = config.tls_ech_grease;
                     conn.enable_alps_h2 = config.tls_alps_h2;
                     conn.tls_frag = config.tls_hello_frag;
+                    conn.suppress_close_notify = config.tls_suppress_close_notify.clone();
                     #[cfg(feature = "http3")]
                     {
                         let mut h3_tls = conn.clone();
@@ -817,6 +824,7 @@ impl ClientBuilder {
                     tls.enable_ech_grease = config.tls_ech_grease;
                     tls.enable_alps_h2 = config.tls_alps_h2;
                     tls.tls_frag = config.tls_hello_frag;
+                    tls.suppress_close_notify = config.tls_suppress_close_notify.clone();
 
                     // ALPN protocol
                     match config.http_version_pref {
@@ -2306,6 +2314,16 @@ impl ClientBuilder {
         self
     }
 
+    /// Attach a shared flag to skip sending TLS `close_notify` when tearing down connections forcibly.
+    #[cfg(feature = "__rustls")]
+    pub fn tls_suppress_close_notify_flag(
+        mut self,
+        flag: Arc<std::sync::atomic::AtomicBool>,
+    ) -> ClientBuilder {
+        self.config.tls_suppress_close_notify = Some(flag);
+        self
+    }
+
     /// Restrict the Client to be used with HTTPS only requests.
     ///
     /// Defaults to false.
@@ -2946,6 +2964,9 @@ impl Config {
             }
             f.field("tls_ech_grease", &self.tls_ech_grease);
             f.field("tls_alps_h2", &self.tls_alps_h2);
+            if let Some(ref flag) = self.tls_suppress_close_notify {
+                f.field("tls_suppress_close_notify", flag);
+            }
         }
 
         #[cfg(all(feature = "default-tls", feature = "__rustls"))]

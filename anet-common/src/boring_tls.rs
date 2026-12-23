@@ -14,7 +14,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::str::FromStr;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -310,6 +310,82 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TlsHelloFragStream<S> {
 
 /// Псевдоним TLS-потока BoringSSL поверх адаптера `TlsHelloFragStream`.
 pub type AnetTlsStream<S> = tokio_boring::SslStream<TlsHelloFragStream<S>>;
+
+/// Обёртка над `AnetTlsStream<S>`, позволяющая пропускать отправку TLS `close_notify`
+/// при принудительном сбросе/таймауте/реконнекте соединения (без глобального `SSL_CTX_set_quiet_shutdown`).
+#[derive(Debug)]
+pub struct AbortableTlsStream<S> {
+    inner: AnetTlsStream<S>,
+    suppress_close_notify: Arc<AtomicBool>,
+}
+
+impl<S> AbortableTlsStream<S> {
+    pub fn new(inner: AnetTlsStream<S>, suppress_close_notify: Arc<AtomicBool>) -> Self {
+        Self {
+            inner,
+            suppress_close_notify,
+        }
+    }
+
+    pub fn suppress_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.suppress_close_notify)
+    }
+
+    pub fn set_suppress_close_notify(&self, suppress: bool) {
+        self.suppress_close_notify.store(suppress, Ordering::Release);
+    }
+
+    pub fn get_ref(&self) -> &AnetTlsStream<S> {
+        &self.inner
+    }
+
+    pub fn get_mut(&mut self) -> &mut AnetTlsStream<S> {
+        &mut self.inner
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for AbortableTlsStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for AbortableTlsStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if self.suppress_close_notify.load(Ordering::Acquire) {
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
 
 /// Конфигурация клиентского TLS-движка и защиты от активного спуфинга ТСПУ.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1205,6 +1281,7 @@ pub fn build_chrome_ws_ssl_connector() -> anyhow::Result<SslConnectorBuilder> {
 const ALPN_KIND_RAW: u8 = 0;
 const ALPN_KIND_HTTP1: u8 = 1;
 const ALPN_KIND_H2_HTTP1: u8 = 2;
+const ALPN_KIND_STUN_TURN: u8 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct TlsConnectorCacheKey {
@@ -1280,6 +1357,7 @@ fn get_or_build_cached_connector(
     let mut builder = match alpn_kind {
         ALPN_KIND_H2_HTTP1 => build_ssl_connector_with_config(cfg)?,
         ALPN_KIND_HTTP1 => build_ws_ssl_connector_with_config(cfg)?,
+        ALPN_KIND_STUN_TURN => build_turns_ssl_connector_with_config(cfg, true)?,
         _ => build_raw_ssl_connector_with_config(cfg)?,
     };
 
@@ -1408,6 +1486,42 @@ pub fn build_raw_ssl_connector_with_config(
     cfg: &TlsClientConfig,
 ) -> anyhow::Result<SslConnectorBuilder> {
     build_ssl_connector_base_with_config(cfg)
+}
+
+/// Создает конфигурацию BoringSSL для TURNS-потоков (RFC 5766 / RFC 7443) с опциональным `ALPN: stun.turn`.
+pub fn build_turns_ssl_connector_with_config(
+    cfg: &TlsClientConfig,
+    stun_turn_alpn: bool,
+) -> anyhow::Result<SslConnectorBuilder> {
+    let mut builder = build_ssl_connector_base_with_config(cfg)?;
+    if stun_turn_alpn {
+        builder.set_alpn_protos(b"\x09stun.turn")?;
+    }
+    Ok(builder)
+}
+
+/// Выполняет клиентский TLS-хендшейк через `tokio-boring` для TURNS-потока с переданным `TlsClientConfig`
+/// и опциональным ALPN `stun.turn`.
+pub async fn connect_turns_tls_with_config<S>(
+    domain: &str,
+    stream: S,
+    cfg: &TlsClientConfig,
+    stun_turn_alpn: bool,
+) -> anyhow::Result<AnetTlsStream<S>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let alpn_kind = if stun_turn_alpn {
+        ALPN_KIND_STUN_TURN
+    } else {
+        ALPN_KIND_RAW
+    };
+    let cached = get_or_build_cached_connector(cfg, alpn_kind)?;
+    let ssl_config = configure_cached_ssl_for_domain(&cached, domain, cfg, alpn_kind)?;
+    let wrapped = TlsHelloFragStream::new(stream, cfg.tls_frag);
+    tokio_boring::connect(ssl_config, domain, wrapped)
+        .await
+        .map_err(|e| anyhow::anyhow!("BoringSSL TURNS TLS handshake failed: {e}"))
 }
 
 /// Выполняет асинхронный клиентский TLS-хендшейк через `tokio-boring` без HTTP ALPN
@@ -2322,5 +2436,60 @@ mod tests {
         let mut out = [0u8; 4];
         tls.read_exact(&mut out).await.unwrap();
         assert_eq!(&out, b"ECHO");
+    }
+
+    #[tokio::test]
+    async fn turns_tls_alpn_and_abortable_close_notify() {
+        let cfg = TlsClientConfig {
+            fingerprint: TlsFingerprint::Chrome,
+            random_seed: 7,
+            verify_peer: false,
+            pin_sha256: None,
+            ca_cert: None,
+            tls_frag: TlsFragConfig::default(),
+        };
+        let ch_no_alpn = capture_client_hello(
+            build_turns_ssl_connector_with_config(&cfg, false).unwrap(),
+            "turn.example.com",
+        )
+        .await;
+        assert!(ch_no_alpn.alpn.is_empty(), "TURNS without stun_turn_alpn must omit ALPN");
+
+        let ch_with_alpn = capture_client_hello(
+            build_turns_ssl_connector_with_config(&cfg, true).unwrap(),
+            "turn.example.com",
+        )
+        .await;
+        assert_eq!(ch_with_alpn.alpn, vec!["stun.turn".to_string()]);
+
+        let (cert, key, _pem) = generate_test_cert("abort.example.com");
+        let mut acceptor_b = SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
+        acceptor_b.set_private_key(&key).unwrap();
+        acceptor_b.set_certificate(&cert).unwrap();
+        let acceptor = acceptor_b.build();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = tokio_boring::accept(&acceptor, tcp).await.unwrap();
+            let mut buf = [0u8; 4];
+            let _ = tls.read_exact(&mut buf).await;
+            let mut eof_buf = [0u8; 4];
+            tls.read(&mut eof_buf).await
+        });
+
+        let client_tcp = TcpStream::connect(addr).await.unwrap();
+        let tls = connect_raw_tls_with_config("abort.example.com", client_tcp, &cfg)
+            .await
+            .unwrap();
+        let suppress_flag = Arc::new(AtomicBool::new(true));
+        let mut abortable = AbortableTlsStream::new(tls, suppress_flag);
+        abortable.write_all(b"ping").await.unwrap();
+        abortable.shutdown().await.unwrap();
+        drop(abortable);
+
+        let srv_res = srv.await.unwrap();
+        assert!(srv_res.is_err(), "Suppressed close_notify should produce unclean EOF on peer");
     }
 }

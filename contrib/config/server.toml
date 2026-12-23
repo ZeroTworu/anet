@@ -735,6 +735,56 @@ tunnel_ping_timeout_secs = 45
 # По умолчанию: 1800 (30 минут).
 server_idle_room_rotation_secs = 1800
 
+# === Маскировка и джиттер WebRTC (DTLS, RTCP, TURNS, таймеры) ===
+
+# Тип ключевой пары самоподписанного DTLS X.509 сертификата для PeerConnection.
+# Браузеры (Chrome/Firefox) по умолчанию используют ECDSA P-256 с CN="WebRTC", без SAN и сроком 30 дней;
+# стандартный сертификат без этих настроек ("default" / прежнее поведение) легко выделяется по SAN/CN.
+# Допустимые значения: "ecdsa_p256" (рекомендуется, как Chrome), "ecdsa_p384", "ed25519", "default".
+dtls_cert_key_type = "ecdsa_p256"
+
+# Common Name (CN) субъекта и издателя в самоподписанном DTLS-сертификате WebRTC.
+# Chrome формирует сертификат с CN="WebRTC" без Subject Alternative Name (SAN).
+dtls_cert_common_name = "WebRTC"
+
+# Срок действия сгенерированного DTLS X.509 сертификата (в днях, допустимо 1..3650; по умолчанию 30, как в Chrome).
+dtls_cert_lifetime_days = 30
+
+# Разрешить ли отправку RTCP Sender/Receiver Reports (и TWCC) в режиме `wrtc_mode = "ws"` (Colibri-WS / XMPP).
+# По умолчанию `false`: даже при автоматическом фолбэке на SCTP DataChannel отключает периодические RTCP SR/RR
+# без реальных медиатреков, убирая неестественный периодический UDP-паттерн.
+rtcp_in_ws_mode = false
+
+# Случайный разброс (±%) интервала генерации RTCP Sender Report / Receiver Report (база ~1с, максимум 95%).
+# Значение 50 даёт интервал 0.5..1.5с вместо жёсткого метронома ровно раз в 1000 мс. 0 = без джиттера.
+rtcp_report_jitter_percent = 50
+
+# Базовый интервал отправки WebSocket Ping в канале Colibri-WS к видеомосту JVB (секунды, минимум 1).
+colibri_ws_ping_interval_secs = 10
+
+# Случайный разброс (±%) периода keepalive-пингов XMPP WebSocket и Colibri-WS (максимум 95%).
+# Значение 25 превращает ровные пинги в живой интервал (например, 7.5..12.5с при базе 10с). 0 = без джиттера.
+ws_ping_jitter_percent = 25
+
+# Случайный разброс (±%) интервала синтетического VP8 keepalive (`video_keepalive_interval_ms`, максимум 95%).
+# Устраняет периодический 1000-мс паттерн в простое. 0 = фиксированный интервал.
+video_keepalive_jitter_percent = 25
+
+# Случайный разброс (±%) периода ротации пустой серверной комнаты `server_idle_room_rotation_secs` (максимум 95%).
+# Снимает жёсткую периодичность переподключений простаивающего сервера к XMPP/JVB. 0 = без джиттера.
+idle_room_rotation_jitter_percent = 30
+
+# Добавлять ли ALPN `stun.turn` (RFC 7443) в ClientHello при TLS-рукопожатии локального TURNS-прокси (TCP:443).
+# `false` (по умолчанию) оставляет `raw_tls` без ALPN (подходит для coturn/nginx и маскировки под обычный TLS);
+# `true` включает ALPN `["stun.turn"]` строго по RFC 7443.
+turns_alpn = false
+
+# Ленивый запуск локальных UDP↔TURNS мостов (`spawn_turns_udp_proxy`):
+# `true` (по умолчанию) поднимает TURNS-мост только непосредственно при попытке соответствующего ICE-уровня
+# (Tier 2), не создавая лишние локальные сокеты, когда выбран `wrtc_mode = "ws"` или сработал прямой UDP/STUN.
+# `false` поднимает прокси заранее для всех обнаруженных `turns:` серверов.
+turns_lazy_proxy = true
+
 # =========================================================================
 # Тонкая настройка транспорта IMAP на сервере (секция [imap])
 # =========================================================================
@@ -815,6 +865,11 @@ cert_compression = ["brotli"]
 h2_initial_stream_window_size = 6291456
 h2_initial_connection_window_size = 15728640
 h2_max_header_list_size = 262144
+# Добавлять ли устаревший заголовок `Pragma: no-cache` в обычные HTTP-запросы AHTTP/XHR (`false` = как современные браузеры).
+# Для WebSocket HTTP/1.1 Upgrade (`Sec-WebSocket-*`) `Pragma: no-cache` сохраняется согласно RFC 6455 и `ws_headers_order`.
+send_pragma_no_cache = false
+# Значение заголовка `Priority` (RFC 9218) для обычных HTTP-запросов этого профиля (`""` отключает заголовок, как в Safari).
+priority_header = "u=1, i"
 ws_headers_order = [
     "Host",
     "Connection",
@@ -855,6 +910,10 @@ cert_compression = ["zlib", "brotli", "zstd"]
 h2_initial_stream_window_size = 131072
 h2_initial_connection_window_size = 12582912
 h2_max_header_list_size = 65536
+# Не добавлять устаревший `Pragma: no-cache` в обычные HTTP-запросы AHTTP.
+send_pragma_no_cache = false
+# Заголовок `Priority` (RFC 9218), соответствующий Firefox на HTTP/2 / HTTP/3.
+priority_header = "u=1, i"
 ws_headers_order = [
     "Host",
     "User-Agent",
@@ -895,6 +954,10 @@ cert_compression = ["zlib"]
 h2_initial_stream_window_size = 4194304
 h2_initial_connection_window_size = 10485760
 h2_max_header_list_size = 65536
+# Не добавлять устаревший `Pragma: no-cache` в обычные HTTP-запросы AHTTP.
+send_pragma_no_cache = false
+# Safari не отправляет заголовок `Priority` на обычных запросах — пустая строка отключает его.
+priority_header = ""
 ws_headers_order = [
     "Host",
     "Upgrade",

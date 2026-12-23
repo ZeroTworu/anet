@@ -965,11 +965,18 @@ impl ClientTransport for WrtcTransport {
                     status(format!(
                         "[P2P Direct] {reason_label}: initiating Relay-Only P2P with {target_srv}..."
                     ));
-                    let fresh_ice = {
+                    let (fresh_ice, p2p_tls_cfg) = {
                         let guard = xmpp_for_p2p.lock().await;
-                        guard.get_ice_servers()
+                        (guard.get_ice_servers(), guard.profile.tls_config.clone())
                     };
-                    match create_p2p_channel(&fresh_ice, &wrtc_cfg_p2p, &peer_sig.bind_addr).await {
+                    match create_p2p_channel(
+                        &fresh_ice,
+                        &wrtc_cfg_p2p,
+                        &peer_sig.bind_addr,
+                        &p2p_tls_cfg,
+                    )
+                    .await
+                    {
                         Ok(p2p) => {
                             let p2p_arc = Arc::new(p2p);
                             let old_p2p = {

@@ -333,6 +333,7 @@ pub const WS_REASSEMBLY_GAP_TIMEOUT_MS: u64 = 150;
 pub const WS_DEFAULT_WRITE_TIMEOUT_MS: u64 = 10_000;
 pub const WS_DEFAULT_CLOSE_TIMEOUT_MS: u64 = 2_000;
 pub const WS_DEFAULT_HANDSHAKE_TIMEOUT_SECS: u64 = 15;
+pub const WS_DEFAULT_H2_DECOY_TIMEOUT_SECS: u64 = 5;
 /// Интервалы keepalive Ping для сервера и клиента WebSocket.
 pub const WS_DEFAULT_SERVER_PING_MIN_SECS: u64 = 22;
 pub const WS_DEFAULT_SERVER_PING_MAX_SECS: u64 = 52;
@@ -401,3 +402,4 @@ pub const AHTTP_DEFAULT_STREAM_MAX_DURATION_SECS: u64 = 55;
 pub const AHTTP_DEFAULT_STREAM_KEEPALIVE_SECS: u64 = 20;
 /// Таймаут ожидания очередного чанка/keepalive из потокового `GET /traffic` на клиенте (сек).
 pub const AHTTP_DEFAULT_STREAM_READ_TIMEOUT_SECS: u64 = 35;
+pub const AHTTP_DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 30;

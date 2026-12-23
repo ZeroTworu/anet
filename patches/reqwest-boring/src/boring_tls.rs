@@ -192,6 +192,7 @@ pub(crate) struct Config {
     pub enable_ech_grease: bool,
     pub enable_alps_h2: bool,
     pub tls_frag: Option<TlsHelloFragConfig>,
+    pub suppress_close_notify: Option<Arc<std::sync::atomic::AtomicBool>>,
     #[cfg(feature = "http3")]
     pub enable_early_data: bool,
     #[cfg(feature = "http3")]
@@ -226,6 +227,7 @@ impl Config {
             enable_ech_grease: false,
             enable_alps_h2: false,
             tls_frag: None,
+            suppress_close_notify: None,
             #[cfg(feature = "http3")]
             enable_early_data: false,
             #[cfg(feature = "http3")]
@@ -244,6 +246,7 @@ impl Config {
             enable_ech_grease: false,
             enable_alps_h2: false,
             tls_frag: None,
+            suppress_close_notify: None,
             #[cfg(feature = "http3")]
             enable_early_data: false,
             #[cfg(feature = "http3")]
@@ -263,6 +266,7 @@ impl Config {
             enable_ech_grease: false,
             enable_alps_h2: false,
             tls_frag: None,
+            suppress_close_notify: None,
             #[cfg(feature = "http3")]
             enable_early_data: false,
             #[cfg(feature = "http3")]
@@ -295,6 +299,7 @@ impl Config {
             enable_ech_grease: false,
             enable_alps_h2: false,
             tls_frag: None,
+            suppress_close_notify: None,
             #[cfg(feature = "http3")]
             enable_early_data: false,
             #[cfg(feature = "http3")]

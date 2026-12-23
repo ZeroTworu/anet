@@ -918,11 +918,9 @@ impl XmppSession {
         // Единая задача I/O без ws_stream.split() (BiLock):
         // Поддерживает XEP-0198 Stream Management и прозрачное переподключение при зависании TCP поверх WARP.
         let io_handle = tokio::spawn(async move {
-            let mut ping_interval = tokio::time::interval_at(
-                tokio::time::Instant::now() + Duration::from_secs(ping_secs),
-                Duration::from_secs(ping_secs),
-            );
-            ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let ping_base_dur = Duration::from_secs(ping_secs);
+            let mut next_ping_at = tokio::time::Instant::now()
+                + crate::wrtc::peer::jittered_duration(ping_base_dur, wrtc_cfg_bg.ws_ping_jitter_percent);
             let mut extdisco_interval = tokio::time::interval_at(
                 tokio::time::Instant::now() + Duration::from_secs(600),
                 Duration::from_secs(600),
@@ -1187,7 +1185,12 @@ impl XmppSession {
                             break;
                         }
                     }
-                    _ = ping_interval.tick() => {
+                    _ = tokio::time::sleep_until(next_ping_at) => {
+                        next_ping_at = tokio::time::Instant::now()
+                            + crate::wrtc::peer::jittered_duration(
+                                ping_base_dur,
+                                wrtc_cfg_bg.ws_ping_jitter_percent,
+                            );
                         // Коалесцируем WebSocket Ping, XMPP IQ ping, XEP-0198 <a/> и <r/> в один TLS-запрос через feed() + flush()
                         let ping_iq = XmppBuilder::ping("meet.jitsi", &format!("ping_{:08x}", rand::random::<u32>()));
                         let (sm_ack_opt, sm_req_opt) = if sm_enabled {

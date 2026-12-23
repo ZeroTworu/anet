@@ -342,7 +342,12 @@ pub async fn run_wrtc_server(
         info!("[WRTC Server] Waiting for Jicofo session-initiate (client arrival)...");
         let mut parsed_session = None;
         let idle_rotation_secs = config.wrtc.server_idle_room_rotation_secs.max(60);
-        let idle_deadline = Instant::now() + Duration::from_secs(idle_rotation_secs);
+        let idle_rotation_dur = anet_common::wrtc::peer::jittered_duration(
+            Duration::from_secs(idle_rotation_secs),
+            config.wrtc.idle_room_rotation_jitter_percent,
+        )
+        .max(Duration::from_secs(60));
+        let idle_deadline = Instant::now() + idle_rotation_dur;
 
         let my_srv_suffix = compute_server_endpoint_suffix(&pub_key_bytes, &bootstrap.conference_id);
         let conf_muc_prefix = format!("{}@muc.meet.jitsi/", bootstrap.conference_id);
@@ -2270,10 +2275,18 @@ pub async fn run_wrtc_server(
                     let reg_c = reg_clone.clone();
                     let client_ep = from_endpoint.clone();
                     let ice_servers = xmpp.get_ice_servers();
+                    let p2p_tls_cfg = xmpp.profile.tls_config.clone();
                     let wrtc_cfg_p2p = config.wrtc.clone();
 
                     tokio::spawn(async move {
-                        match create_p2p_channel(&ice_servers, &wrtc_cfg_p2p, &peer_c.bind_addr).await {
+                        match create_p2p_channel(
+                            &ice_servers,
+                            &wrtc_cfg_p2p,
+                            &peer_c.bind_addr,
+                            &p2p_tls_cfg,
+                        )
+                        .await
+                        {
                             Ok(p2p) => {
                                 let p2p_arc = Arc::new(p2p);
                                 if let Some(prev_p2p) =

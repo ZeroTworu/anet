@@ -1,3 +1,4 @@
+use crate::boring_tls::TlsClientConfig;
 use bytes::BytesMut;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -54,6 +55,7 @@ impl Drop for TurnsProxyHandle {
 /// и инкапсулирует STUN и TURN `ChannelData` по RFC 5766 §11.4 / §11.5.
 /// Каждый локальный UDP-порт `src: SocketAddr` получает изолированную TLS/TCP-сессию к TURN-серверу,
 /// что исключает ошибку `437 Allocation Mismatch` при мультисокетном ICE (`udp_ice_socket_count > 1`).
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_turns_udp_proxy(
     host: String,
     resolved_ips: Vec<IpAddr>,
@@ -62,6 +64,8 @@ pub fn spawn_turns_udp_proxy(
     remote_url: String,
     connect_timeout: Duration,
     udp_buf_size: usize,
+    tls_cfg: TlsClientConfig,
+    turns_alpn: bool,
 ) -> anyhow::Result<TurnsProxyHandle> {
     let std_sock = std::net::UdpSocket::bind("127.0.0.1:0")?;
     std_sock.set_nonblocking(true)?;
@@ -98,6 +102,8 @@ pub fn spawn_turns_udp_proxy(
             remote_url_log,
             connect_timeout,
             session_tasks_bg,
+            tls_cfg,
+            turns_alpn,
         )
         .await;
     });
@@ -121,6 +127,8 @@ async fn run_turns_proxy_loop(
     remote_url: String,
     connect_timeout: Duration,
     session_tasks: Arc<StdMutex<Vec<AbortHandle>>>,
+    tls_cfg: TlsClientConfig,
+    turns_alpn: bool,
 ) {
     let mut sessions: HashMap<SocketAddr, mpsc::Sender<Vec<u8>>> = HashMap::new();
     let mut buf = vec![0u8; 65536];
@@ -149,6 +157,8 @@ async fn run_turns_proxy_loop(
                         &remote_url,
                         connect_timeout,
                         &session_tasks,
+                        &tls_cfg,
+                        turns_alpn,
                     );
                     continue;
                 }
@@ -176,6 +186,8 @@ async fn run_turns_proxy_loop(
             &remote_url,
             connect_timeout,
             &session_tasks,
+            &tls_cfg,
+            turns_alpn,
         );
     }
 
@@ -199,6 +211,8 @@ fn spawn_client_turn_session(
     remote_url: &str,
     connect_timeout: Duration,
     session_tasks: &Arc<StdMutex<Vec<AbortHandle>>>,
+    tls_cfg: &TlsClientConfig,
+    turns_alpn: bool,
 ) {
     let (pkt_tx, mut pkt_rx) = mpsc::channel::<Vec<u8>>(TURNS_SESSION_QUEUE_CAPACITY);
     sessions.insert(src, pkt_tx);
@@ -209,6 +223,7 @@ fn spawn_client_turn_session(
     // Приоритизируем IPv4 перед IPv6, чтобы исключить неработающий IPv6 при перехвате маршрутов
     ips_c.sort_by_key(|ip| if ip.is_ipv4() { 0u8 } else { 1u8 });
     let remote_url_c = remote_url.to_string();
+    let tls_cfg_c = tls_cfg.clone();
 
     let handle = tokio::spawn(async move {
         let target_addr_str = format!("{host_c}:{port}");
@@ -271,7 +286,7 @@ fn spawn_client_turn_session(
         if use_tls {
             let tls_res = tokio::time::timeout(
                 connect_timeout,
-                crate::boring_tls::connect_raw_tls(&host_c, tcp_stream),
+                crate::boring_tls::connect_turns_tls_with_config(&host_c, tcp_stream, &tls_cfg_c, turns_alpn),
             )
             .await;
 

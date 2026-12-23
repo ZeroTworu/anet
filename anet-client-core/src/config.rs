@@ -1005,6 +1005,12 @@ pub struct AhttpConfig {
     pub http2_keep_alive_interval_secs: Option<u64>,
     pub http2_keep_alive_timeout_secs: Option<u64>,
     pub http2_keep_alive_while_idle: bool,
+    /// Таймаут TCP+TLS подключения одного запроса AHTTP (секунды; по умолчанию 30).
+    pub connect_timeout_secs: u64,
+    /// Отправлять ли TLS `close_notify` при аварийном закрытии / таймауте / реконнекте клиента AHTTP.
+    /// `false` (по умолчанию) обрывает сокет принудительно без шаблонного alert `close_notify`,
+    /// как это делают Chromium/Cronet при таймаутах и отмене запросов.
+    pub close_notify_on_forced_close: bool,
     /// Раздельный потоковый `GET /traffic` (HTTP/1.1 chunked / HTTP/2 DATA stream).
     /// При `?cdn=1`, `?poll=1` или `?stream=0` в DSN автоматически отключается в пользу конечных poll-ответов.
     pub stream_downlink: bool,
@@ -1058,7 +1064,9 @@ impl Default for AhttpConfig {
             http2_max_header_list_size: None,
             http2_keep_alive_interval_secs: Some(20),
             http2_keep_alive_timeout_secs: Some(10),
-            http2_keep_alive_while_idle: true,
+            http2_keep_alive_while_idle: false,
+            connect_timeout_secs: anet_common::consts::AHTTP_DEFAULT_CONNECT_TIMEOUT_SECS,
+            close_notify_on_forced_close: false,
             stream_downlink: anet_common::consts::AHTTP_DEFAULT_STREAM_DOWNLINK,
             stream_read_timeout_secs: anet_common::consts::AHTTP_DEFAULT_STREAM_READ_TIMEOUT_SECS,
         }
@@ -1178,6 +1186,12 @@ pub struct WebSocketConfig {
     /// `"flow_hash"` (по умолчанию — 5-tuple Flow-Affinity, устраняет 100% round-robin и reordering)
     /// или `"round_robin"` (legacy work-stealing).
     pub pool_scheduler: String,
+    /// Таймаут HTTP/2 Extended CONNECT decoy GET (`ready`/`response`/drain) при отсутствии RFC 8441 (секунды).
+    pub h2_decoy_timeout_secs: u64,
+    /// Отправлять ли WebSocket Close + TLS `close_notify` при аварийном обрыве / отмене слота WSS.
+    /// `false` (по умолчанию) подавляет `close_notify` при `Disconnected`/`GenCancelled`, сохраняя
+    /// нормальное закрытие (`Rotated`/`TunnelClosed`).
+    pub close_notify_on_forced_close: bool,
 }
 
 impl Default for WebSocketConfig {
@@ -1208,6 +1222,8 @@ impl Default for WebSocketConfig {
             reconnect_retry_max_ms: anet_common::consts::WS_DEFAULT_RECONNECT_RETRY_MAX_MS,
             abort_on_ip_change: true,
             pool_scheduler: "flow_hash".to_string(),
+            h2_decoy_timeout_secs: anet_common::consts::WS_DEFAULT_H2_DECOY_TIMEOUT_SECS,
+            close_notify_on_forced_close: false,
         }
     }
 }
@@ -1227,6 +1243,10 @@ impl WebSocketConfig {
 
     pub fn handshake_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.handshake_timeout_secs.max(1))
+    }
+
+    pub fn h2_decoy_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.h2_decoy_timeout_secs.max(1))
     }
 
     pub fn random_ping_interval(&self) -> std::time::Duration {
@@ -1786,6 +1806,17 @@ mod tests {
         assert!(!default_cfg.ahttp.send_session_in_header);
         assert_eq!(default_cfg.ahttp.session_id_header, "X-Session-Id");
         assert_eq!(default_cfg.ahttp.effective_session_id_query_param(), "session_id");
+        assert!(!default_cfg.ahttp.http2_keep_alive_while_idle);
+        assert_eq!(
+            default_cfg.ahttp.connect_timeout_secs,
+            anet_common::consts::AHTTP_DEFAULT_CONNECT_TIMEOUT_SECS
+        );
+        assert!(!default_cfg.ahttp.close_notify_on_forced_close);
+        assert_eq!(
+            default_cfg.websocket.h2_decoy_timeout_secs,
+            anet_common::consts::WS_DEFAULT_H2_DECOY_TIMEOUT_SECS
+        );
+        assert!(!default_cfg.websocket.close_notify_on_forced_close);
 
         let custom_cfg: CoreConfig = toml::from_str(
             r#"
@@ -1809,6 +1840,13 @@ mod tests {
             send_session_in_header = true
             session_id_header = "X-Client-Token"
             session_id_query_param = "sid"
+            http2_keep_alive_while_idle = true
+            connect_timeout_secs = 45
+            close_notify_on_forced_close = true
+
+            [websocket]
+            h2_decoy_timeout_secs = 9
+            close_notify_on_forced_close = true
 
             [[servers]]
             name = "AHTTP Node"
@@ -1846,6 +1884,11 @@ mod tests {
         assert!(custom_cfg.ahttp.send_session_in_header);
         assert_eq!(custom_cfg.ahttp.session_id_header, "X-Client-Token");
         assert_eq!(custom_cfg.ahttp.effective_session_id_query_param(), "sid");
+        assert!(custom_cfg.ahttp.http2_keep_alive_while_idle);
+        assert_eq!(custom_cfg.ahttp.connect_timeout_secs, 45);
+        assert!(custom_cfg.ahttp.close_notify_on_forced_close);
+        assert_eq!(custom_cfg.websocket.h2_decoy_timeout(), Duration::from_secs(9));
+        assert!(custom_cfg.websocket.close_notify_on_forced_close);
     }
 
     #[test]

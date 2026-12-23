@@ -356,6 +356,29 @@ pub struct WrtcConfig {
     pub tunnel_ping_timeout_secs: u64,
     /// Время ожидания клиентов в пустой комнате ВКС на сервере до плановой ротации сессии (в секундах).
     pub server_idle_room_rotation_secs: u64,
+
+    /// Тип ключа DTLS-сертификата WebRTC (`"ecdsa_p256"` по умолчанию под Chrome, `"ecdsa_p384"`, `"ed25519"`, или `"default"` от библиотеки rtc).
+    pub dtls_cert_key_type: String,
+    /// Common Name (CN) DTLS-сертификата WebRTC (по умолчанию `"WebRTC"`, без DNS SAN).
+    pub dtls_cert_common_name: String,
+    /// Срок действия DTLS-сертификата WebRTC в днях (по умолчанию 30 дней, как в Chrome `generateCertificate`).
+    pub dtls_cert_lifetime_days: u64,
+    /// Включать ли RTCP Sender/Receiver Reports в режиме `WrtcMode::Ws` (`false` убирает 1.000s RTCP-бёрст в WS-режиме).
+    pub rtcp_in_ws_mode: bool,
+    /// RFC 3550 случайный джиттер интервалов RTCP SR/RR отчётов в процентах (`0..=50`, по умолчанию `50` -> `[0.5*T, 1.5*T]`).
+    pub rtcp_report_jitter_percent: u8,
+    /// Интервал keepalive WebSocket Ping на канале Colibri-WS (в секундах, по умолчанию 10).
+    pub colibri_ws_ping_interval_secs: u64,
+    /// Случайный джиттер таймеров WebSocket Ping (Colibri-WS и XMPP-WS) в процентах (`0..=50`, по умолчанию `25`).
+    pub ws_ping_jitter_percent: u8,
+    /// Случайный джиттер интервала `video_keepalive_interval_ms` в процентах (`0..=50`, по умолчанию `25`).
+    pub video_keepalive_jitter_percent: u8,
+    /// Случайный джиттер серверной ротации пустой комнаты `server_idle_room_rotation_secs` в процентах (`0..=50`, по умолчанию `30`).
+    pub idle_room_rotation_jitter_percent: u8,
+    /// Передавать ли ALPN `stun.turn` (RFC 7443) при TLS 1.3 хендшейке в `turns_proxy` (`false` — без ALPN под браузер).
+    pub turns_alpn: bool,
+    /// Ленивый запуск локального UDP<->TURNS прокси (`true` — поднимать `turns_proxy` только при переходе к эшелону с `turns:`/`stuns:`).
+    pub turns_lazy_proxy: bool,
 }
 
 impl Default for WrtcConfig {
@@ -400,6 +423,17 @@ impl Default for WrtcConfig {
             tunnel_ping_interval_secs: 15,
             tunnel_ping_timeout_secs: 45,
             server_idle_room_rotation_secs: 1800,
+            dtls_cert_key_type: "ecdsa_p256".to_string(),
+            dtls_cert_common_name: "WebRTC".to_string(),
+            dtls_cert_lifetime_days: 30,
+            rtcp_in_ws_mode: false,
+            rtcp_report_jitter_percent: 50,
+            colibri_ws_ping_interval_secs: WRTC_COLIBRI_WS_PING_INTERVAL_SECS,
+            ws_ping_jitter_percent: 25,
+            video_keepalive_jitter_percent: 25,
+            idle_room_rotation_jitter_percent: 30,
+            turns_alpn: false,
+            turns_lazy_proxy: true,
         }
     }
 }
@@ -578,6 +612,10 @@ pub struct BrowserProfileConfig {
     pub h2_initial_connection_window_size: Option<u32>,
     /// Максимальный размер списка заголовков HTTP/2 (`SETTINGS_MAX_HEADER_LIST_SIZE`).
     pub h2_max_header_list_size: Option<u32>,
+    /// Отправлять ли устаревший заголовок `Pragma: no-cache` в Fetch/XHR запросах (`AHTTP`, по умолчанию `false`).
+    pub send_pragma_no_cache: Option<bool>,
+    /// Переопределение заголовка `Priority` (RFC 9218) в HTTP-запросах (`"u=1, i"` для Chrome/Firefox, `"none"`/`""` отключает).
+    pub priority_header: Option<String>,
 }
 
 #[cfg(test)]
@@ -668,5 +706,60 @@ mod tests {
         assert_eq!(disabled.jitter_range_ns(), (0, 0));
         assert!(!disabled.is_jitter_enabled());
         assert_eq!(disabled.padding_spec(), PaddingSpec::Disabled);
+    }
+
+    #[test]
+    fn wrtc_and_browser_profile_wave1_defaults_and_overrides() {
+        let def_wrtc = WrtcConfig::default();
+        assert_eq!(def_wrtc.dtls_cert_key_type, "ecdsa_p256");
+        assert_eq!(def_wrtc.dtls_cert_common_name, "WebRTC");
+        assert_eq!(def_wrtc.dtls_cert_lifetime_days, 30);
+        assert!(!def_wrtc.rtcp_in_ws_mode);
+        assert_eq!(def_wrtc.rtcp_report_jitter_percent, 50);
+        assert_eq!(def_wrtc.colibri_ws_ping_interval_secs, WRTC_COLIBRI_WS_PING_INTERVAL_SECS);
+        assert_eq!(def_wrtc.ws_ping_jitter_percent, 25);
+        assert_eq!(def_wrtc.video_keepalive_jitter_percent, 25);
+        assert_eq!(def_wrtc.idle_room_rotation_jitter_percent, 30);
+        assert!(!def_wrtc.turns_alpn);
+        assert!(def_wrtc.turns_lazy_proxy);
+
+        let custom_wrtc: WrtcConfig = toml::from_str(
+            r#"
+                dtls_cert_key_type = "ecdsa_p384"
+                dtls_cert_common_name = "MediaPeer"
+                dtls_cert_lifetime_days = 14
+                rtcp_in_ws_mode = true
+                rtcp_report_jitter_percent = 35
+                colibri_ws_ping_interval_secs = 14
+                ws_ping_jitter_percent = 15
+                video_keepalive_jitter_percent = 10
+                idle_room_rotation_jitter_percent = 20
+                turns_alpn = true
+                turns_lazy_proxy = false
+            "#,
+        )
+        .unwrap();
+        assert_eq!(custom_wrtc.dtls_cert_key_type, "ecdsa_p384");
+        assert_eq!(custom_wrtc.dtls_cert_common_name, "MediaPeer");
+        assert_eq!(custom_wrtc.dtls_cert_lifetime_days, 14);
+        assert!(custom_wrtc.rtcp_in_ws_mode);
+        assert_eq!(custom_wrtc.rtcp_report_jitter_percent, 35);
+        assert_eq!(custom_wrtc.colibri_ws_ping_interval_secs, 14);
+        assert_eq!(custom_wrtc.ws_ping_jitter_percent, 15);
+        assert_eq!(custom_wrtc.video_keepalive_jitter_percent, 10);
+        assert_eq!(custom_wrtc.idle_room_rotation_jitter_percent, 20);
+        assert!(custom_wrtc.turns_alpn);
+        assert!(!custom_wrtc.turns_lazy_proxy);
+
+        let bp: BrowserProfileConfig = toml::from_str(
+            r#"
+                name = "Chrome"
+                send_pragma_no_cache = true
+                priority_header = "u=0, i"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(bp.send_pragma_no_cache, Some(true));
+        assert_eq!(bp.priority_header.as_deref(), Some("u=0, i"));
     }
 }

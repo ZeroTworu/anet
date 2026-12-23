@@ -25,6 +25,8 @@ pub struct BrowserProfile {
     pub accept_language: String,
     pub accept_encoding: String,
     pub custom_headers: Vec<(String, String)>,
+    pub send_pragma_no_cache: bool,
+    pub priority_header: Option<String>,
     pub ws_headers_order: Vec<String>,
     pub h2_initial_stream_window_size: u32,
     pub h2_initial_connection_window_size: u32,
@@ -401,6 +403,11 @@ impl BrowserProfile {
         let mut ws_headers_order = default_ws_headers_order(template.family);
         let (mut h2_stream_win, mut h2_conn_win, mut h2_max_headers) =
             default_h2_windows(template.family);
+        let mut send_pragma_no_cache = false;
+        let mut priority_header = match template.family {
+            TlsFingerprint::Safari => None,
+            _ => Some("u=1, i".to_string()),
+        };
 
         if let Some(ov) = get_browser_profile_override(template.family) {
             let mut ua_overridden = false;
@@ -489,6 +496,17 @@ impl BrowserProfile {
             if let Some(m) = ov.h2_max_header_list_size {
                 h2_max_headers = m;
             }
+            if let Some(pragma) = ov.send_pragma_no_cache {
+                send_pragma_no_cache = pragma;
+            }
+            if let Some(ref prio) = ov.priority_header {
+                let trimmed = prio.trim();
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                    priority_header = None;
+                } else {
+                    priority_header = Some(trimmed.to_string());
+                }
+            }
         }
 
         // Профили Firefox и Safari никогда не отправляют заголовки Client Hints sec-ch-ua*
@@ -507,6 +525,8 @@ impl BrowserProfile {
             accept_language,
             accept_encoding,
             custom_headers,
+            send_pragma_no_cache,
+            priority_header,
             ws_headers_order,
             h2_initial_stream_window_size: h2_stream_win,
             h2_initial_connection_window_size: h2_conn_win,
@@ -543,7 +563,7 @@ impl BrowserProfile {
             .http2_initial_stream_window_size(self.h2_initial_stream_window_size)
             .http2_initial_connection_window_size(self.h2_initial_connection_window_size)
             .http2_max_header_list_size(self.h2_max_header_list_size)
-            .connect_timeout(std::time::Duration::from_secs(5))
+            .connect_timeout(std::time::Duration::from_secs(15))
             .tcp_nodelay(true);
         if self.tls_config.tls_frag.enabled {
             builder = builder.tls_hello_fragment(
@@ -617,11 +637,16 @@ impl BrowserProfile {
             .header("Accept-Language", &self.accept_language)
             .header("Accept-Encoding", &self.accept_encoding)
             .header("Cache-Control", "no-cache")
-            .header("Pragma", "no-cache")
             .header("Sec-Fetch-Dest", "empty")
             .header("Sec-Fetch-Mode", "cors")
-            .header("Sec-Fetch-Site", "same-origin")
-            .header("Priority", "u=1, i");
+            .header("Sec-Fetch-Site", "same-origin");
+
+        if self.send_pragma_no_cache {
+            req = req.header("Pragma", "no-cache");
+        }
+        if let Some(ref priority) = self.priority_header {
+            req = req.header("Priority", priority.as_str());
+        }
 
         if let Some(ref ch_ua) = self.sec_ch_ua {
             req = req
@@ -1305,6 +1330,56 @@ mod tests {
         assert!(!h2_req.headers().contains_key("connection"));
 
         // Очищаем глобальный реестр после теста
+        set_browser_profiles(Vec::new());
+    }
+
+    #[test]
+    fn test_apply_to_reqwest_pragma_and_priority_per_profile() {
+        let _guard = crate::boring_tls::BROWSER_PROFILE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use crate::boring_tls::set_browser_profiles;
+        use crate::config::BrowserProfileConfig;
+
+        set_browser_profiles(Vec::new());
+        let client = reqwest::Client::new();
+
+        let chrome = BrowserProfile::for_fingerprint(TlsFingerprint::Chrome);
+        let chrome_req = chrome
+            .apply_to_reqwest(client.post("https://example.com/traffic"), None, None)
+            .build()
+            .unwrap();
+        assert!(!chrome_req.headers().contains_key("pragma"));
+        assert_eq!(
+            chrome_req.headers().get("priority").and_then(|v| v.to_str().ok()),
+            Some("u=1, i")
+        );
+
+        let safari = BrowserProfile::for_fingerprint(TlsFingerprint::Safari);
+        let safari_req = safari
+            .apply_to_reqwest(client.post("https://example.com/traffic"), None, None)
+            .build()
+            .unwrap();
+        assert!(!safari_req.headers().contains_key("pragma"));
+        assert!(!safari_req.headers().contains_key("priority"));
+
+        set_browser_profiles(vec![BrowserProfileConfig {
+            name: "Chrome".to_string(),
+            send_pragma_no_cache: Some(true),
+            priority_header: Some("none".to_string()),
+            ..Default::default()
+        }]);
+        let custom_chrome = BrowserProfile::for_fingerprint(TlsFingerprint::Chrome);
+        let custom_req = custom_chrome
+            .apply_to_reqwest(client.post("https://example.com/traffic"), None, None)
+            .build()
+            .unwrap();
+        assert_eq!(
+            custom_req.headers().get("pragma").and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+        assert!(!custom_req.headers().contains_key("priority"));
+
         set_browser_profiles(Vec::new());
     }
 }

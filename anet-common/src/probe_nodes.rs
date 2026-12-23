@@ -1034,6 +1034,7 @@ async fn probe_ahttp(target: &ProbeTarget, timeout_dur: Duration) -> Result<(u32
     let client = profile
         .build_reqwest_builder(std::sync::Arc::new(reqwest::cookie::Jar::default()))?
         .timeout(timeout_dur)
+        .connect_timeout(timeout_dur)
         .pool_max_idle_per_host(2)
         .no_proxy()
         .build()?;

@@ -2,7 +2,7 @@ use crate::config::WrtcConfig;
 use crate::consts::{
     TAG_UNTAGGED, VP8_ASTP_PREFIX_LEN, VP8_KEYFRAME_1080P_HEADER,
     WRTC_COLIBRI_CHANNEL_CAPACITY, WRTC_COLIBRI_WS_DRAIN_MAX_FRAMES,
-    WRTC_COLIBRI_WS_PING_INTERVAL_SECS, WRTC_COLIBRI_WS_PROBE_CHECK_INTERVAL_SECS,
+    WRTC_COLIBRI_WS_PROBE_CHECK_INTERVAL_SECS,
     WRTC_COLIBRI_WS_PROBE_PING_DELAY_MS, WRTC_COLIBRI_WS_PROBE_TIMEOUT_SECS,
     WRTC_COLIBRI_WS_RECONNECT_GRACE_SECS,
     WRTC_COLIBRI_WS_TCP_KEEPALIVE_INTERVAL_SECS,
@@ -29,6 +29,7 @@ use crate::wrtc::jingle::{
 };
 use crate::wrtc::providers::ProviderKind;
 use crate::wrtc::stealth::generate_random_uuid_v4;
+use crate::boring_tls::{get_default_tls_config, TlsClientConfig};
 use crate::wrtc::turns_proxy::{spawn_turns_udp_proxy, TurnsProxyHandle};
 use crate::wrtc::xmpp::XmppSession;
 use crate::wrtc::xmpp_xml::XmppIceServer;
@@ -38,12 +39,26 @@ use bytes::{BufMut, Bytes, BytesMut};
 use futures::{SinkExt, StreamExt};
 use http::Uri;
 use log::{info, trace, warn};
+use boring::asn1::Asn1Time;
+use boring::bn::BigNum;
+use boring::hash::MessageDigest;
+use boring::nid::Nid;
+use boring::pkey::PKey;
+use boring::x509::{X509Builder, X509NameBuilder};
 use rand::random;
-use rtc::interceptor::{Registry, Slot, TwccReceiverBuilder};
+use rtc::crypto::{self as rtc_crypto, SignatureScheme};
+use rtc::interceptor::{
+    Interceptor, ReceiverReportBuilder, Registry, SenderReportBuilder, Slot, StreamInfo,
+    TaggedPacket, TwccReceiverBuilder,
+};
 use rtc::media_stream::MediaStreamTrack;
+use rtc::peer_connection::certificate::RTCCertificate;
 use rtc::peer_connection::configuration::interceptor_registry::{
     configure_rtcp_reports, configure_twcc_sender_only, register_default_interceptors,
 };
+use rtc::sansio::Protocol as SansioProtocol;
+use rtc::shared::error::Error as RtcError;
+use rustls::pki_types::CertificateDer;
 use rtc::peer_connection::configuration::media_engine::{MediaEngine, MIME_TYPE_OPUS, MIME_TYPE_VP8};
 use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use rtc::peer_connection::configuration::{
@@ -67,15 +82,14 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::task::{Context as TaskContext, Poll};
 use std::thread::available_parallelism;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpStream;
 use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, Mutex, Notify};
 use tokio::task::AbortHandle;
 use tokio::time::{
-    interval, interval_at, sleep, sleep_until, timeout, Instant as TokioInstant,
-    MissedTickBehavior,
+    interval, sleep, sleep_until, timeout, Instant as TokioInstant, MissedTickBehavior,
 };
 use tokio_tungstenite::{client_async_with_config, tungstenite::Message as WsMessage};
 use webrtc::data_channel::{DataChannel, DataChannelEvent, RTCDataChannelInit};
@@ -1216,11 +1230,343 @@ impl Drop for P2pSession {
     }
 }
 
+/// Возвращает длительность с равномерным джиттером `±jitter_percent%` (при `0` — без изменений).
+pub fn jittered_duration(base: Duration, jitter_percent: u8) -> Duration {
+    let pct = jitter_percent.min(95);
+    if pct == 0 || base.is_zero() {
+        return base;
+    }
+    let frac = f64::from(pct) / 100.0;
+    let lo = 1.0 - frac;
+    let hi = 1.0 + frac;
+    let factor = lo + rand::random::<f64>() * (hi - lo);
+    Duration::from_secs_f64((base.as_secs_f64() * factor).max(0.000_001))
+}
+
+fn format_x509_utc(unix_secs: i64) -> String {
+    let days = unix_secs.div_euclid(86_400);
+    let secs_of_day = unix_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if month <= 2 { 1 } else { 0 };
+    format!("{year:04}{month:02}{day:02}{hour:02}{minute:02}{second:02}Z")
+}
+
+/// Генерирует Chrome-совместимый самоподписанный DTLS X.509 сертификат WebRTC:
+/// по умолчанию `ECDSA P-256` (`CN="WebRTC"`, без SAN, срок 30 дней, UTCTime, положительный serial).
+/// При `dtls_cert_key_type = "default"` возвращает `Ok(None)` (стандартная генерация `rtc`).
+fn build_webrtc_dtls_certificate(wrtc_cfg: &WrtcConfig) -> AnyhowResult<Option<RTCCertificate>> {
+    let raw_kind = wrtc_cfg.dtls_cert_key_type.trim().to_ascii_lowercase();
+    if raw_kind == "default" || raw_kind == "rtc_default" {
+        return Ok(None);
+    }
+
+    enum CertSigAlg {
+        Sha256,
+        Sha384,
+        Ed25519,
+    }
+
+    let (scheme, sig_alg) = match raw_kind.as_str() {
+        "" | "ecdsa_p256" | "p256" => (SignatureScheme::EcdsaP256Sha256, CertSigAlg::Sha256),
+        "ecdsa_p384" | "p384" => (SignatureScheme::EcdsaP384Sha384, CertSigAlg::Sha384),
+        "ed25519" => (SignatureScheme::Ed25519, CertSigAlg::Ed25519),
+        other => {
+            warn!(
+                "[WRTC DTLS] Unknown dtls_cert_key_type '{other}', falling back to 'ecdsa_p256'"
+            );
+            (SignatureScheme::EcdsaP256Sha256, CertSigAlg::Sha256)
+        }
+    };
+
+    let provider = rtc_crypto::default_provider()
+        .map_err(|e| anyhow!("DTLS crypto provider unavailable: {e}"))?;
+    let signing_key = provider
+        .crypto()
+        .generate_signing_key(scheme)
+        .map_err(|e| anyhow!("DTLS keygen ({scheme:?}) failed: {e}"))?;
+    let pkcs8_der = signing_key
+        .to_pkcs8_der()
+        .map_err(|e| anyhow!("DTLS PKCS8 export failed: {e}"))?
+        .ok_or_else(|| anyhow!("DTLS signing key is non-exportable"))?;
+    let pkey = PKey::private_key_from_pkcs8(pkcs8_der.as_ref())
+        .map_err(|e| anyhow!("BoringSSL PKCS8 import failed: {e}"))?;
+
+    let serial_bytes = ((rand::random::<u64>() & 0x7FFF_FFFF_FFFF_FFFF) | 1).to_be_bytes();
+    let serial_bn = BigNum::from_slice(&serial_bytes)
+        .map_err(|e| anyhow!("DTLS serial BigNum failed: {e}"))?;
+    let serial_asn1 = serial_bn
+        .to_asn1_integer()
+        .map_err(|e| anyhow!("DTLS serial ASN.1 failed: {e}"))?;
+
+    let cn = wrtc_cfg.dtls_cert_common_name.trim();
+    let cn = if cn.is_empty() { "WebRTC" } else { cn };
+    let mut name_builder =
+        X509NameBuilder::new().map_err(|e| anyhow!("X509NameBuilder init failed: {e}"))?;
+    name_builder
+        .append_entry_by_nid(Nid::COMMONNAME, cn)
+        .map_err(|e| anyhow!("X509NameBuilder CN failed: {e}"))?;
+    let subject_name = name_builder.build();
+
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let lifetime_days = wrtc_cfg.dtls_cert_lifetime_days.clamp(1, 3650) as i64;
+    let not_before_unix = now_unix.saturating_sub(86_400);
+    let not_after_unix = now_unix.saturating_add(lifetime_days.saturating_mul(86_400));
+    let not_before = Asn1Time::from_str_x509(&format_x509_utc(not_before_unix))
+        .map_err(|e| anyhow!("DTLS notBefore failed: {e}"))?;
+    let not_after = Asn1Time::from_str_x509(&format_x509_utc(not_after_unix))
+        .map_err(|e| anyhow!("DTLS notAfter failed: {e}"))?;
+
+    let mut builder = X509Builder::new().map_err(|e| anyhow!("X509Builder init failed: {e}"))?;
+    builder
+        .set_version(2)
+        .map_err(|e| anyhow!("X509 set_version failed: {e}"))?;
+    builder
+        .set_serial_number(&serial_asn1)
+        .map_err(|e| anyhow!("X509 set_serial_number failed: {e}"))?;
+    builder
+        .set_subject_name(&subject_name)
+        .map_err(|e| anyhow!("X509 set_subject_name failed: {e}"))?;
+    builder
+        .set_issuer_name(&subject_name)
+        .map_err(|e| anyhow!("X509 set_issuer_name failed: {e}"))?;
+    builder
+        .set_not_before(&not_before)
+        .map_err(|e| anyhow!("X509 set_not_before failed: {e}"))?;
+    builder
+        .set_not_after(&not_after)
+        .map_err(|e| anyhow!("X509 set_not_after failed: {e}"))?;
+    builder
+        .set_pubkey(&pkey)
+        .map_err(|e| anyhow!("X509 set_pubkey failed: {e}"))?;
+
+    let md = match sig_alg {
+        CertSigAlg::Sha256 => MessageDigest::sha256(),
+        CertSigAlg::Sha384 => MessageDigest::sha384(),
+        CertSigAlg::Ed25519 => unsafe { MessageDigest::from_ptr(std::ptr::null()) },
+    };
+    builder
+        .sign(&pkey, md)
+        .map_err(|e| anyhow!("X509 sign failed: {e}"))?;
+
+    let cert_der = builder
+        .build()
+        .to_der()
+        .map_err(|e| anyhow!("X509 to_der failed: {e}"))?;
+    let expires = UNIX_EPOCH + Duration::from_secs(not_after_unix.max(0) as u64);
+
+    Ok(Some(RTCCertificate::from_signing_key(
+        vec![CertificateDer::from(cert_der)],
+        signing_key,
+        expires,
+    )))
+}
+
+struct JitteredRtcpReportInterceptor<I> {
+    inner: I,
+    base_interval: Duration,
+    jitter_percent: u8,
+    next_due: Option<Instant>,
+}
+
+impl<I> JitteredRtcpReportInterceptor<I> {
+    fn new(inner: I, base_interval: Duration, jitter_percent: u8) -> Self {
+        Self {
+            inner,
+            base_interval,
+            jitter_percent,
+            next_due: None,
+        }
+    }
+
+    fn maybe_arm_jittered_timer(&mut self, inner_poll: Option<Instant>) {
+        if self.next_due.is_none() {
+            if let Some(inner_due) = inner_poll {
+                let base_now = inner_due
+                    .checked_sub(self.base_interval)
+                    .unwrap_or(inner_due);
+                self.next_due =
+                    Some(base_now + jittered_duration(self.base_interval, self.jitter_percent));
+            }
+        }
+    }
+}
+
+impl<I> SansioProtocol<TaggedPacket, TaggedPacket, ()> for JitteredRtcpReportInterceptor<I>
+where
+    I: SansioProtocol<
+            TaggedPacket,
+            TaggedPacket,
+            (),
+            Rout = TaggedPacket,
+            Wout = TaggedPacket,
+            Eout = (),
+            Time = Instant,
+            Error = RtcError,
+        > + Send
+        + Sync,
+{
+    type Rout = TaggedPacket;
+    type Wout = TaggedPacket;
+    type Eout = ();
+    type Error = RtcError;
+    type Time = Instant;
+
+    fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
+        self.inner.handle_read(msg)?;
+        let inner_due = self.inner.poll_timeout();
+        self.maybe_arm_jittered_timer(inner_due);
+        Ok(())
+    }
+
+    fn poll_read(&mut self) -> Option<Self::Rout> {
+        self.inner.poll_read()
+    }
+
+    fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
+        self.inner.handle_write(msg)?;
+        let inner_due = self.inner.poll_timeout();
+        self.maybe_arm_jittered_timer(inner_due);
+        Ok(())
+    }
+
+    fn poll_write(&mut self) -> Option<Self::Wout> {
+        self.inner.poll_write()
+    }
+
+    fn handle_timeout(&mut self, now: Instant) -> Result<(), Self::Error> {
+        if let Some(due) = self.next_due {
+            if now >= due {
+                let inner_now = self.inner.poll_timeout().map_or(now, |d| d.max(now));
+                self.inner.handle_timeout(inner_now)?;
+                self.next_due =
+                    Some(now + jittered_duration(self.base_interval, self.jitter_percent));
+            }
+        }
+        Ok(())
+    }
+
+    fn poll_timeout(&mut self) -> Option<Instant> {
+        self.next_due.or_else(|| self.inner.poll_timeout())
+    }
+}
+
+impl<I> Interceptor for JitteredRtcpReportInterceptor<I>
+where
+    I: Interceptor,
+{
+    fn bind_local_stream(&mut self, info: &StreamInfo) {
+        self.inner.bind_local_stream(info);
+    }
+
+    fn unbind_local_stream(&mut self, info: &StreamInfo) {
+        self.inner.unbind_local_stream(info);
+    }
+
+    fn bind_remote_stream(&mut self, info: &StreamInfo) {
+        self.inner.bind_remote_stream(info);
+    }
+
+    fn unbind_remote_stream(&mut self, info: &StreamInfo) {
+        self.inner.unbind_remote_stream(info);
+    }
+}
+
+fn configure_rtcp_reports_with_jitter(registry: Registry, jitter_percent: u8) -> Registry {
+    if jitter_percent == 0 {
+        return configure_rtcp_reports(registry);
+    }
+    let interval = Duration::from_secs(1);
+    registry
+        .with(
+            Slot::ReceiverReport,
+            JitteredRtcpReportInterceptor::new(
+                ReceiverReportBuilder::new().with_interval(interval).build(),
+                interval,
+                jitter_percent,
+            ),
+        )
+        .with(
+            Slot::SenderReport,
+            JitteredRtcpReportInterceptor::new(
+                SenderReportBuilder::new().with_interval(interval).build(),
+                interval,
+                jitter_percent,
+            ),
+        )
+}
+
+struct DeferredTurnsProxySpec {
+    host: String,
+    resolved_ips: Vec<IpAddr>,
+    port: u16,
+    use_tls: bool,
+    remote_url: String,
+    connect_timeout: Duration,
+    udp_buf_size: usize,
+    username: String,
+    credential: String,
+}
+
 struct IceTierEntry {
     label: &'static str,
     servers: Vec<RTCIceServer>,
     display_urls: Vec<String>,
     has_turn: bool,
+    deferred_turns: Vec<DeferredTurnsProxySpec>,
+}
+
+fn materialize_tier_turns_proxies(
+    tier: &mut IceTierEntry,
+    proxies: &mut Vec<TurnsProxyHandle>,
+    tls_cfg: &TlsClientConfig,
+    turns_alpn: bool,
+) {
+    for spec in tier.deferred_turns.drain(..) {
+        match spawn_turns_udp_proxy(
+            spec.host,
+            spec.resolved_ips,
+            spec.port,
+            spec.use_tls,
+            spec.remote_url.clone(),
+            spec.connect_timeout,
+            spec.udp_buf_size,
+            tls_cfg.clone(),
+            turns_alpn,
+        ) {
+            Ok(handle) => {
+                let local_url = handle.local_turn_url.clone();
+                let disp = format!("{} (via {local_url})", spec.remote_url);
+                proxies.push(handle);
+                tier.servers.push(RTCIceServer {
+                    urls: vec![local_url],
+                    username: spec.username,
+                    credential: spec.credential,
+                });
+                tier.display_urls.push(disp);
+                tier.has_turn = true;
+            }
+            Err(e) => {
+                warn!(
+                    "[WRTC TURNS Proxy] Failed to spawn local UDP bridge for {}: {e}",
+                    spec.remote_url
+                );
+            }
+        }
+    }
 }
 
 fn build_ice_server_tiers(
@@ -1228,65 +1574,89 @@ fn build_ice_server_tiers(
     wrtc_cfg: &WrtcConfig,
     allow_turn: bool,
     prioritize_turns_proxy: bool,
+    tls_cfg: &TlsClientConfig,
 ) -> (Vec<IceTierEntry>, Vec<TurnsProxyHandle>) {
     let mut proxies: Vec<TurnsProxyHandle> = Vec::new();
     let connect_timeout = Duration::from_secs(wrtc_cfg.http_connect_timeout_secs.max(5));
 
-    let mut proxy_by_idx: Vec<Option<(String, String)>> = Vec::with_capacity(discovered.len());
-    for s in discovered {
-        if allow_turn && s.is_turn && s.is_tcp_or_tls {
-            let use_tls = s
-                .urls
-                .iter()
-                .any(|u| u.starts_with("turns:") || u.starts_with("stuns:"));
-            let remote_url = s
-                .urls
-                .first()
-                .cloned()
-                .unwrap_or_else(|| format!("turns:{}:{}", s.host, s.port));
-            let resolved_ips = if !s.resolved_ips.is_empty() {
-                s.resolved_ips.clone()
-            } else {
-                get_cached_ice_ips(&s.host)
-            };
-            match spawn_turns_udp_proxy(
-                s.host.clone(),
-                resolved_ips,
-                s.port,
-                use_tls,
-                remote_url.clone(),
-                connect_timeout,
-                wrtc_cfg.udp_socket_buffer_size,
-            ) {
-                Ok(handle) => {
-                    let local_url = handle.local_turn_url.clone();
-                    let disp = format!("{remote_url} (via {local_url})");
-                    proxies.push(handle);
-                    proxy_by_idx.push(Some((local_url, disp)));
-                }
-                Err(e) => {
-                    warn!(
-                        "[WRTC TURNS Proxy] Failed to spawn local UDP bridge for {remote_url}: {e}"
-                    );
-                    proxy_by_idx.push(None);
+    let make_spec = |s: &XmppIceServer| -> DeferredTurnsProxySpec {
+        let use_tls = s
+            .urls
+            .iter()
+            .any(|u| u.starts_with("turns:") || u.starts_with("stuns:"));
+        let remote_url = s
+            .urls
+            .first()
+            .cloned()
+            .unwrap_or_else(|| format!("turns:{}:{}", s.host, s.port));
+        let resolved_ips = if !s.resolved_ips.is_empty() {
+            s.resolved_ips.clone()
+        } else {
+            get_cached_ice_ips(&s.host)
+        };
+        DeferredTurnsProxySpec {
+            host: s.host.clone(),
+            resolved_ips,
+            port: s.port,
+            use_tls,
+            remote_url,
+            connect_timeout,
+            udp_buf_size: wrtc_cfg.udp_socket_buffer_size,
+            username: s.username.clone(),
+            credential: s.credential.clone(),
+        }
+    };
+
+    let mut proxy_by_idx: Vec<Option<(String, String)>> = vec![None; discovered.len()];
+    if !wrtc_cfg.turns_lazy_proxy {
+        for (idx, s) in discovered.iter().enumerate() {
+            if allow_turn && s.is_turn && s.is_tcp_or_tls {
+                let spec = make_spec(s);
+                let remote_url = spec.remote_url.clone();
+                match spawn_turns_udp_proxy(
+                    spec.host,
+                    spec.resolved_ips,
+                    spec.port,
+                    spec.use_tls,
+                    spec.remote_url,
+                    spec.connect_timeout,
+                    spec.udp_buf_size,
+                    tls_cfg.clone(),
+                    wrtc_cfg.turns_alpn,
+                ) {
+                    Ok(handle) => {
+                        let local_url = handle.local_turn_url.clone();
+                        let disp = format!("{remote_url} (via {local_url})");
+                        proxies.push(handle);
+                        proxy_by_idx[idx] = Some((local_url, disp));
+                    }
+                    Err(e) => {
+                        warn!(
+                            "[WRTC TURNS Proxy] Failed to spawn local UDP bridge for {remote_url}: {e}"
+                        );
+                    }
                 }
             }
-        } else {
-            proxy_by_idx.push(None);
         }
     }
 
-    let filter_tier = |include_turn: bool, include_tcp_tls: bool| -> (Vec<RTCIceServer>, Vec<String>, bool) {
+    let filter_tier = |include_turn: bool,
+                       include_tcp_tls: bool|
+     -> (Vec<RTCIceServer>, Vec<String>, bool, Vec<DeferredTurnsProxySpec>) {
         let mut list = Vec::new();
         let mut display_urls = Vec::new();
         let mut has_turn = false;
+        let mut deferred_turns = Vec::new();
         for (idx, s) in discovered.iter().enumerate() {
             if !include_turn && s.is_turn {
                 continue;
             }
             if s.is_tcp_or_tls {
                 if include_turn && s.is_turn && include_tcp_tls {
-                    if let Some((ref local_url, ref disp)) = proxy_by_idx[idx] {
+                    if wrtc_cfg.turns_lazy_proxy {
+                        has_turn = true;
+                        deferred_turns.push(make_spec(s));
+                    } else if let Some((ref local_url, ref disp)) = proxy_by_idx[idx] {
                         has_turn = true;
                         list.push(RTCIceServer {
                             urls: vec![local_url.clone()],
@@ -1318,7 +1688,7 @@ fn build_ice_server_tiers(
                 credential: s.credential.clone(),
             });
         }
-        (list, display_urls, has_turn)
+        (list, display_urls, has_turn, deferred_turns)
     };
 
     let tier_order: [(&'static str, bool, bool); 3] = if prioritize_turns_proxy {
@@ -1340,11 +1710,15 @@ fn build_ice_server_tiers(
         if inc_turn && !allow_turn {
             continue;
         }
-        let (list, display_urls, has_turn) = filter_tier(inc_turn, inc_tcp);
-        if !list.is_empty() {
+        let (list, display_urls, has_turn, deferred_turns) = filter_tier(inc_turn, inc_tcp);
+        if !list.is_empty() || !deferred_turns.is_empty() {
             let urls_flat: Vec<&str> = list
                 .iter()
                 .flat_map(|i| i.urls.iter().map(|u| u.as_str()))
+                .collect();
+            let deferred_flat: Vec<&str> = deferred_turns
+                .iter()
+                .map(|d| d.remote_url.as_str())
                 .collect();
             let already_present = tiers.iter().any(|existing| {
                 let ex_urls: Vec<&str> = existing
@@ -1352,7 +1726,12 @@ fn build_ice_server_tiers(
                     .iter()
                     .flat_map(|i| i.urls.iter().map(|u| u.as_str()))
                     .collect();
-                ex_urls == urls_flat
+                let ex_deferred: Vec<&str> = existing
+                    .deferred_turns
+                    .iter()
+                    .map(|d| d.remote_url.as_str())
+                    .collect();
+                ex_urls == urls_flat && ex_deferred == deferred_flat
             });
             if !already_present {
                 tiers.push(IceTierEntry {
@@ -1360,6 +1739,7 @@ fn build_ice_server_tiers(
                     servers: list,
                     display_urls,
                     has_turn,
+                    deferred_turns,
                 });
             }
         }
@@ -1369,6 +1749,7 @@ fn build_ice_server_tiers(
         servers: Vec::new(),
         display_urls: Vec::new(),
         has_turn: false,
+        deferred_turns: Vec::new(),
     });
     (tiers, proxies)
 }
@@ -1377,6 +1758,7 @@ pub async fn create_p2p_channel(
     ice_servers_info: &[XmppIceServer],
     wrtc_cfg: &WrtcConfig,
     bind_addr: &str,
+    tls_cfg: &TlsClientConfig,
 ) -> AnyhowResult<P2pSession> {
     let is_open = Arc::new(AtomicBool::new(false));
     let is_connected = Arc::new(AtomicBool::new(false));
@@ -1397,15 +1779,17 @@ pub async fn create_p2p_channel(
     let mut resolved_ice = ice_servers_info.to_vec();
     pre_resolve_ice_servers(&mut resolved_ice).await;
 
+    let dtls_cert_opt = build_webrtc_dtls_certificate(wrtc_cfg)?;
     let (tiers, mut turns_proxies) =
-        build_ice_server_tiers(&resolved_ice, wrtc_cfg, true, true);
+        build_ice_server_tiers(&resolved_ice, wrtc_cfg, true, true, tls_cfg);
     let mut last_err = None;
     let mut built_pc = None;
     let mut active_ice_servers: Vec<RTCIceServer> = Vec::new();
     let mut relay_only_policy = false;
     let mut chosen_candidate_rx: Option<mpsc::UnboundedReceiver<String>> = None;
 
-    for tier in tiers {
+    for mut tier in tiers {
+        materialize_tier_turns_proxies(&mut tier, &mut turns_proxies, tls_cfg, wrtc_cfg.turns_alpn);
         let tier_label = tier.label;
         let tier_has_turn = tier.has_turn;
         let tier_urls = tier.display_urls;
@@ -1414,6 +1798,9 @@ pub async fn create_p2p_channel(
         let registry = register_default_interceptors(Registry::new(), &mut media_engine)?;
 
         let mut cfg_builder = RTCConfigurationBuilder::new().with_ice_servers(tier.servers);
+        if let Some(ref cert) = dtls_cert_opt {
+            cfg_builder = cfg_builder.with_certificates(vec![cert.clone()]);
+        }
         if tier_has_turn {
             cfg_builder = cfg_builder.with_ice_transport_policy(RTCIceTransportPolicy::Relay);
         }
@@ -1668,7 +2055,7 @@ impl WrtcPeer {
         }
         let use_sctp_dc = !matches!(mode, WrtcMode::Ws) || ws_fallback_to_sctp;
         let ws_only_no_sctp = matches!(mode, WrtcMode::Ws) && !use_sctp_dc;
-        let effective_bwe_mode = if ws_only_no_sctp {
+        let effective_bwe_mode = if matches!(mode, WrtcMode::Ws) && !wrtc_cfg.rtcp_in_ws_mode {
             WrtcBweMode::Off
         } else {
             wrtc_cfg.bwe_mode
@@ -1733,6 +2120,8 @@ impl WrtcPeer {
                 let colibri_connect_timeout = wrtc_cfg.colibri_ws_connect_timeout_secs.max(1);
                 let colibri_read_timeout =
                     Duration::from_secs(wrtc_cfg.colibri_ws_read_timeout_secs.max(5));
+                let colibri_ws_ping_secs = wrtc_cfg.colibri_ws_ping_interval_secs.max(1);
+                let colibri_ws_ping_jitter = wrtc_cfg.ws_ping_jitter_percent;
                 let ws_write_timeout = wrtc_cfg.ws_write_timeout_secs.max(1);
                 let hop_attempts = wrtc_cfg.tcp_port_hop_attempts.clamp(1, 32);
                 let hop_timeout =
@@ -1964,10 +2353,9 @@ impl WrtcPeer {
                             // Без `biased;`: честный round-robin между чтением и записью исключает голодание
                             // исходящих TCP ACK (`ws_bulk_rx`) при плотном входящем потоке (`iperf3 -R`).
                             let write_timeout_dur = Duration::from_secs(ws_write_timeout);
-                            let ping_period = Duration::from_secs(WRTC_COLIBRI_WS_PING_INTERVAL_SECS);
-                            let mut ws_ping_interval =
-                                interval_at(TokioInstant::now() + ping_period, ping_period);
-                            ws_ping_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+                            let ping_period = Duration::from_secs(colibri_ws_ping_secs);
+                            let mut next_ws_ping_at = TokioInstant::now()
+                                + jittered_duration(ping_period, colibri_ws_ping_jitter);
                             let mut probe_check_interval = interval(Duration::from_secs(
                                 WRTC_COLIBRI_WS_PROBE_CHECK_INTERVAL_SECS,
                             ));
@@ -2155,7 +2543,9 @@ impl WrtcPeer {
                                             }
                                         }
                                     }
-                                    _ = ws_ping_interval.tick() => {
+                                    _ = sleep_until(next_ws_ping_at) => {
+                                        next_ws_ping_at = TokioInstant::now()
+                                            + jittered_duration(ping_period, colibri_ws_ping_jitter);
                                         let ping_res = timeout(
                                             write_timeout_dur,
                                             ws_stream.send(WsMessage::Ping(Vec::new().into())),
@@ -2340,6 +2730,10 @@ impl WrtcPeer {
                     xmpp.cache_resolved_ice_ips(&s.host, &s.resolved_ips);
                 }
             }
+            let turns_tls_cfg = xmpp_opt
+                .map(|x| x.profile.tls_config.clone())
+                .unwrap_or_else(get_default_tls_config);
+            let dtls_cert_opt = build_webrtc_dtls_certificate(wrtc_cfg)?;
             let allow_turn =
                 !ws_only_no_sctp && (wrtc_cfg.jvb_use_turn || wrtc_cfg.turns_proxy_priority);
             let (tiers, built_proxies) = build_ice_server_tiers(
@@ -2347,12 +2741,19 @@ impl WrtcPeer {
                 wrtc_cfg,
                 allow_turn,
                 wrtc_cfg.turns_proxy_priority,
+                &turns_tls_cfg,
             );
             turns_proxies = built_proxies;
             let mut built_pc = None;
             let mut has_turn_configured = false;
 
-            for tier in tiers {
+            for mut tier in tiers {
+                materialize_tier_turns_proxies(
+                    &mut tier,
+                    &mut turns_proxies,
+                    &turns_tls_cfg,
+                    wrtc_cfg.turns_alpn,
+                );
                 let tier_label = tier.label;
                 let tier_has_turn = tier.has_turn;
                 let tier_urls = tier.display_urls;
@@ -2497,13 +2898,17 @@ impl WrtcPeer {
                 // - Off: пустой Registry (без RTCP и TWCC — максимальная пропускная способность);
                 // - RtcpOnly: стандартные RTCP SR/RR без transport-cc (повышенная совместимость в нестабильных сетях);
                 // - Twcc: RTCP SR/RR + двусторонний TWCC (TwccSender + TwccReceiver с интервалом 20 мс).
+                let rtcp_jitter = wrtc_cfg.rtcp_report_jitter_percent;
                 let registry = match effective_bwe_mode {
                     WrtcBweMode::Off => Registry::new(),
-                    WrtcBweMode::RtcpOnly => configure_rtcp_reports(Registry::new()),
+                    WrtcBweMode::RtcpOnly => {
+                        configure_rtcp_reports_with_jitter(Registry::new(), rtcp_jitter)
+                    }
                     WrtcBweMode::Twcc => {
                         // Не включаем configure_nack без RFC 4588 RTX (отправка с rtx_ssrc + OSN unwrap),
                         // иначе при джиттере JVB/rtc переотправляют исходный SRTP index (дубли 3–7×).
-                        let registry = configure_rtcp_reports(Registry::new());
+                        let registry =
+                            configure_rtcp_reports_with_jitter(Registry::new(), rtcp_jitter);
                         configure_twcc_sender_only(registry, &mut media_engine)?.with(
                             Slot::TwccReceiver,
                             TwccReceiverBuilder::new()
@@ -2514,9 +2919,11 @@ impl WrtcPeer {
                 };
 
                 let tier_servers_clone = tier.servers.clone();
-                let config = RTCConfigurationBuilder::new()
-                    .with_ice_servers(tier.servers)
-                    .build();
+                let mut cfg_builder = RTCConfigurationBuilder::new().with_ice_servers(tier.servers);
+                if let Some(ref cert) = dtls_cert_opt {
+                    cfg_builder = cfg_builder.with_certificates(vec![cert.clone()]);
+                }
+                let config = cfg_builder.build();
 
                 let setting_engine = SettingEngineBuilder::new()
                     .with_answering_dtls_role(RTCDtlsRole::Client)
@@ -3277,6 +3684,7 @@ impl WrtcPeer {
                         let is_connected_v = Arc::clone(&is_connected);
                         let is_failed_v = Arc::clone(&is_failed);
                         let video_keepalive_ms = wrtc_cfg.video_keepalive_interval_ms.max(100);
+                        let video_keepalive_jitter = wrtc_cfg.video_keepalive_jitter_percent;
                         let video_idle_suppress_ms = (video_keepalive_ms * 4) / 5;
                         let vp8_task = tokio::spawn(async move {
                             let start = Instant::now();
@@ -3289,15 +3697,18 @@ impl WrtcPeer {
                                 sleep(Duration::from_millis(50)).await;
                             }
                             info!(
-                                "[WRTC Media] Starting VP8 video keepalive (interval: {}ms)",
-                                video_keepalive_ms
+                                "[WRTC Media] Starting VP8 video keepalive (interval: {}ms, jitter: ±{}%)",
+                                video_keepalive_ms,
+                                video_keepalive_jitter
                             );
-                            let mut ka_interval =
-                                interval(Duration::from_millis(video_keepalive_ms));
-                            ka_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                            let ka_base = Duration::from_millis(video_keepalive_ms);
+                            let mut next_ka_at = TokioInstant::now()
+                                + jittered_duration(ka_base, video_keepalive_jitter);
 
                             loop {
-                                ka_interval.tick().await;
+                                sleep_until(next_ka_at).await;
+                                next_ka_at = TokioInstant::now()
+                                    + jittered_duration(ka_base, video_keepalive_jitter);
                                 if is_failed_v.load(Ordering::SeqCst) {
                                     break;
                                 }
@@ -4130,5 +4541,113 @@ impl Drop for WrtcPeer {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use boring::x509::X509;
+    use rtc::interceptor::SenderReportBuilder;
+
+    #[test]
+    fn test_jittered_duration_bounds_and_zero() {
+        let base = Duration::from_secs(10);
+        assert_eq!(jittered_duration(base, 0), base);
+        for _ in 0..64 {
+            let d = jittered_duration(base, 25);
+            assert!(d >= Duration::from_millis(7499) && d <= Duration::from_millis(12501));
+        }
+        assert_eq!(jittered_duration(Duration::ZERO, 50), Duration::ZERO);
+    }
+
+    #[test]
+    fn test_build_webrtc_dtls_certificate_chrome_like_and_variants() {
+        let mut cfg = WrtcConfig::default();
+        let cert = build_webrtc_dtls_certificate(&cfg)
+            .expect("ecdsa_p256 build must succeed")
+            .expect("ecdsa_p256 must produce cert");
+        let der = cert
+            .dtls_certificate
+            .certificate
+            .first()
+            .expect("must have DER cert");
+        let parsed = X509::from_der(der.as_ref()).expect("valid X509 DER");
+        let subj_cn = parsed
+            .subject_name()
+            .entries_by_nid(Nid::COMMONNAME)
+            .next()
+            .and_then(|e| e.data().as_utf8().ok())
+            .map(|s| s.to_string());
+        assert_eq!(subj_cn.as_deref(), Some("WebRTC"));
+        assert!(
+            parsed.subject_alt_names().is_none(),
+            "Chrome WebRTC DTLS cert must not include SAN extension"
+        );
+        let serial_bn = parsed.serial_number().to_bn().unwrap();
+        assert!(!serial_bn.is_negative());
+
+        cfg.dtls_cert_key_type = "ecdsa_p384".to_string();
+        cfg.dtls_cert_common_name = "CustomCN".to_string();
+        let cert_p384 = build_webrtc_dtls_certificate(&cfg).unwrap().unwrap();
+        let parsed_p384 =
+            X509::from_der(cert_p384.dtls_certificate.certificate[0].as_ref()).unwrap();
+        assert_eq!(
+            parsed_p384
+                .subject_name()
+                .entries_by_nid(Nid::COMMONNAME)
+                .next()
+                .unwrap()
+                .data()
+                .as_utf8()
+                .unwrap()
+                .as_ref(),
+            "CustomCN"
+        );
+
+        cfg.dtls_cert_key_type = "ed25519".to_string();
+        assert!(build_webrtc_dtls_certificate(&cfg).unwrap().is_some());
+
+        cfg.dtls_cert_key_type = "default".to_string();
+        assert!(build_webrtc_dtls_certificate(&cfg).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_jittered_rtcp_report_interceptor_bounds() {
+        let base = Duration::from_secs(1);
+        let mut interceptor = JitteredRtcpReportInterceptor::new(
+            SenderReportBuilder::new().with_interval(base).build(),
+            base,
+            50,
+        );
+        interceptor.bind_local_stream(&StreamInfo {
+            ssrc: 0x11223344,
+            clock_rate: 90_000,
+            ..Default::default()
+        });
+        let t0 = Instant::now();
+        let rtp_pkt = RtpPacket {
+            header: RtpHeader {
+                version: 2,
+                payload_type: 96,
+                sequence_number: 1,
+                timestamp: 1000,
+                ssrc: 0x11223344,
+                ..Default::default()
+            },
+            payload: Bytes::from_static(&[0x90, 0x80, 0x80, 0x01]),
+        };
+        let tagged = TaggedPacket {
+            now: t0,
+            transport: Default::default(),
+            message: rtc::interceptor::AttributedPacket::new(rtc::interceptor::Packet::Rtp(
+                rtp_pkt,
+            )),
+        };
+        interceptor.handle_write(tagged).unwrap();
+        let _ = interceptor.poll_write();
+        let due = interceptor.poll_timeout().expect("timer must be armed");
+        let delta = due.duration_since(t0);
+        assert!(delta >= Duration::from_millis(499) && delta <= Duration::from_millis(1501));
     }
 }

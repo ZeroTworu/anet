@@ -104,11 +104,119 @@ struct AhttpSessionState {
     tx_sequence: Arc<AtomicU64>,
 }
 
+struct AhttpClientFactory {
+    ahttp_cfg: crate::config::AhttpConfig,
+    profile: BrowserProfile,
+    cookie_jar: Arc<reqwest::cookie::Jar>,
+    target_host: String,
+    resolved_addr: std::net::SocketAddr,
+    dsn_cdn_mode: bool,
+}
+
+impl AhttpClientFactory {
+    fn build(&self, total_timeout: Option<Duration>) -> Result<(Client, Arc<AtomicBool>)> {
+        let suppress_close_notify = Arc::new(AtomicBool::new(false));
+        let mut builder = self.profile.build_reqwest_builder(self.cookie_jar.clone())?;
+        builder = builder
+            .resolve(&self.target_host, self.resolved_addr)
+            .connect_timeout(Duration::from_secs(self.ahttp_cfg.connect_timeout_secs.max(1)))
+            .pool_max_idle_per_host(self.ahttp_cfg.pool_max_idle_per_host.max(2))
+            .pool_idle_timeout(Some(Duration::from_secs(
+                self.ahttp_cfg.pool_idle_timeout_secs,
+            )))
+            .tcp_nodelay(self.ahttp_cfg.tcp_nodelay)
+            .http2_adaptive_window(self.ahttp_cfg.http2_adaptive_window)
+            .tls_suppress_close_notify_flag(suppress_close_notify.clone());
+
+        if let Some(t) = total_timeout {
+            builder = builder.timeout(t);
+        }
+
+        if !self.ahttp_cfg.http2_adaptive_window {
+            let stream_win = self
+                .ahttp_cfg
+                .http2_initial_stream_window_size
+                .unwrap_or(if self.dsn_cdn_mode {
+                    49152
+                } else {
+                    self.profile.h2_initial_stream_window_size
+                });
+            builder = builder.http2_initial_stream_window_size(stream_win);
+
+            let conn_win = self
+                .ahttp_cfg
+                .http2_initial_connection_window_size
+                .unwrap_or(if self.dsn_cdn_mode {
+                    49152
+                } else {
+                    self.profile.h2_initial_connection_window_size
+                });
+            builder = builder.http2_initial_connection_window_size(conn_win);
+        }
+
+        if let Some(max_frame) = self.ahttp_cfg.http2_max_frame_size {
+            builder = builder.http2_max_frame_size(max_frame);
+        }
+
+        let max_header = self
+            .ahttp_cfg
+            .http2_max_header_list_size
+            .unwrap_or(self.profile.h2_max_header_list_size);
+        builder = builder.http2_max_header_list_size(max_header);
+
+        if let Some(ka_interval) = self.ahttp_cfg.http2_keep_alive_interval_secs {
+            builder = builder.http2_keep_alive_interval(Some(Duration::from_secs(ka_interval)));
+
+            if let Some(ka_timeout) = self.ahttp_cfg.http2_keep_alive_timeout_secs {
+                builder = builder.http2_keep_alive_timeout(Duration::from_secs(ka_timeout));
+            }
+
+            builder = builder.http2_keep_alive_while_idle(self.ahttp_cfg.http2_keep_alive_while_idle);
+        }
+
+        let client = builder
+            .build()
+            .map_err(|e| anyhow::anyhow!("Cannot build HTTP client: {}", e))?;
+        Ok((client, suppress_close_notify))
+    }
+}
+
+struct AhttpClientSlot {
+    inner: std::sync::RwLock<(Client, Arc<AtomicBool>)>,
+    total_timeout: Option<Duration>,
+}
+
+impl AhttpClientSlot {
+    fn new(entry: (Client, Arc<AtomicBool>), total_timeout: Option<Duration>) -> Self {
+        Self {
+            inner: std::sync::RwLock::new(entry),
+            total_timeout,
+        }
+    }
+
+    fn client(&self) -> Client {
+        self.inner.read().unwrap().0.clone()
+    }
+
+    fn suppress_only(&self) {
+        self.inner.read().unwrap().1.store(true, Ordering::Release);
+    }
+
+    fn suppress_and_rebuild(&self, factory: &AhttpClientFactory) {
+        let mut guard = self.inner.write().unwrap();
+        guard.1.store(true, Ordering::Release);
+        if let Ok(fresh) = factory.build(self.total_timeout) {
+            *guard = fresh;
+        }
+    }
+}
+
 struct AhttpReauthContext {
     config: CoreConfig,
     server: ServerConfig,
     profile: BrowserProfile,
-    client_pool: Arc<Vec<Client>>,
+    client_pool: Arc<Vec<AhttpClientSlot>>,
+    factory: Arc<AhttpClientFactory>,
     base_url: String,
     origin: String,
     referer: String,
@@ -311,19 +419,24 @@ async fn try_reconnect_ahttp(
             return false;
         }
 
-        let client = &reauth_ctx.client_pool[attempt % reauth_ctx.client_pool.len()];
+        let slot_idx = attempt % reauth_ctx.client_pool.len();
+        let slot = &reauth_ctx.client_pool[slot_idx];
+        let client = slot.client();
         attempt = attempt.wrapping_add(1);
 
         let res = tokio::select! {
             biased;
             _ = global_stop_rx.changed() => {
+                if !ahttp_cfg.close_notify_on_forced_close {
+                    slot.suppress_only();
+                }
                 health_pause.store(false, Ordering::Release);
                 return false;
             }
             r = tokio::time::timeout(
                 attempt_timeout,
                 authenticate_http_session(
-                    client,
+                    &client,
                     &reauth_ctx.base_url,
                     &reauth_ctx.origin,
                     &reauth_ctx.referer,
@@ -382,6 +495,9 @@ async fn try_reconnect_ahttp(
                 return true;
             }
             Ok(Err(e)) => {
+                if !ahttp_cfg.close_notify_on_forced_close {
+                    slot.suppress_and_rebuild(&reauth_ctx.factory);
+                }
                 if e.downcast_ref::<AuthDenyError>().is_some() {
                     warn!("[AHTTP] Server denied session reconnect: {e:#}");
                     health_pause.store(false, Ordering::Release);
@@ -391,6 +507,9 @@ async fn try_reconnect_ahttp(
                 warn!("[AHTTP] Session reconnect attempt failed: {e:#}");
             }
             Err(_) => {
+                if !ahttp_cfg.close_notify_on_forced_close {
+                    slot.suppress_and_rebuild(&reauth_ctx.factory);
+                }
                 warn!("[AHTTP] Session reconnect attempt timed out");
             }
         }
@@ -593,71 +712,14 @@ impl ClientTransport for AHttpTransport {
         );
 
         let cookie_jar = Arc::new(reqwest::cookie::Jar::default());
-        let build_http_client = |total_timeout: Option<Duration>| -> Result<Client> {
-            let mut builder = profile.build_reqwest_builder(cookie_jar.clone())?;
-            builder = builder
-                .resolve(&target_host, resolved_addr)
-                .pool_max_idle_per_host(self.config.ahttp.pool_max_idle_per_host.max(2))
-                .pool_idle_timeout(Some(Duration::from_secs(
-                    self.config.ahttp.pool_idle_timeout_secs,
-                )))
-                .tcp_nodelay(self.config.ahttp.tcp_nodelay)
-                .http2_adaptive_window(self.config.ahttp.http2_adaptive_window);
-
-            if let Some(t) = total_timeout {
-                builder = builder.timeout(t);
-            }
-
-            if !self.config.ahttp.http2_adaptive_window {
-                let stream_win = self
-                    .config
-                    .ahttp
-                    .http2_initial_stream_window_size
-                    .unwrap_or(if dsn_cdn_mode {
-                        49152
-                    } else {
-                        profile.h2_initial_stream_window_size
-                    });
-                builder = builder.http2_initial_stream_window_size(stream_win);
-
-                let conn_win = self
-                    .config
-                    .ahttp
-                    .http2_initial_connection_window_size
-                    .unwrap_or(if dsn_cdn_mode {
-                        49152
-                    } else {
-                        profile.h2_initial_connection_window_size
-                    });
-                builder = builder.http2_initial_connection_window_size(conn_win);
-            }
-
-            if let Some(max_frame) = self.config.ahttp.http2_max_frame_size {
-                builder = builder.http2_max_frame_size(max_frame);
-            }
-
-            let max_header = self
-                .config
-                .ahttp
-                .http2_max_header_list_size
-                .unwrap_or(profile.h2_max_header_list_size);
-            builder = builder.http2_max_header_list_size(max_header);
-
-            if let Some(ka_interval) = self.config.ahttp.http2_keep_alive_interval_secs {
-                builder = builder.http2_keep_alive_interval(Some(Duration::from_secs(ka_interval)));
-
-                if let Some(ka_timeout) = self.config.ahttp.http2_keep_alive_timeout_secs {
-                    builder = builder.http2_keep_alive_timeout(Duration::from_secs(ka_timeout));
-                }
-
-                builder = builder
-                    .http2_keep_alive_while_idle(self.config.ahttp.http2_keep_alive_while_idle);
-            }
-
-            builder
-                .build()
-                .map_err(|e| anyhow::anyhow!("Cannot build HTTP client: {}", e))
-        };
+        let client_factory = Arc::new(AhttpClientFactory {
+            ahttp_cfg: self.config.ahttp.clone(),
+            profile: profile.clone(),
+            cookie_jar,
+            target_host: target_host.clone(),
+            resolved_addr,
+            dsn_cdn_mode,
+        });
 
         let configured_pool = dsn_pool_override
             .or(self.config.ahttp.tcp_pool_size)
@@ -673,9 +735,12 @@ impl ClientTransport for AHttpTransport {
         let uplink_req_timeout = Duration::from_secs(self.config.ahttp.timeout_secs.max(1));
         let mut client_pool_vec = Vec::with_capacity(pool_size);
         for _ in 0..pool_size {
-            client_pool_vec.push(build_http_client(Some(uplink_req_timeout))?);
+            client_pool_vec.push(AhttpClientSlot::new(
+                client_factory.build(Some(uplink_req_timeout))?,
+                Some(uplink_req_timeout),
+            ));
         }
-        let primary_http_client = client_pool_vec[0].clone();
+        let primary_http_client = client_pool_vec[0].client();
         let client_pool = Arc::new(client_pool_vec);
         // Слот 0 прогревается аутентификацией (`authenticate_http_session`),
         // а дополнительные слоты пула сериализуют свой первый запрос через per-slot lock,
@@ -689,12 +754,12 @@ impl ClientTransport for AHttpTransport {
         // 2. Выделенный HTTP-клиент для Downlink GET БЕЗ ClientBuilder::timeout(),
         //    поскольку reqwest::TotalTimeoutBody прибивает долгий потоковый ответ через timeout_secs!
         //    Таймауты заголовков и каждого чанка задаются отдельно через tokio::time::timeout.
-        let downlink_client = build_http_client(None)?;
+        let downlink_slot = Arc::new(AhttpClientSlot::new(client_factory.build(None)?, None));
 
         let origin = format!("{}://{}", scheme, authority);
         let referer = format!("{}/", base_url);
 
-        let (auth_response, shared_key) = authenticate_http_session(
+        let (auth_response, shared_key) = match authenticate_http_session(
             &primary_http_client,
             &base_url,
             &origin,
@@ -704,7 +769,16 @@ impl ClientTransport for AHttpTransport {
             &self.server,
             None,
         )
-        .await?;
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                if !self.config.ahttp.close_notify_on_forced_close {
+                    client_pool[0].suppress_only();
+                }
+                return Err(e);
+            }
+        };
 
         let nonce_prefix: [u8; 4] = auth_response
             .nonce_prefix
@@ -773,6 +847,7 @@ impl ClientTransport for AHttpTransport {
             server: self.server.clone(),
             profile: profile.clone(),
             client_pool: client_pool.clone(),
+            factory: client_factory.clone(),
             base_url: base_url.clone(),
             origin: origin.clone(),
             referer: referer.clone(),
@@ -818,6 +893,7 @@ impl ClientTransport for AHttpTransport {
         let ul_pool_backoff = pool_backoff_ms.clone();
         let ul_sem = concurrency_semaphore.clone();
         let ul_client_pool = client_pool.clone();
+        let ul_factory = client_factory.clone();
         let ul_slot_warmed = slot_warmed.clone();
         let ul_profile = profile.clone();
         let ul_origin = origin.clone();
@@ -965,7 +1041,8 @@ impl ClientTransport for AHttpTransport {
                 }
 
                 let slot_idx = rr_counter % pool_size;
-                let worker_client = ul_client_pool[slot_idx].clone();
+                let ul_pool_clone = ul_client_pool.clone();
+                let ul_factory_clone = ul_factory.clone();
                 let slot_warmed_clone = ul_slot_warmed.clone();
                 rr_counter = rr_counter.wrapping_add(1);
                 let uplink_method_clone = uplink_method.clone();
@@ -1028,6 +1105,7 @@ impl ClientTransport for AHttpTransport {
                                 false,
                             );
 
+                            let worker_client = ul_pool_clone[slot_idx].client();
                             let mut req = worker_client
                                 .request(uplink_method_clone.clone(), &req_url)
                                 .header("Accept", "*/*");
@@ -1076,6 +1154,9 @@ impl ClientTransport for AHttpTransport {
                                             break;
                                         }
                                         Ok(Err(e)) => {
+                                            if !cfg_clone.close_notify_on_forced_close {
+                                                ul_pool_clone[slot_idx].suppress_and_rebuild(&ul_factory_clone);
+                                            }
                                             let e = anyhow::Error::from(e);
                                             let msg = format!("Uplink ack read error: {e:#}");
                                             if !*worker_stop_rx.borrow() {
@@ -1089,6 +1170,9 @@ impl ClientTransport for AHttpTransport {
                                             last_error = Some(msg);
                                         }
                                         Err(_) => {
+                                            if !cfg_clone.close_notify_on_forced_close {
+                                                ul_pool_clone[slot_idx].suppress_and_rebuild(&ul_factory_clone);
+                                            }
                                             let msg = format!(
                                                 "Uplink ack read timed out after {}s",
                                                 body_read_timeout.as_secs()
@@ -1134,6 +1218,9 @@ impl ClientTransport for AHttpTransport {
                                     }
                                 }
                                 Err(e) => {
+                                    if !cfg_clone.close_notify_on_forced_close {
+                                        ul_pool_clone[slot_idx].suppress_and_rebuild(&ul_factory_clone);
+                                    }
                                     let e = anyhow::Error::from(e);
                                     let msg = format!("Uplink request failed: {e:#}");
                                     if !*worker_stop_rx.borrow() {
@@ -1236,6 +1323,11 @@ impl ClientTransport for AHttpTransport {
         let dl_profile = profile;
         let dl_origin = origin;
         let dl_referer = referer;
+        let dl_slot = downlink_slot.clone();
+        let dl_factory = client_factory.clone();
+        let shutdown_client_pool = client_pool.clone();
+        let shutdown_dl_slot = downlink_slot.clone();
+        let close_notify_on_forced = self.config.ahttp.close_notify_on_forced_close;
 
         let downlink_task = tokio::spawn(async move {
             let headers_timeout = Duration::from_secs(dl_cfg.timeout_secs.max(5));
@@ -1282,7 +1374,8 @@ impl ClientTransport for AHttpTransport {
                     !use_streaming_downlink,
                 );
 
-                let mut req = downlink_client
+                let mut req = dl_slot
+                    .client()
                     .request(Method::GET, &req_url)
                     .header("Accept", "*/*");
                 if send_in_hdr {
@@ -1576,6 +1669,10 @@ impl ClientTransport for AHttpTransport {
                     break;
                 }
 
+                if (had_error || needs_reconnect) && !dl_cfg.close_notify_on_forced_close {
+                    dl_slot.suppress_and_rebuild(&dl_factory);
+                }
+
                 if (had_error || needs_reconnect)
                     && dl_state_tx.borrow().gen_id == cur_state.gen_id
                 {
@@ -1625,6 +1722,12 @@ impl ClientTransport for AHttpTransport {
         info!("[AHTTP] Transport session initialized.");
 
         let shutdown_hook: super::ShutdownHook = Box::pin(async move {
+            if !close_notify_on_forced {
+                for slot in shutdown_client_pool.iter() {
+                    slot.suppress_only();
+                }
+                shutdown_dl_slot.suppress_only();
+            }
             let _ = global_stop_tx.send(true);
             concurrency_sem_shutdown.close();
             uplink_abort.abort();

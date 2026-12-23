@@ -578,7 +578,10 @@ impl ConnectorService {
                     let io = tokio_boring::connect(tls.configure(host, port)?, host, conn).await?;
                     let io = TokioIo::new(io);
                     return Ok(Conn {
-                        inner: self.verbose.wrap(BoringTlsConn { inner: io }),
+                        inner: self.verbose.wrap(BoringTlsConn {
+                            inner: io,
+                            suppress_close_notify: tls.suppress_close_notify.clone(),
+                        }),
                         is_proxy: false,
                         tls_info: self.tls_info,
                     });
@@ -677,7 +680,10 @@ impl ConnectorService {
                         io.inner().inner().set_nodelay(false)?;
                     }
                     Ok(Conn {
-                        inner: self.verbose.wrap(BoringTlsConn { inner: stream }),
+                        inner: self.verbose.wrap(BoringTlsConn {
+                            inner: stream,
+                            suppress_close_notify: tls.suppress_close_notify.clone(),
+                        }),
                         is_proxy,
                         tls_info: self.tls_info,
                     })
@@ -762,7 +768,10 @@ impl ConnectorService {
 
                 if let crate::boring_connector::MaybeHttpsStream::Https(stream) = io {
                     Ok(Conn {
-                        inner: self.verbose.wrap(BoringTlsConn { inner: stream }),
+                        inner: self.verbose.wrap(BoringTlsConn {
+                            inner: stream,
+                            suppress_close_notify: tls.suppress_close_notify.clone(),
+                        }),
                         is_proxy,
                         tls_info: self.tls_info,
                     })
@@ -877,6 +886,7 @@ impl ConnectorService {
                     return Ok(Conn {
                         inner: self.verbose.wrap(BoringTlsConn {
                             inner: TokioIo::new(io),
+                            suppress_close_notify: tls.suppress_close_notify.clone(),
                         }),
                         is_proxy: false,
                         tls_info: self.tls_info,
@@ -1590,6 +1600,7 @@ mod boring_tls_conn {
     pin_project! {
         pub(super) struct BoringTlsConn<T> {
             #[pin] pub(super) inner: TokioIo<TlsStream<T>>,
+            pub(super) suppress_close_notify: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         }
     }
 
@@ -1767,6 +1778,13 @@ mod boring_tls_conn {
             cx: &mut Context,
         ) -> Poll<Result<(), tokio::io::Error>> {
             let this = self.project();
+            if this
+                .suppress_close_notify
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                return Poll::Ready(Ok(()));
+            }
             Write::poll_shutdown(this.inner, cx)
         }
     }
