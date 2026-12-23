@@ -164,3 +164,14 @@ sudo tcpdump -ni any "udp and (net 89.169.16.0/20 or net 213.189.204.0/24 or por
 3. **Медиа-поток (RTP over SRTP):**
    * **Video Track:** Пакеты Payload Type `100` (или `96`, VP8) с тактовой частотой 90 кГц, строго монотонным приростом Sequence Number (+1), реальным 90 кГц wall-clock Timestamp и фоновым keepalive при простое.
    * **Audio Keepalive:** Пакеты Payload Type `111` (Opus silence `0xf8, 0xff, 0xfe`) размером ~70–90 байт с интервалом 20 мс (48 кГц).
+
+
+---
+
+## Обновление @4812c43: DTLS-сертификат Chrome, подавление RTCP в `ws` и джиттер `video_keepalive`
+
+1. **Самоподписанный DTLS-сертификат видеоканала (`[wrtc]` `dtls_cert_key_type`, `dtls_cert_common_name`, `dtls_cert_lifetime_days`):**
+   * В `WrtcPeer::create` (`anet-common/src/wrtc/peer.rs`) видеосоединение к JVB больше не использует маркерный дефолт `rcgen`: по умолчанию генерируется ключ **ECDSA P-256** с `CN = "WebRTC"`, сроком `now - 1d .. now + 30d` в `UTCTime` и без расширения SAN (при необходимости переключения на `P-384` или `Ed25519` задаётся через `dtls_cert_key_type`).
+2. **Устранение периодичности RTCP и `video_keepalive_interval_ms`:**
+   * `JitteredRtcpReportInterceptor` добавляет RFC 3550 разброс интервалов RTCP SR/RR (`rtcp_report_jitter_percent = 50%` по умолчанию), а в режиме `WrtcMode::Ws` при `rtcp_in_ws_mode = false` RTCP-репорты полностью отключаются.
+   * Фоновый таймер keepalive VP8-кадров (`video_keepalive_interval_ms`) переведён на `sleep_until` со случайным сдвигом `video_keepalive_jitter_percent = 25` (`±25%`), убирая строго детерминированную сетку интервалов на проводе.

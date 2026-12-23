@@ -290,6 +290,8 @@ reassembly_gap_timeout_ms = 150
 write_timeout_ms = 10000
 close_timeout_ms = 2000
 handshake_timeout_secs = 15
+h2_decoy_timeout_secs = 5
+close_notify_on_forced_close = false
 
 # Устаревшие поля клиентского WS Ping (сохранены для обратной совместимости конфига;
 # клиент больше не инициирует WS Ping — keepalive ведёт сервер, клиент отвечает Pong)
@@ -375,3 +377,16 @@ resume_allow_fresh_fallback = true
 3. **Стаггеринг старта пула и общий TLS 1.3 `SessionCache`:**
    * Слоты `1..N` запускаются с разбросом `90..220 мс * slot_idx`, подхватывая TLS 1.3 PSK-тикет от слота `0` без синхронного SYN-шторма.
    * Базовый `WS_REASSEMBLY_GAP_TIMEOUT_MS` поднят с `60` до `150 мс`.
+
+
+---
+
+## Обновление @4812c43: Таймаут H2 decoy и закрытие TLS без `close_notify` при сбросе
+
+1. **Конфигурируемый таймаут decoy-запроса H2 (`[websocket].h2_decoy_timeout_secs`):**
+   * Таймаут фонового HTTP/2 decoy `GET /` в `try_open_h2_ws_socket` вынесен в `[websocket].h2_decoy_timeout_secs` (по умолчанию **`5`** с) с переприменением `AbortableTlsStream` к транспортному уровню.
+2. **Тихое закрытие сокета при принудительном обрыве (`[websocket].close_notify_on_forced_close = false`):**
+   * В `anet-common/src/boring_tls.rs` добавлена обёртка `AbortableTlsStream<S>` с `Arc<AtomicBool>`, подключаемая в `ManagedWsSocket` (`anet-client-core/src/transport/websocket.rs`) как для HTTP/2 Extended CONNECT (`wss://`), так и для HTTP/1.1 Upgrade.
+   * При сбоях рукопожатия, auth/bind-ошибках, `GenCancelled` и принудительном `Disconnected` `close_ws_with_timeout` не вызывается и `poll_shutdown` не шлёт TLS `close_notify` (`close_notify_on_forced_close = false` по умолчанию). При штатной ротации `Rotated` или `TunnelClosed` выполняется чистое закрытие WebSocket и TLS.
+3. **Заголовки `Pragma` и `Priority`:**
+   * В отличие от обычных Fetch/REST-запросов (`apply_to_reqwest`), в HTTP/1.1 WebSocket Upgrade для `Chrome` заголовок `Pragma: no-cache` сохранён в соответствии с `ws_headers_order`.

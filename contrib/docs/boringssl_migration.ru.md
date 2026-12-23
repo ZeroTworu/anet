@@ -235,6 +235,8 @@ openssl s_client -connect example.com:443 -servername example.com </dev/null 2>/
 * `headers` — упорядоченный список дополнительных HTTP-заголовков в формате `"Header-Name: value"` (применяется к HTTP/HTTPS запросам в указанном порядке).
 * `ws_headers_order` — порядок заголовков HTTP/1.1 WebSocket Upgrade.
 * `h2_initial_stream_window_size`, `h2_initial_connection_window_size`, `h2_max_header_list_size` — синхронизированные с браузером параметры кадра HTTP/2 `SETTINGS`.
+* `send_pragma_no_cache` — отправлять ли устаревший `Pragma: no-cache` в `apply_to_reqwest` (по умолчанию `false`).
+* `priority_header` — профильное значение заголовка RFC 9218 `Priority` (`"u=1, i"` для `Chrome` и `Firefox`, отключён/`"none"` для `Safari`).
 
 ### 5.2. Синхронизация HTTP/2 `SETTINGS` и порядка заголовков WebSocket Upgrade
 * **`AHTTP` (`anet-client-core/src/transport/ahttp.rs`):** если в `[ahttp]` не заданы ручные переопределения окон, транспорт автоматически берёт `h2_initial_stream_window_size`, `h2_initial_connection_window_size` и `h2_max_header_list_size` из активного профиля браузера (`Chrome`: `6 MiB / 15 MiB / 256 KiB`; `Firefox`: `131072 / 12 MiB / 65536`; `Safari`: `4 MiB / 10 MiB / 65536`).
@@ -311,3 +313,18 @@ tshark -r anet_client_hello.pcap -Y "tls.handshake.type == 1" \
 2. **Очистка устаревших алгоритмов в профилях браузеров (код + `.toml`):**
    * `Safari`: удалены legacy 3DES-шифры (`*DES-CBC3-SHA`).
    * `Firefox`: удалены устаревшие SHA-1 сигнатуры (`ecdsa_sha1:rsa_pkcs1_sha1`).
+
+
+---
+
+## Обновление @4812c43: `AbortableTlsStream`, `turns_proxy` TLS, DTLS X.509 и профиль заголовков
+
+1. **Управляемое подавление `close_notify` в `tokio-boring` и `patches/reqwest-boring`:**
+   * В `anet-common/src/boring_tls.rs` добавлен `AbortableTlsStream<S>` (управляет `poll_shutdown` по `Arc<AtomicBool>`), используемый в `websocket.rs` при принудительном сбросе/таймауте (`[websocket].close_notify_on_forced_close = false`).
+   * В `patches/reqwest-boring` добавлен `ClientBuilder::tls_suppress_close_notify_flag(Arc<AtomicBool>)` и обёртка в `BoringTlsConn<T>::poll_shutdown`, применяемая в `AhttpClientFactory`/`AhttpClientSlot` (`[ahttp].close_notify_on_forced_close = false`). Глобальный `SSL_CTX_set_quiet_shutdown` намеренно не используется.
+2. **TURNS-прокси (`ALPN_KIND_STUN_TURN` и проброс `TlsClientConfig`):**
+   * В `anet-common/src/boring_tls.rs` добавлены `ALPN_KIND_STUN_TURN = 3` (`"stun.turn"`, RFC 7443), `build_turns_ssl_connector_with_config` и `connect_turns_tls_with_config`; `spawn_turns_udp_proxy` принимает пользовательский `TlsClientConfig` из `[stealth]` и флаг `[wrtc].turns_alpn` (по умолчанию `false`).
+3. **Генерация DTLS-сертификатов WebRTC через BoringSSL:**
+   * В `anet-common/src/wrtc/peer.rs` (`build_webrtc_dtls_certificate`) самоподписанные X.509 сертификаты для DTLS 1.2 формируются средствами `boring::x509::X509Builder` (`CN="WebRTC"`, `UTCTime`, без SAN, 63-битный случайный serial) с выбором алгоритма ключа через `[wrtc].dtls_cert_key_type`.
+4. **Таймаут `reqwest` и заголовки Fetch/H2:**
+   * Базовый `connect_timeout` в `BrowserProfile::build_reqwest_builder` поднят с `5` до `15` с (`probe_nodes` и `wrtc` сохраняют свои короткие значения), в `[[browser_profiles]]` вынесены `send_pragma_no_cache` и `priority_header`.

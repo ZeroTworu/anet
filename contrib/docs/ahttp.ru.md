@@ -325,7 +325,11 @@ http2_max_header_list_size = 65536
 http2_keep_alive_interval_secs = 20
 # http2_keep_alive_interval_secs = 15 # для CDN / Cloudflare
 http2_keep_alive_timeout_secs = 10
-http2_keep_alive_while_idle = true
+http2_keep_alive_while_idle = false
+
+# --- Таймаут TCP+TLS рукопожатия и подавление close_notify при сбросе (@4812c43) ---
+connect_timeout_secs = 30
+close_notify_on_forced_close = false
 
 pool_max_idle_per_host = 16
 # pool_max_idle_per_host = 8 # для CDN / Cloudflare
@@ -460,3 +464,18 @@ heavy_uplink_threshold_bytes = 8192
 3. **Согласование дефолтов `[ahttp]` в шаблонах `.toml` с `[[browser_profiles]]`:**
    * В `contrib/config/client.toml` и `contrib/client_template.toml` выставлены `http2_adaptive_window = false`, `tcp_pool_size = 1`, `concurrency = 8`, `pool_max_idle_per_host = 2`, `micro_coalesce_us = 2500`, `micro_coalesce_min_bytes = 0`, а `http2_max_frame_size` и `http2_max_header_list_size` оставлены закомментированными, чтобы применялись нативные браузерные HTTP/2 окна и лимиты из `[[browser_profiles]]`.
    * Для выравнивания размеров зашифрованных тел (как Uplink, так и Downlink в `anet-server/src/servers/http_stream.rs`) достаточно включить `[stealth].padding_step = "0..96"` на клиенте и сервере.
+
+
+---
+
+## Обновление @4812c43: Выживаемость handshake под ТСПУ, отказ от idle `H2 PING` и тихий сброс сокетов
+
+1. **Увеличенные таймауты TCP + TLS handshake под ТСПУ-дросселированием:**
+   * В `anet-common/src/http_help.rs` (`BrowserProfile::build_reqwest_builder`) базовый `connect_timeout` увеличен с `5` до `15` секунд (при сохранении коротких таймаутов в `probe_nodes` и `wrtc`).
+   * В `[ahttp]` добавлена настройка `connect_timeout_secs` (по умолчанию **`30`** секунд — на уровне таймаутов современных браузеров для задушенных маршрутов и PQC `ClientHello`).
+2. **Устранение детерминированного 20-секундного H2 `PING` в простое:**
+   * Значение `[ahttp].http2_keep_alive_while_idle` по умолчанию изменено с `true` на **`false`** (в структуре `AhttpConfig` и в `client.toml` / `contrib/client_template.toml`), чтобы простаивающие HTTP/2-соединения не генерировали ровный период `PING` каждые 20 с.
+3. **Принудительный разрыв без аномального `close_notify` (`[ahttp].close_notify_on_forced_close = false`):**
+   * Через `patches/reqwest-boring` (`tls_suppress_close_notify_flag`) и `AhttpClientSlot` в `anet-client-core/src/transport/ahttp.rs` при сетевой ошибке, таймауте или принудительном реконнекте флаг подавления устанавливается в `true`, и слот закрывается без отправки TLS `close_notify` в сломанный канал (при этом поведение по умолчанию на живом HTTP/1.1 не ломается).
+4. **Согласование заголовков `Pragma` и `Priority` с профилями `[[browser_profiles]]`:**
+   * Из `BrowserProfile::apply_to_reqwest` убран безусловный `Pragma: no-cache` (управляется через `send_pragma_no_cache`, по умолчанию `false`), а заголовок RFC 9218 `Priority` (`priority_header`) выставляется профильно (`"u=1, i"` для `Chrome` и `Firefox`, и отсутствует для `Safari`).

@@ -304,6 +304,19 @@ peer_close_timeout_secs = 3
 tunnel_ping_interval_secs = 10          # 15 (прямой) | 10 (CF WARP)
 tunnel_ping_timeout_secs = 60           # 45 (прямой) | 60 (CF WARP)
 server_idle_room_rotation_secs = 1800
+
+# --- DTLS-сертификат, RTCP и джиттер сервисных таймеров (@4812c43) ---
+dtls_cert_key_type = "ecdsa_p256"     # "ecdsa_p256" (Chrome) | "ecdsa_p384" | "ed25519" | "default"
+dtls_cert_common_name = "WebRTC"      # CN сертификата DTLS (без DNS SAN, UTCTime RFC 5280)
+dtls_cert_lifetime_days = 30          # Срок действия сертификата в днях (now - 1d .. now + N)
+rtcp_in_ws_mode = false               # Включать ли RTCP SR/RR в режиме ws (false убирает 1.000s бёрст)
+rtcp_report_jitter_percent = 50       # RFC 3550 джиттер интервалов RTCP SR/RR (0..=50%)
+colibri_ws_ping_interval_secs = 10    # Интервал keepalive Ping в Colibri-WS (сек)
+ws_ping_jitter_percent = 25           # Случайный джиттер таймеров Ping Colibri-WS и XMPP-WS (0..=50%)
+video_keepalive_jitter_percent = 25   # Случайный джиттер video_keepalive_interval_ms (0..=50%)
+idle_room_rotation_jitter_percent = 30 # Случайный джиттер server_idle_room_rotation_secs (0..=50%)
+turns_alpn = false                    # ALPN "stun.turn" (RFC 7443) в turns_proxy (false — без ALPN под браузер)
+turns_lazy_proxy = true               # Ленивый запуск TurnsProxyHandle только при активации TURNS-эшелона
 ```
 
 ---
@@ -421,12 +434,18 @@ sudo ./contrib/scripts/setup_warp_ktalk.sh --check  # автодетект ре�
 
 ---
 
-## 10. Рекомендации по дальнейшему повышению эксплуатационной надёжности
+## 10. Маскировка DTLS, TURNS и сервисных таймеров (`@4812c43`)
 
-1. **Доработка `turns_proxy.rs` (передача `[stealth]` и опциональный `ALPN: stun.turn`):**
-   * *Уже сделано:* отказ от `ALPN: http/1.1` — `turns_proxy.rs` использует `connect_raw_tls` (`ALPN_KIND_RAW`, без HTTP ALPN).
-   * *Осталось:* передавать в `spawn_turns_udp_proxy` пользовательский `TlsClientConfig` из секции `[stealth]` (сейчас берётся глобальный `get_default_tls_config()`) и при необходимости поддержать `ALPN: stun.turn` по RFC 7443.
-2. **Ленивая инициализация `spawn_turns_udp_proxy`:**
-   * Запускать локальный мост `TurnsProxyHandle` только в том случае, если прямой UDP-эшелон (`Tier 0: STUN`) недоступен или явно выбран режим `p2p_direct`.
-3. **Добавление случайного фазового сдвига (джиттера) к сервисным таймерам:**
-   * Варьировать интервал профилактической ротации пустой комнаты `server_idle_room_rotation_secs` в пределах $\pm 30\%$, а интервалы фоновых пингов `Colibri-WS`, `XMPP-WS` и тестовых кадров `video_keepalive_interval_ms` — в пределах $\pm 25\%$, исключая строго периодические сетевые паттерны при длительном дежурстве сервера в комнате.
+Все пункты перенесены в конфигурируемую реализацию в `[wrtc]` (`anet-common/src/config.rs`, `peer.rs`, `xmpp.rs`, `turns_proxy.rs`, `boring_tls.rs`, `anet-server/src/servers/wrtc.rs`):
+
+1. **Chrome-совместимый DTLS-сертификат WebRTC (`dtls_cert_key_type`, `dtls_cert_common_name`, `dtls_cert_lifetime_days`):**
+   * Вместо дефолтного `rcgen` (`CN="rcgen self signed cert"`, `1975..4096`, случайный DNS SAN) `WrtcPeer::create` и `create_p2p_channel` явно формируют X.509 через `boring::x509::X509Builder` (`CN="WebRTC"`, срок `now - 1d .. now + 30d` строго в `UTCTime`, без SAN, 63-битный случайный serial) и ключ `ecdsa_p256` (также доступны `ecdsa_p384`, `ed25519` и `default`).
+2. **Проброс `[stealth]` TLS-конфига в `turns_proxy.rs`, опциональный `ALPN: stun.turn` и ленивый запуск:**
+   * `create_p2p_channel` и `WrtcPeer::create` передают в `spawn_turns_udp_proxy` профиль `[stealth]` (`TlsClientConfig`) через `connect_turns_tls_with_config`, поддерживая как чистый TLS без ALPN (`turns_alpn = false`), так и RFC 7443 `ALPN: stun.turn` (`turns_alpn = true`).
+   * При `turns_lazy_proxy = true` (по умолчанию) локальные прокси `TurnsProxyHandle` не открываются заранее для всех `turns:`/`stuns:` при `allow_turn = true`, а материализуются (`DeferredTurnsProxySpec`) только при реальном переходе к эшелону ICE с TURNS.
+3. **Подавление RTCP-бёрста в `WrtcMode::Ws` и RFC 3550 джиттер (`rtcp_in_ws_mode`, `rtcp_report_jitter_percent`):**
+   * При `WrtcMode::Ws` и `rtcp_in_ws_mode = false` (по умолчанию) `effective_bwe_mode` принудительно переводится в `Off` — исключается 1.000s SRTCP-всплеск по всем аудио/видео SSRC. Там, где RTCP активен (`media_video` или `rtcp_in_ws_mode = true`), `JitteredRtcpReportInterceptor` добавляет случайный джиттер `rtcp_report_jitter_percent = 50%` (`[0.5*T, 1.5*T]`).
+4. **Джиттер сервисных таймеров WRTC:**
+   * `colibri_ws_ping_interval_secs = 10` и `xmpp` keepalive Ping используют `ws_ping_jitter_percent = 25` (`±25%` через `tokio::time::sleep_until`);
+   * `video_keepalive_interval_ms` использует `video_keepalive_jitter_percent = 25` (`±25%`);
+   * серверная профилактическая ротация пустой комнаты `server_idle_room_rotation_secs` использует `idle_room_rotation_jitter_percent = 30` (`±30%`).

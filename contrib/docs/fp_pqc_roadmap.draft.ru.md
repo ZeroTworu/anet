@@ -92,9 +92,9 @@
 ## 3. План реализации (разбивка по атомарным задачам)
 
 ### Этап A — P0 Hardening WebRTC DTLS (быстрый, без смены зависимостей)
-- [ ] Генерация Chrome-совместимого `RTCCertificate` (`CN = "WebRTC"`, `now - 1d .. now + 30d` UTCTime, без SAN, 64-bit random serial) в `WrtcPeer` и `P2pSession`.
+- [x] Генерация Chrome-совместимого `RTCCertificate` (`CN = "WebRTC"`, `now - 1d .. now + lifetime_days` UTCTime, без SAN, 63-bit random positive serial; настройки `[wrtc]` `dtls_cert_key_type`, `dtls_cert_common_name`, `dtls_cert_lifetime_days`) в `WrtcPeer` и `create_p2p_channel` (`@4812c43`).
 - [ ] Локальный `patches/rtc-dtls` в `[patch.crates-io]`: убрать принудительный `SNI = "localhost"` при `insecure_skip_verify == true`.
-- [ ] Убрать фиксированный 1.000s 23-пакетный SRTCP-бёрст в `WrtcMode::Ws` (и добавить RFC 3550 jitter там, где RTCP нужен).
+- [x] Убрать фиксированный 1.000s 23-пакетный SRTCP-бёрст в `WrtcMode::Ws` (`[wrtc].rtcp_in_ws_mode = false`) и добавить RFC 3550 джиттер там, где RTCP включён (`[wrtc].rtcp_report_jitter_percent = 50`) (`@4812c43`).
 
 ### Этап B — Обновление браузерных FP на текущем `boring` (Chrome 159 / Firefox 162 / Safari 27.2)
 - [ ] Снять/сверить эталонные параметры `ClientHello` (JA3/JA4), `cipher_list`, `curves`, `sigalgs`, расширения и HTTP/2 `SETTINGS` по живым дампам актуальных релизов (`tshark` против Chrome 159 / Firefox 162 / Safari 27.2).
