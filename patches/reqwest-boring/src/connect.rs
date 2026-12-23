@@ -671,6 +671,7 @@ impl ConnectorService {
                     http.set_nodelay(true);
                 }
 
+                let suppress_close_notify = tls.suppress_close_notify.clone();
                 let mut http = crate::boring_connector::HttpsConnector::from((http, tls));
                 let io = http.call(dst).await?;
 
@@ -682,7 +683,7 @@ impl ConnectorService {
                     Ok(Conn {
                         inner: self.verbose.wrap(BoringTlsConn {
                             inner: stream,
-                            suppress_close_notify: tls.suppress_close_notify.clone(),
+                            suppress_close_notify,
                         }),
                         is_proxy,
                         tls_info: self.tls_info,
@@ -763,6 +764,7 @@ impl ConnectorService {
             }
             #[cfg(feature = "__rustls")]
             Inner::BoringTls { tls, .. } => {
+                let suppress_close_notify = tls.suppress_close_notify.clone();
                 let mut http = crate::boring_connector::HttpsConnector::from((svc, tls));
                 let io = http.call(dst).await?;
 
@@ -770,7 +772,7 @@ impl ConnectorService {
                     Ok(Conn {
                         inner: self.verbose.wrap(BoringTlsConn {
                             inner: stream,
-                            suppress_close_notify: tls.suppress_close_notify.clone(),
+                            suppress_close_notify,
                         }),
                         is_proxy,
                         tls_info: self.tls_info,
