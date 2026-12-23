@@ -313,7 +313,6 @@ pub type AnetTlsStream<S> = tokio_boring::SslStream<TlsHelloFragStream<S>>;
 
 /// Обёртка над `AnetTlsStream<S>`, позволяющая пропускать отправку TLS `close_notify`
 /// при принудительном сбросе/таймауте/реконнекте соединения (без глобального `SSL_CTX_set_quiet_shutdown`).
-#[derive(Debug)]
 pub struct AbortableTlsStream<S> {
     inner: AnetTlsStream<S>,
     suppress_close_notify: Arc<AtomicBool>,
@@ -341,6 +340,14 @@ impl<S> AbortableTlsStream<S> {
 
     pub fn get_mut(&mut self) -> &mut AnetTlsStream<S> {
         &mut self.inner
+    }
+}
+
+impl<S> std::fmt::Debug for AbortableTlsStream<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AbortableTlsStream")
+            .field("suppress_close_notify", &self.suppress_close_notify)
+            .finish_non_exhaustive()
     }
 }
 
