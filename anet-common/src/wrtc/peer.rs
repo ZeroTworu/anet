@@ -4593,15 +4593,16 @@ mod tests {
         let parsed_p384 =
             X509::from_der(cert_p384.dtls_certificate.certificate[0].as_ref()).unwrap();
         assert_eq!(
-            parsed_p384
-                .subject_name()
-                .entries_by_nid(Nid::COMMONNAME)
-                .next()
-                .unwrap()
-                .data()
-                .as_utf8()
-                .unwrap()
-                .as_ref(),
+            AsRef::<str>::as_ref(
+                &parsed_p384
+                    .subject_name()
+                    .entries_by_nid(Nid::COMMONNAME)
+                    .next()
+                    .unwrap()
+                    .data()
+                    .as_utf8()
+                    .unwrap()
+            ),
             "CustomCN"
         );
 

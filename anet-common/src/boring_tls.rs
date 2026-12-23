@@ -2460,14 +2460,14 @@ mod tests {
             "turn.example.com",
         )
         .await;
-        assert!(ch_no_alpn.alpn.is_empty(), "TURNS without stun_turn_alpn must omit ALPN");
+        assert!(ch_no_alpn.alpn_protocols.is_empty(), "TURNS without stun_turn_alpn must omit ALPN");
 
         let ch_with_alpn = capture_client_hello(
             build_turns_ssl_connector_with_config(&cfg, true).unwrap(),
             "turn.example.com",
         )
         .await;
-        assert_eq!(ch_with_alpn.alpn, vec!["stun.turn".to_string()]);
+        assert_eq!(ch_with_alpn.alpn_protocols, vec!["stun.turn".to_string()]);
 
         let (cert, key, _pem) = generate_test_cert("abort.example.com");
         let mut acceptor_b = SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
