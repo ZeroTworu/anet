@@ -511,11 +511,72 @@ pub struct VideoDiagCounters {
     pub drop_chan_full: AtomicU64,
     pub video_tx_frames: AtomicU64,
     pub video_tx_errors: AtomicU64,
+    pub video_tx_closed: AtomicBool,
     pub last_tx_err_log_ms: AtomicU64,
     pub last_raw_video_rx_ms: AtomicU64,
     pub last_video_rx_ssrc: AtomicU32,
     pub audio_rtp_rx: AtomicU64,
     pub last_audio_rx_ms: AtomicU64,
+}
+
+/// Классифицирует ошибку `track.write_rtp(...)`: возвращает `(is_channel_closed, compact_msg)`.
+/// Для `SendError(SenderRtp(..., Packet { ... }))` отрезает полный `Debug`-дамп RTP-пакета.
+fn classify_write_rtp_error(err: &str) -> (bool, String) {
+    if err.contains("SendError(") || err.contains("channel closed") {
+        let head = err
+            .split(", Packet")
+            .next()
+            .unwrap_or(err)
+            .chars()
+            .take(96)
+            .collect::<String>();
+        let open = head.chars().filter(|&c| c == '(').count();
+        let close = head.chars().filter(|&c| c == ')').count();
+        let mut compact = head;
+        for _ in 0..open.saturating_sub(close) {
+            compact.push(')');
+        }
+        (true, compact)
+    } else {
+        (false, err.chars().take(160).collect())
+    }
+}
+
+/// Rate-limit (раз в 5 с) для временных ошибок `write_rtp`.
+fn should_log_video_tx_err(diag: &VideoDiagCounters, now_ms: u64) -> bool {
+    let prev = diag.last_tx_err_log_ms.load(Ordering::Relaxed);
+    now_ms.saturating_sub(prev) >= 5_000
+        && diag
+            .last_tx_err_log_ms
+            .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+}
+
+/// Фиксирует смерть канала `SenderRtp` ровно один раз: гасит `is_connected`,
+/// записывает `disconnected_at_ms` и, если нет активного Colibri-WS, переводит пир в `is_failed`.
+/// Возвращает `true`, если именно этот вызов перевёл `video_tx_closed` из `false` в `true`.
+#[allow(clippy::too_many_arguments)]
+fn mark_video_tx_closed(
+    diag: &VideoDiagCounters,
+    is_connected: &AtomicBool,
+    disconnected_at_ms: &AtomicU64,
+    has_ws: &AtomicBool,
+    is_failed: &AtomicBool,
+    failed_notify: &Notify,
+    ws_only_no_sctp: bool,
+    now_ms: u64,
+) -> bool {
+    if diag.video_tx_closed.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    is_connected.store(false, Ordering::SeqCst);
+    let _ = disconnected_at_ms.compare_exchange(0, now_ms.max(1), Ordering::SeqCst, Ordering::SeqCst);
+    if !has_ws.load(Ordering::SeqCst) && !ws_only_no_sctp {
+        is_failed.store(true, Ordering::SeqCst);
+        failed_notify.notify_waiters();
+        failed_notify.notify_one();
+    }
+    true
 }
 
 pub struct JvbControlState {
@@ -3708,6 +3769,10 @@ impl WrtcPeer {
                         let v_ssrc = local_video_ssrc;
                         let is_connected_v = Arc::clone(&is_connected);
                         let is_failed_v = Arc::clone(&is_failed);
+                        let has_ws_v = Arc::clone(&has_ws);
+                        let disconnected_at_v = Arc::clone(&disconnected_at_ms);
+                        let failed_notify_v = Arc::clone(&failed_notify);
+                        let ws_only_no_sctp_v = ws_only_no_sctp;
                         let video_keepalive_ms = wrtc_cfg.video_keepalive_interval_ms.max(100);
                         let video_keepalive_jitter = wrtc_cfg.video_keepalive_jitter_percent;
                         let video_idle_suppress_ms = (video_keepalive_ms * 4) / 5;
@@ -3734,7 +3799,9 @@ impl WrtcPeer {
                                 sleep_until(next_ka_at).await;
                                 next_ka_at = TokioInstant::now()
                                     + jittered_duration(ka_base, video_keepalive_jitter);
-                                if is_failed_v.load(Ordering::SeqCst) {
+                                if is_failed_v.load(Ordering::SeqCst)
+                                    || video_diag_ka.video_tx_closed.load(Ordering::Acquire)
+                                {
                                     break;
                                 }
                                 let elapsed_ms = start_instant_c.elapsed().as_millis() as u64;
@@ -3798,20 +3865,33 @@ impl WrtcPeer {
                                     video_track_keepalive.write_rtp(rtp_packet),
                                 )
                                 .await;
-                                if let Err(e) = match write_res {
-                                    Ok(inner) => inner.map_err(|err| anyhow!("{err}")),
-                                    Err(_) => Err(anyhow!("keepalive write_rtp timed out after 250ms")),
+                                if let Err(raw_err) = match write_res {
+                                    Ok(inner) => inner.map_err(|err| err.to_string()),
+                                    Err(_) => Err("keepalive write_rtp timed out after 250ms".to_string()),
                                 } {
                                     video_diag_ka.video_tx_errors.fetch_add(1, Ordering::Relaxed);
                                     let now_ms = start_instant_c.elapsed().as_millis() as u64;
-                                    let prev = video_diag_ka.last_tx_err_log_ms.load(Ordering::Relaxed);
-                                    if now_ms.saturating_sub(prev) >= 5_000
-                                        && video_diag_ka
-                                            .last_tx_err_log_ms
-                                            .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
-                                            .is_ok()
-                                    {
-                                        warn!("[WRTC Media] VP8 video keepalive write_rtp error: {e}");
+                                    let (is_closed, short_err) = classify_write_rtp_error(&raw_err);
+                                    if is_closed {
+                                        if mark_video_tx_closed(
+                                            &video_diag_ka,
+                                            &is_connected_v,
+                                            &disconnected_at_v,
+                                            &has_ws_v,
+                                            &is_failed_v,
+                                            &failed_notify_v,
+                                            ws_only_no_sctp_v,
+                                            now_ms,
+                                        ) {
+                                            warn!(
+                                                "[WRTC Media] VP8 keepalive fatal sender channel error: {short_err} (elapsed={now_ms}ms, has_ws={})",
+                                                has_ws_v.load(Ordering::SeqCst)
+                                            );
+                                        }
+                                        break;
+                                    }
+                                    if should_log_video_tx_err(&video_diag_ka, now_ms) {
+                                        warn!("[WRTC Media] VP8 video keepalive write_rtp error: {short_err}");
                                     }
                                 }
                             }
@@ -3940,6 +4020,7 @@ impl WrtcPeer {
         }
         let video_media_alive = matches!(self.mode, WrtcMode::MediaVideo | WrtcMode::Auto)
             && self.video_track.is_some()
+            && !self.video_diag.video_tx_closed.load(Ordering::Acquire)
             && self.is_connected.load(Ordering::SeqCst);
         let sctp_dc_alive =
             self.dc_is_open.load(Ordering::SeqCst) && self.is_connected.load(Ordering::SeqCst);
@@ -4165,6 +4246,11 @@ impl WrtcPeer {
         self.video_diag.video_tx_errors.load(Ordering::Relaxed)
     }
 
+    /// Возвращает `true`, если внутренний канал `SenderRtp` закрылся (`SendError` от `write_rtp`).
+    pub fn is_video_tx_closed(&self) -> bool {
+        self.video_diag.video_tx_closed.load(Ordering::Acquire)
+    }
+
     pub fn mark_video_rx_verified(&self) {
         let now_ms = (self.start_instant.elapsed().as_millis() as u64).max(1);
         let prev = self.last_video_rx_ms.swap(now_ms, Ordering::Relaxed);
@@ -4280,6 +4366,9 @@ impl WrtcPeer {
         let Some(ref track) = self.video_track else {
             bail!("Video track not initialized");
         };
+        if self.video_diag.video_tx_closed.load(Ordering::Acquire) {
+            bail!("VP8 sender channel closed");
+        }
         if payload.len() < VP8_ASTP_PREFIX_LEN {
             bail!("Preallocated VP8 buffer is shorter than VP8_ASTP_PREFIX_LEN");
         }
@@ -4297,6 +4386,9 @@ impl WrtcPeer {
         // чтобы при параллельной отправке кадры гарантированно попадали в сокет и JVB
         // строго в порядке возрастания seq и реального 90 кГц RTP timestamp.
         let mut last_ts_guard = self.video_write_lock.lock().await;
+        if self.video_diag.video_tx_closed.load(Ordering::Acquire) {
+            bail!("VP8 sender channel closed");
+        }
 
         let frame_num = self.video_ts.fetch_add(1, Ordering::Relaxed);
         let seq = (frame_num & 0xFFFF) as u16;
@@ -4356,22 +4448,38 @@ impl WrtcPeer {
         };
 
         let write_res = timeout(Duration::from_millis(250), track.write_rtp(rtp_packet)).await;
-        if let Err(e) = match write_res {
-            Ok(inner) => inner.map_err(|err| anyhow!("{err}")),
-            Err(_) => Err(anyhow!("write_rtp timed out after 250ms")),
+        if let Err(raw_err) = match write_res {
+            Ok(inner) => inner.map_err(|err| err.to_string()),
+            Err(_) => Err("write_rtp timed out after 250ms".to_string()),
         } {
             self.video_diag.video_tx_errors.fetch_add(1, Ordering::Relaxed);
-            let prev = self.video_diag.last_tx_err_log_ms.load(Ordering::Relaxed);
-            if elapsed_ms.saturating_sub(prev) >= 5_000
-                && self
-                    .video_diag
-                    .last_tx_err_log_ms
-                    .compare_exchange(prev, elapsed_ms, Ordering::Relaxed, Ordering::Relaxed)
-                    .is_ok()
-            {
-                warn!("[WRTC Media Video OUT] VP8 write_rtp error: {e}");
+            let (is_closed, short_err) = classify_write_rtp_error(&raw_err);
+            if is_closed {
+                let ws_only_no_sctp =
+                    matches!(self.mode, WrtcMode::Ws) && !self.ws_fallback_to_sctp;
+                if mark_video_tx_closed(
+                    &self.video_diag,
+                    &self.is_connected,
+                    &self.disconnected_at_ms,
+                    &self.has_ws,
+                    &self.is_failed,
+                    &self.failed_notify,
+                    ws_only_no_sctp,
+                    elapsed_ms,
+                ) {
+                    warn!(
+                        "[WRTC Media Video OUT] Fatal sender channel error: {short_err} (elapsed={elapsed_ms}ms, has_ws={}, dc_open={}, diag=[{}])",
+                        self.has_ws.load(Ordering::SeqCst),
+                        self.dc_is_open.load(Ordering::SeqCst),
+                        self.video_diag_summary()
+                    );
+                }
+                return Err(anyhow!("VP8 sender channel closed: {short_err}"));
             }
-            return Err(anyhow!("VP8 write_rtp error: {e}"));
+            if should_log_video_tx_err(&self.video_diag, elapsed_ms) {
+                warn!("[WRTC Media Video OUT] VP8 write_rtp error: {short_err}");
+            }
+            return Err(anyhow!("VP8 write_rtp error: {short_err}"));
         }
         self.video_diag.video_tx_frames.fetch_add(1, Ordering::Relaxed);
         Ok(frozen)
@@ -4389,7 +4497,7 @@ impl WrtcPeer {
         };
         let d = &self.video_diag;
         format!(
-            "raw_v_rx={} (age={}, ssrc={}, exp_ssrc={}), valid_v_rx={} (age={}), ka_v_rx={}, drop[desc={},hdr={},ssrc={},full={}], v_tx={} (age={}, err={}), a_rx={} (age={})",
+            "raw_v_rx={} (age={}, ssrc={}, exp_ssrc={}), valid_v_rx={} (age={}), ka_v_rx={}, drop[desc={},hdr={},ssrc={},full={}], v_tx={} (age={}, err={}, closed={}), a_rx={} (age={})",
             d.raw_video_rtp_rx.load(Ordering::Relaxed),
             age_fmt(d.last_raw_video_rx_ms.load(Ordering::Relaxed)),
             d.last_video_rx_ssrc.load(Ordering::Relaxed),
@@ -4404,6 +4512,7 @@ impl WrtcPeer {
             d.video_tx_frames.load(Ordering::Relaxed),
             age_fmt(self.last_video_tx_ms.load(Ordering::Relaxed)),
             d.video_tx_errors.load(Ordering::Relaxed),
+            d.video_tx_closed.load(Ordering::Relaxed),
             d.audio_rtp_rx.load(Ordering::Relaxed),
             age_fmt(d.last_audio_rx_ms.load(Ordering::Relaxed)),
         )
@@ -4675,5 +4784,88 @@ mod tests {
         let due = interceptor.poll_timeout().expect("timer must be armed");
         let delta = due.duration_since(t0);
         assert!(delta >= Duration::from_millis(499) && delta <= Duration::from_millis(1501));
+    }
+
+    #[test]
+    fn test_classify_write_rtp_error_strips_packet_dump() {
+        let raw = r#"SendError(SenderRtp(RTCRtpSenderId(1), Packet { header: Header { version: 2 }, payload: b"\x90\x80secret" }))"#;
+        let (closed, short) = classify_write_rtp_error(raw);
+        assert!(closed);
+        assert_eq!(short, "SendError(SenderRtp(RTCRtpSenderId(1)))");
+        assert!(!short.contains("Packet"));
+
+        let (closed_ch, short_ch) = classify_write_rtp_error("underlying channel closed");
+        assert!(closed_ch);
+        assert_eq!(short_ch, "underlying channel closed");
+
+        let (closed_to, short_to) = classify_write_rtp_error("write_rtp timed out after 250ms");
+        assert!(!closed_to);
+        assert_eq!(short_to, "write_rtp timed out after 250ms");
+
+        let long_err = "x".repeat(300);
+        let (closed_long, short_long) = classify_write_rtp_error(&long_err);
+        assert!(!closed_long);
+        assert_eq!(short_long.chars().count(), 160);
+    }
+
+    #[test]
+    fn test_mark_video_tx_closed_and_rate_limit() {
+        // Without WS fallback: first call marks failed, second call is a no-op.
+        let diag = VideoDiagCounters::default();
+        let is_connected = AtomicBool::new(true);
+        let disconnected_at_ms = AtomicU64::new(0);
+        let has_ws = AtomicBool::new(false);
+        let is_failed = AtomicBool::new(false);
+        let failed_notify = Notify::new();
+        assert!(mark_video_tx_closed(
+            &diag,
+            &is_connected,
+            &disconnected_at_ms,
+            &has_ws,
+            &is_failed,
+            &failed_notify,
+            false,
+            1234,
+        ));
+        assert!(diag.video_tx_closed.load(Ordering::Acquire));
+        assert!(!is_connected.load(Ordering::SeqCst));
+        assert_eq!(disconnected_at_ms.load(Ordering::SeqCst), 1234);
+        assert!(is_failed.load(Ordering::SeqCst));
+        assert!(!mark_video_tx_closed(
+            &diag,
+            &is_connected,
+            &disconnected_at_ms,
+            &has_ws,
+            &is_failed,
+            &failed_notify,
+            false,
+            2000,
+        ));
+        assert_eq!(disconnected_at_ms.load(Ordering::SeqCst), 1234);
+
+        // With active Colibri-WS: closes video track without tearing down the session.
+        let diag_ws = VideoDiagCounters::default();
+        let is_connected_ws = AtomicBool::new(true);
+        let disconnected_ws = AtomicU64::new(0);
+        let has_ws_active = AtomicBool::new(true);
+        let is_failed_ws = AtomicBool::new(false);
+        let notify_ws = Notify::new();
+        assert!(mark_video_tx_closed(
+            &diag_ws,
+            &is_connected_ws,
+            &disconnected_ws,
+            &has_ws_active,
+            &is_failed_ws,
+            &notify_ws,
+            false,
+            500,
+        ));
+        assert!(diag_ws.video_tx_closed.load(Ordering::Acquire));
+        assert!(!is_connected_ws.load(Ordering::SeqCst));
+        assert!(!is_failed_ws.load(Ordering::SeqCst));
+
+        assert!(should_log_video_tx_err(&diag_ws, 5_000));
+        assert!(!should_log_video_tx_err(&diag_ws, 9_999));
+        assert!(should_log_video_tx_err(&diag_ws, 10_000));
     }
 }

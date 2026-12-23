@@ -1314,6 +1314,7 @@ impl ClientTransport for WrtcTransport {
                             dl_video_stalled = false;
                         }
                         let can_video_mode = !p2p_active
+                            && !peer_tx.is_video_tx_closed()
                             && (wrtc_mode == WrtcMode::MediaVideo || wrtc_mode == WrtcMode::Auto);
                         let last_v_rx = last_video_rx_tx.load(Ordering::Relaxed);
                         let fwd_paused =
@@ -1456,7 +1457,7 @@ impl ClientTransport for WrtcTransport {
                                                     }
                                                 }
                                                 Err(e) => {
-                                                    warn!("[WRTC Media Video OUT] send error: {e}");
+                                                    trace!("[WRTC Media Video OUT] send error: {e}");
                                                 }
                                             }
                                         }
