@@ -1299,7 +1299,32 @@ fn build_webrtc_dtls_certificate(wrtc_cfg: &WrtcConfig) -> AnyhowResult<Option<R
         .to_pkcs8_der()
         .map_err(|e| anyhow!("DTLS PKCS8 export failed: {e}"))?
         .ok_or_else(|| anyhow!("DTLS signing key is non-exportable"))?;
-    let pkey = PKey::private_key_from_pkcs8(pkcs8_der.as_ref())
+    let pkcs8_bytes = pkcs8_der.as_ref();
+    let normalized_ed25519: Option<Vec<u8>> = if matches!(sig_alg, CertSigAlg::Ed25519) {
+        // ring exports Ed25519 as PKCS#8 v2 (OneAsymmetricKey with trailing publicKey),
+        // while BoringSSL d2i_PKCS8_PRIV_KEY_INFO expects RFC 8410 PKCS#8 v1 (48 bytes).
+        const INNER_PREFIX: &[u8] = &[
+            0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+        ];
+        const V1_HEADER: &[u8] = &[
+            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+            0x04, 0x20,
+        ];
+        pkcs8_bytes
+            .windows(INNER_PREFIX.len())
+            .position(|w| w == INNER_PREFIX)
+            .and_then(|idx| {
+                let seed_start = idx + INNER_PREFIX.len();
+                let seed = pkcs8_bytes.get(seed_start..seed_start + 32)?;
+                let mut v1 = Vec::with_capacity(V1_HEADER.len() + 32);
+                v1.extend_from_slice(V1_HEADER);
+                v1.extend_from_slice(seed);
+                Some(v1)
+            })
+    } else {
+        None
+    };
+    let pkey = PKey::private_key_from_pkcs8(normalized_ed25519.as_deref().unwrap_or(pkcs8_bytes))
         .map_err(|e| anyhow!("BoringSSL PKCS8 import failed: {e}"))?;
 
     let serial_bytes = ((rand::random::<u64>() & 0x7FFF_FFFF_FFFF_FFFF) | 1).to_be_bytes();

@@ -2475,28 +2475,84 @@ mod tests {
         acceptor_b.set_certificate(&cert).unwrap();
         let acceptor = acceptor_b.build();
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            let (tcp, _) = listener.accept().await.unwrap();
-            let mut tls = tokio_boring::accept(&acceptor, tcp).await.unwrap();
-            let mut buf = [0u8; 4];
-            let _ = tls.read_exact(&mut buf).await;
-            let mut eof_buf = [0u8; 4];
-            tls.read(&mut eof_buf).await
-        });
+        struct SpyTcp {
+            inner: TcpStream,
+            written: Arc<Mutex<Vec<u8>>>,
+        }
+        impl AsyncRead for SpyTcp {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+        impl AsyncWrite for SpyTcp {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+                if let Poll::Ready(Ok(n)) = &res {
+                    self.written.lock().unwrap().extend_from_slice(&buf[..*n]);
+                }
+                res
+            }
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+            fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
 
-        let client_tcp = TcpStream::connect(addr).await.unwrap();
-        let tls = connect_raw_tls_with_config("abort.example.com", client_tcp, &cfg)
-            .await
-            .unwrap();
-        let suppress_flag = Arc::new(AtomicBool::new(true));
-        let mut abortable = AbortableTlsStream::new(tls, suppress_flag);
-        abortable.write_all(b"ping").await.unwrap();
-        abortable.shutdown().await.unwrap();
-        drop(abortable);
+        for suppress in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let acceptor_c = acceptor.clone();
+            let srv = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut tls = tokio_boring::accept(&acceptor_c, tcp).await.unwrap();
+                let mut buf = [0u8; 4];
+                tls.read_exact(&mut buf).await.unwrap();
+                let mut eof_buf = [0u8; 4];
+                let _ = tls.read(&mut eof_buf).await;
+            });
 
-        let srv_res = srv.await.unwrap();
-        assert!(srv_res.is_err(), "Suppressed close_notify should produce unclean EOF on peer");
+            let client_tcp = TcpStream::connect(addr).await.unwrap();
+            let written = Arc::new(Mutex::new(Vec::new()));
+            let spy = SpyTcp {
+                inner: client_tcp,
+                written: Arc::clone(&written),
+            };
+            let tls = connect_raw_tls_with_config("abort.example.com", spy, &cfg)
+                .await
+                .unwrap();
+            let suppress_flag = Arc::new(AtomicBool::new(suppress));
+            let mut abortable = AbortableTlsStream::new(tls, suppress_flag);
+            abortable.write_all(b"ping").await.unwrap();
+            abortable.flush().await.unwrap();
+            written.lock().unwrap().clear();
+            abortable.shutdown().await.unwrap();
+            drop(abortable);
+            srv.await.unwrap();
+
+            let shutdown_bytes = written.lock().unwrap().clone();
+            if suppress {
+                assert!(
+                    shutdown_bytes.is_empty(),
+                    "Suppressed close_notify must emit 0 bytes on shutdown, got {} bytes",
+                    shutdown_bytes.len()
+                );
+            } else {
+                assert!(
+                    !shutdown_bytes.is_empty() && matches!(shutdown_bytes[0], 0x15 | 0x17),
+                    "Normal shutdown must emit TLS close_notify record, got {:?}",
+                    shutdown_bytes
+                );
+            }
+        }
     }
 }
