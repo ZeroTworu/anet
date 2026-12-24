@@ -1,6 +1,6 @@
 # Архитектура и спецификация: Транспортный режим Fake Video Track (`media_video`) в WebRTC/JVB
 
-> Актуально на `@20bb771` (ветка `master`, `ANet v0.7.5+`)
+> Актуально на `@e75d5c6` (ветка `master`, `ANet v0.7.5+`, с доработками DTLS/RTCP/SSRC/pacing `@4812c43`, `@d8ff92a`, `@4ff7816`, `@086115e`, `@e75d5c6`)
 
 ---
 
@@ -168,10 +168,14 @@ sudo tcpdump -ni any "udp and (net 89.169.16.0/20 or net 213.189.204.0/24 or por
 
 ---
 
-## Обновление @4812c43: DTLS-сертификат Chrome, подавление RTCP в `ws` и джиттер `video_keepalive`
+## Обновление @4812c43..@e75d5c6: DTLS-сертификат/SNI, стабилизация SSRC, `pacing_mode`, `video_max_height` и RTCP
 
-1. **Самоподписанный DTLS-сертификат видеоканала (`[wrtc]` `dtls_cert_key_type`, `dtls_cert_common_name`, `dtls_cert_lifetime_days`):**
-   * В `WrtcPeer::create` (`anet-common/src/wrtc/peer.rs`) видеосоединение к JVB больше не использует маркерный дефолт `rcgen`: по умолчанию генерируется ключ **ECDSA P-256** с `CN = "WebRTC"`, сроком `now - 1d .. now + 30d` в `UTCTime` и без расширения SAN (при необходимости переключения на `P-384` или `Ed25519` задаётся через `dtls_cert_key_type`).
-2. **Устранение периодичности RTCP и `video_keepalive_interval_ms`:**
-   * `JitteredRtcpReportInterceptor` добавляет RFC 3550 разброс интервалов RTCP SR/RR (`rtcp_report_jitter_percent = 50%` по умолчанию), а в режиме `WrtcMode::Ws` при `rtcp_in_ws_mode = false` RTCP-репорты полностью отключаются.
+1. **Самоподписанный DTLS-сертификат видеоканала и отсутствие `SNI = "localhost"` (`@4812c43`, `@41428ab`, `@d8ff92a`, `@e75d5c6`):**
+   * В `WrtcPeer::create` (`anet-common/src/wrtc/peer.rs`) видеосоединение к JVB больше не использует маркерный дефолт `rcgen`: по умолчанию генерируется ключ **ECDSA P-256** с `CN = "WebRTC"`, сроком `now - 1d .. now + 30d` в 2-значном RFC 5280 `UTCTime` (`@d8ff92a`), без расширения SAN (при необходимости переключения на `P-384` или `Ed25519` со строгим ASN.1 DER `v2 -> v1` разбором `@e75d5c6` задаётся через `dtls_cert_key_type`).
+   * Локальный форк `patches/rtc-dtls` (`0.21.5`, `@e75d5c6`) убирает вставку `SNI = "localhost"` в `DTLS 1.2 ClientHello` при `insecure_skip_verify == true`.
+2. **Фиксация серверного видео-SSRC, `pacing_mode` и `video_max_height` (`@d8ff92a`, `@4ff7816`, `@086115e`):**
+   * Серверный ожидаемый видео-SSRC больше не перепривязывается на пакеты чужих пиров (предотвращает маскировку `video-rx-stall`), а застрявший DTLS-хендшейк принудительно переподключается (`@d8ff92a`).
+   * Добавлены опции `[wrtc]` `pacing_mode` (`"adaptive"` по умолчанию или `"fixed"` — чистый EDT без автоотката) и `video_max_height` (по умолчанию `1080` для `ReceiverVideoConstraints.maxHeight`) (`@4ff7816`, `@086115e`).
+3. **Устранение периодичности RTCP и `video_keepalive_interval_ms` (`@4812c43`, `@4ff7816`, `@e75d5c6`):**
+   * `JitteredRtcpReportInterceptor` добавляет RFC 3550 разброс интервалов RTCP SR/RR (`rtcp_report_jitter_percent = 50%` по умолчанию; фиксы `maybe_sync_timer()` и точного `now` в `@4ff7816`, тесты в `@e75d5c6`), а в режиме `WrtcMode::Ws` при `rtcp_in_ws_mode = false` RTCP-репорты полностью отключаются.
    * Фоновый таймер keepalive VP8-кадров (`video_keepalive_interval_ms`) переведён на `sleep_until` со случайным сдвигом `video_keepalive_jitter_percent = 25` (`±25%`), убирая строго детерминированную сетку интервалов на проводе.

@@ -1,6 +1,6 @@
 # Транспорт `ahttp` (`http://` / `https://`): архитектура, режимы работы и настройка
 
-> Актуально на @20bb771
+> Актуально на @30c1988 (базовая спецификация `@20bb771` с доработками `@072b0b1`, `@4812c43`, `@4ff7816`, `@b933253`, `@30c1988`)
 
 ## 1. Назначение и режимы работы (Напрямую, Cloudflare и строгие CDN)
 
@@ -485,7 +485,7 @@ heavy_uplink_threshold_bytes = 8192
    * Из `BrowserProfile::apply_to_reqwest` убран безусловный `Pragma: no-cache` (управляется через `send_pragma_no_cache`, по умолчанию `false`), а заголовок RFC 9218 `Priority` (`priority_header`) выставляется профильно (`"u=1, i"` для `Chrome` и `Firefox`, и отсутствует для `Safari`).
 ---
 
-## Обновление: Akamai HTTP/2 `SETTINGS`, порядок заголовков (`patches/h2`) и MTC/TrustAnchors
+## Обновление @b933253 / @30c1988: Akamai HTTP/2 `SETTINGS`, порядок заголовков (`patches/h2`) и MTC/TrustAnchors
 
 1. **Полный контроль кадра HTTP/2 `SETTINGS` (`patches/reqwest-boring`, `anet-common`, `anet-client-core`):**
    * В `[ahttp]` добавлены опциональные поля `http2_header_table_size` и `http2_max_concurrent_streams`; передача `http2_max_frame_size` в `hyper_util` сделана безусловной (`Option<u32>`), чтобы `None` / `0` отключали дефолтный `SETTINGS_MAX_FRAME_SIZE = 16384` (как у **Chrome** и **Safari**). Ненулевые значения `max_frame_size` ограничиваются допустимым диапазоном RFC 9113 (`16384..=16777215`).

@@ -1,6 +1,6 @@
 # Архитектура и спецификация транспорта `wrtc` (WebRTC over Ktalk / Jitsi SFU)
 
-> Актуально на `@20bb771`
+> Актуально на `@e75d5c6` (базовая спецификация `@20bb771` с доработками DTLS/TURNS/таймеров `@4812c43`, `@d8ff92a`, `@4ff7816`, `@086115e`, `@e75d5c6`)
 
 ---
 
@@ -434,18 +434,21 @@ sudo ./contrib/scripts/setup_warp_ktalk.sh --check  # автодетект ре�
 
 ---
 
-## 10. Маскировка DTLS, TURNS и сервисных таймеров (`@4812c43`)
+## 10. Маскировка DTLS, TURNS и сервисных таймеров (`@4812c43`, `@41428ab`, `@d8ff92a`, `@4ff7816`, `@e75d5c6`)
 
-Все пункты перенесены в конфигурируемую реализацию в `[wrtc]` (`anet-common/src/config.rs`, `peer.rs`, `xmpp.rs`, `turns_proxy.rs`, `boring_tls.rs`, `anet-server/src/servers/wrtc.rs`):
+Все пункты перенесены в конфигурируемую реализацию в `[wrtc]` (`anet-common/src/config.rs`, `peer.rs`, `xmpp.rs`, `turns_proxy.rs`, `boring_tls.rs`, `anet-server/src/servers/wrtc.rs`, `patches/rtc-dtls`):
 
 1. **Chrome-совместимый DTLS-сертификат WebRTC (`dtls_cert_key_type`, `dtls_cert_common_name`, `dtls_cert_lifetime_days`):**
-   * Вместо дефолтного `rcgen` (`CN="rcgen self signed cert"`, `1975..4096`, случайный DNS SAN) `WrtcPeer::create` и `create_p2p_channel` явно формируют X.509 через `boring::x509::X509Builder` (`CN="WebRTC"`, срок `now - 1d .. now + 30d` строго в `UTCTime`, без SAN, 63-битный случайный serial) и ключ `ecdsa_p256` (также доступны `ecdsa_p384`, `ed25519` и `default`).
-2. **Проброс `[stealth]` TLS-конфига в `turns_proxy.rs`, опциональный `ALPN: stun.turn` и ленивый запуск:**
+   * Вместо дефолтного `rcgen` (`CN="rcgen self signed cert"`, `1975..4096`, случайный DNS SAN) `WrtcPeer::create` и `create_p2p_channel` явно формируют X.509 через `boring::x509::X509Builder` (`CN="WebRTC"`, срок `now - 1d .. now + 30d` строго в 2-значном RFC 5280 `UTCTime` для `1950..=2049` (`@d8ff92a`), без SAN, 63-битный случайный serial) и ключ `ecdsa_p256` (также доступны `ecdsa_p384`, `ed25519` со строгим ASN.1 DER `v2 -> v1` разбором в `normalize_ed25519_pkcs8_to_v1` (`@41428ab`, `@e75d5c6`) и `default`).
+2. **Отказ от `SNI = "localhost"` в DTLS 1.2 `ClientHello` (`@e75d5c6`, `patches/rtc-dtls`):**
+   * Подключён локальный форк `patches/rtc-dtls` (`0.21.5`) через `[patch.crates-io]`: в `ConfigBuilder::build` при `is_client && server_name.is_empty() && self.insecure_skip_verify` пропущена подстановка IP/`"localhost"`, благодаря чему TLS-расширение SNI (`0x0000`) полностью опускается на проводе (тест `test_insecure_skip_verify_omits_default_localhost_sni`).
+3. **Проброс `[stealth]` TLS-конфига в `turns_proxy.rs`, опциональный `ALPN: stun.turn` и ленивый запуск (`@4812c43`, `@4ff7816`, `@e75d5c6`):**
    * `create_p2p_channel` и `WrtcPeer::create` передают в `spawn_turns_udp_proxy` профиль `[stealth]` (`TlsClientConfig`) через `connect_turns_tls_with_config`, поддерживая как чистый TLS без ALPN (`turns_alpn = false`), так и RFC 7443 `ALPN: stun.turn` (`turns_alpn = true`).
-   * При `turns_lazy_proxy = true` (по умолчанию) локальные прокси `TurnsProxyHandle` не открываются заранее для всех `turns:`/`stuns:` при `allow_turn = true`, а материализуются (`DeferredTurnsProxySpec`) только при реальном переходе к эшелону ICE с TURNS.
-3. **Подавление RTCP-бёрста в `WrtcMode::Ws` и RFC 3550 джиттер (`rtcp_in_ws_mode`, `rtcp_report_jitter_percent`):**
-   * При `WrtcMode::Ws` и `rtcp_in_ws_mode = false` (по умолчанию) `effective_bwe_mode` принудительно переводится в `Off` — исключается 1.000s SRTCP-всплеск по всем аудио/видео SSRC. Там, где RTCP активен (`media_video` или `rtcp_in_ws_mode = true`), `JitteredRtcpReportInterceptor` добавляет случайный джиттер `rtcp_report_jitter_percent = 50%` (`[0.5*T, 1.5*T]`).
-4. **Джиттер сервисных таймеров WRTC:**
+   * При `turns_lazy_proxy = true` (по умолчанию) локальные прокси `TurnsProxyHandle` не открываются заранее для всех `turns:`/`stuns:` при `allow_turn = true`, а материализуются (`DeferredTurnsProxySpec`) только при реальном переходе к эшелону ICE с TURNS. Исправлена точность `has_turn` в `filter_tier` / `materialize_tier_turns_proxies` (`@4ff7816`, тесты в `@e75d5c6`).
+4. **Подавление RTCP-бёрста в `WrtcMode::Ws` и RFC 3550 джиттер (`rtcp_in_ws_mode`, `rtcp_report_jitter_percent`, `@4812c43`, `@4ff7816`, `@e75d5c6`):**
+   * При `WrtcMode::Ws` и `rtcp_in_ws_mode = false` (по умолчанию) `effective_bwe_mode` принудительно переводится в `Off` — исключается 1.000s SRTCP-всплеск по всем аудио/видео SSRC. Там, где RTCP активен (`media_video` или `rtcp_in_ws_mode = true`), `JitteredRtcpReportInterceptor` добавляет случайный джиттер `rtcp_report_jitter_percent = 50%` (`[0.5*T, 1.5*T]`), с синхронизацией таймера `maybe_sync_timer()` и точным `now` (`@4ff7816`, тесты в `@e75d5c6`).
+5. **Джиттер сервисных таймеров WRTC и управление `media_video` (`@4812c43`, `@d8ff92a`, `@4ff7816`, `@086115e`):**
    * `colibri_ws_ping_interval_secs = 10` и `xmpp` keepalive Ping используют `ws_ping_jitter_percent = 25` (`±25%` через `tokio::time::sleep_until`);
    * `video_keepalive_interval_ms` использует `video_keepalive_jitter_percent = 25` (`±25%`);
-   * серверная профилактическая ротация пустой комнаты `server_idle_room_rotation_secs` использует `idle_room_rotation_jitter_percent = 30` (`±30%`).
+   * серверная профилактическая ротация пустой комнаты `server_idle_room_rotation_secs` использует `idle_room_rotation_jitter_percent = 30` (`±30%`);
+   * добавлены настройки `[wrtc]` `pacing_mode` (`"adaptive"` | `"fixed"`) и `video_max_height` (дефолт `1080`) (`@4ff7816`, `@086115e`), а также жёсткая фиксация серверного видео-SSRC и переподключение при застревании DTLS (`@d8ff92a`).

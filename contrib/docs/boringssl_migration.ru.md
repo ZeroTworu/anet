@@ -1,4 +1,4 @@
-> Актуально на @072b0b1
+> Актуально на @e75d5c6 (базовая миграция `@072b0b1`, с доработками `@4812c43`, `@b933253`, `@30c1988`, `@e75d5c6`)
 
 ## 1. Введение и модель угроз ТСПУ (`tspu-detect.svg`)
 
@@ -122,9 +122,9 @@ openssl s_client -connect example.com:443 -servername example.com </dev/null 2>/
 
 ---
 
-## 4. Статус доработок текущего стека (`boring 5.6.1` + `reqwest-boring`)
+## 4. Статус доработок текущего стека (`boring 5.7.2` + `reqwest-boring` + `patches/h2`)
 
-> **Актуальный статус (`@df620a0` / `@072b0b1`):** все обязательные доработки задач **4.1–4.4** ниже уже выполнены в коде (нереализованные дальнейшие задачи по `trust_anchors`, MTC/ML-DSA, WebRTC DTLS, QUIC, SSH и гибридному PQC ANet ведутся в `fp_pqc_roadmap.draft.ru.md`).
+> **Актуальный статус (`@df620a0` / `@072b0b1` / `@4812c43` / `@b933253` / `@e75d5c6`):** все обязательные доработки задач **4.1–4.4**, а также `patches/h2`, `TLSEXT_TYPE_trust_anchors` (`0xca34`), готовность к `MTC / ML-DSA` (`verify_mtc_certs`) и Wave 1 WebRTC DTLS (`build_webrtc_dtls_certificate` + `patches/rtc-dtls`) уже выполнены в коде; оставшиеся задачи (живая сверка отпечатков, апгрейд `boring` > `5.7.2`, QUIC, SSH и гибридный PQC ANet) ведутся в `roadmap.ru.md` и `fp_pqc_roadmap.draft.ru.md`.
 
 ### Задача 4.1. Исправление `SAFARI_CIPHERS`, `NO_TICKET` и `SIGALGS` в `anet-common/src/boring_tls.rs` *(выполнено с чисткой legacy в `@072b0b1`)*
 1. **Проблема:**
@@ -333,7 +333,7 @@ tshark -r anet_client_hello.pcap -Y "tls.handshake.type == 1" \
    * Базовый `connect_timeout` в `BrowserProfile::build_reqwest_builder` поднят с `5` до `15` с (`probe_nodes` и `wrtc` сохраняют свои короткие значения), в `[[browser_profiles]]` вынесены `send_pragma_no_cache` и `priority_header`.
 ---
 
-## Обновление: `patches/h2`, Akamai HTTP/2, `TLSEXT_TYPE_trust_anchors` (`0xca34`) и готовность к MTC / ML-DSA
+## Обновление @b933253 / @30c1988: `patches/h2`, Akamai HTTP/2, `TLSEXT_TYPE_trust_anchors` (`0xca34`) и готовность к MTC / ML-DSA
 
 1. **Локальный форк `patches/h2` (`h2 0.4.20` + `[patch.crates-io]`):**
    * Добавлены `h2::ext::PseudoHeaderOrder` (`Masp`, `Mpas`, `Mspa`, `Msap`) и `h2::ext::HeaderOrder` с поддержкой переупорядочивания на уровне клиента и каждого запроса (`http::Extensions`).

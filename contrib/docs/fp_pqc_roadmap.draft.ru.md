@@ -2,6 +2,7 @@
 
 > **Статус:** `DRAFT` (черновик спецификации и дорожной карты; зафиксирован как отдельная задача после фиксов `WRTC WS` и `WRTC media_video`).  
 > **Дата среза:** 2026-12-09 (базовый коммит: `b886c59`).
+> **Актуализация выполнения:** `@df620a0`, `@072b0b1`, `@4812c43`, `@41428ab`, `@d8ff92a`, `@4ff7816`, `@b933253`, `@30c1988`, `@cec5d53`, `@e75d5c6` (дальнейший сквозной план ведётся в `roadmap.ru.md`).
 
 ---
 
@@ -35,7 +36,7 @@
 ### 2.1. Внешний TLS-клиент и `BrowserProfile` (`boring_tls.rs`, `http_help.rs`, `config.rs`, `contrib/*.toml`)
 
 **Что уже хорошо:**
-- Клиент работает на `boring 5.6.1` / `tokio-boring 5.6.1` (BoringSSL).
+- Клиент работает на `boring 5.7.2` / `tokio-boring 5.7.2` (BoringSSL, с включённой фичей `mldsa`, выровнено в `@b933253`).
 - В профиле `Chrome` и профиле `Email IMAPS` уже выставлена группа `X25519MLKEM768:X25519:P-256:P-384`.
 - Классические цепочки с P-384 / RSA-3072 CA (переход марта 2027) BoringSSL верифицирует уже сейчас.
 
@@ -43,11 +44,13 @@
 1. **L7-шаблоны (`http_help.rs`, `contrib/*.toml`):** ✅ обновлены до `Chrome 159 / Edge 159`, `Firefox 162`, `Safari 27.2` с авто-синхронизацией `sec-ch-ua*` (`@df620a0`).
 2. **`X25519MLKEM768` в `Firefox`, `Safari`, `Randomized` (`boring_tls.rs`):** ✅ включён по умолчанию с безопасным фоллбэком (`@df620a0`).
 3. **Поля `ech_grease`, `alps_h2`, `cert_compression` в `BrowserProfileConfig`:** ✅ реально подключены к `boring_tls.rs` и `patches/reqwest-boring` (`@df620a0`), `SslConnector` и TLS 1.3 `SessionCache` кэшируются (`@072b0b1`).
-4. **Оставшиеся пробелы по расширениям Chrome 141–159+:**
-   - Отсутствует расширение `trust_anchors` (`0xca34`).
-   - Требуется сверка актуального codepoint `ALPS` (`0x44cd` vs legacy `0x4469`), `cert_compression` (`brotli` / `zlib` / `zstd`), `ech_grease` (`0xfe0d`) и списка `signature_algorithms` (удаление устаревших `sha1` там, где браузеры их убрали, и подготовка к `ML-DSA`).
-5. **Готовность к MTC / ML-DSA (февраль 2027):**
-   - В феврале 2027 соединения не сломаются (серверы будут отдавать классический fallback клиентам без MTC), но для достоверной мимикрии под браузеры 2027 года потребуется апдейт `boring`/`boring-sys` до свежего среза BoringSSL с поддержкой `trust_anchors` и MTC/ML-DSA.
+4. **Статус расширений Chrome 141–159+ (`@b933253`, `@30c1988`):**
+   - ✅ Поддержка `trust_anchors` (`0xca34`) и `[[browser_profiles]].trust_anchor_ids` добавлена в `boring_tls.rs` (`@b933253`); дефолтный набор Chrome Root Store `trust_anchor_ids` ждёт живой сверки с браузерами.
+   - ✅ Профильный HTTP/2 `SETTINGS`, порядок псевдозаголовков и обычных заголовков реализованы через `patches/h2` и `patches/reqwest-boring` (`@b933253`, `@30c1988`).
+   - Требуется живая сверка актуального codepoint `ALPS` (`0x44cd` vs legacy `0x4469`), `cert_compression` (`brotli` / `zlib` / `zstd`), `ech_grease` (`0xfe0d`) и списка `signature_algorithms` (`mldsa44:mldsa65:mldsa87`).
+5. **Готовность к MTC / ML-DSA (февраль 2027, `@b933253`):**
+   - ✅ В `boring 5.7.2` включена фича `mldsa`, а `[stealth].verify_mtc_certs = true` (по умолчанию) выставляет `X509_V_FLAG_USE_MTC_DRAFT_PLANTS_07` в `X509StoreBuilder` (`@b933253`).
+   - Следующий апгрейд `boring` > `5.7.2` под срез 2027 отложен до публикации новой версии крейта и живой сверки отпечатков.
 
 ### 2.2. WebRTC DTLS / RTCP / ICE (`anet-common/src/wrtc/peer.rs`, `rtc 0.21.1`, `rtc-dtls`)
 
@@ -56,17 +59,17 @@
 1. **[P0] Plaintext-сигнатуры `rcgen` / `webrtc-rs` в DTLS 1.2 Certificate (UDP):**
    - `RTCCertificate` по умолчанию генерируется с `Issuer/Subject CN = "rcgen self signed cert"`, сроком действия **`1975-01-01` → `4096-01-01`** (смесь `UTCTime` и `GeneralizedTime`) и случайным 16-символьным `DNS SAN` (`ScsrVdZpRVRkgpIK`).
    - *Эталон Chrome / libwebrtc:* `CN = "WebRTC"`, срок `now - 1d .. now + 30d` (строго `UTCTime`), **без расширения SAN**, случайный положительный 64-битный serial.
-   - *Решение (без патча `rtc`):* генерировать сертификат явно через `rtc::peer_connection::certificate::{RTCCertificate, CertificateParams}` и передавать через `RTCConfigurationBuilder::with_certificates(vec![cert])` в `WrtcPeer` и `P2pSession`. Отдельно проверить совместимость ключей `ECDSA P-256` vs `ECDSA P-384` с JVB (Kontur.Talk и StandardJitsi).
+   - *Статус:* ✅ **реализовано** (`@4812c43`, `@41428ab`, `@d8ff92a`, `@e75d5c6`) — сертификат строится через `boring::x509::X509Builder` (`build_webrtc_dtls_certificate`) со строгим `UTCTime`, `CN = "WebRTC"`, без SAN, 63-битным положительным serial, со строгим ASN.1 DER-разбором PKCS#8 для Ed25519 (`@e75d5c6`).
 2. **[P0] `SNI = "localhost"` в DTLS 1.2 ClientHello:**
-   - В `rtc-dtls/src/config.rs:525-534` при пустом `server_name` насильно подставляется `"localhost"`, и `flight1.rs`/`flight3.rs` вставляют TLS-расширение `0x0000` (`server_name: localhost`), чего никогда не делают Chrome / Firefox / libwebrtc (аутентификация идёт по SDP `a=fingerprint`).
-   - *Решение:* минимальный локальный патч `patches/rtc-dtls` через `[patch.crates-io]` в корневом `Cargo.toml` (по аналогии с существующими `patches/rtc-turn` и `patches/reqwest-boring`) — при `insecure_skip_verify == true` не подставлять `"localhost"` и полностью опускать расширение SNI.
+   - В `rtc-dtls/src/config.rs:525-534` при пустом `server_name` насильно подставлялось `"localhost"`, и `flight1.rs`/`flight3.rs` вставляли TLS-расширение `0x0000` (`server_name: localhost`), чего никогда не делают Chrome / Firefox / libwebrtc (аутентификация идёт по SDP `a=fingerprint`).
+   - *Статус:* ✅ **реализовано в `@e75d5c6`** — добавлен локальный форк `patches/rtc-dtls` (`0.21.5`) через `[patch.crates-io]`, который при `insecure_skip_verify == true` полностью опускает SNI (`test_insecure_skip_verify_omits_default_localhost_sni`).
 3. **[P0 / Config] Агрессивная фрагментация `TLS ClientHello` на белых доменах:**
-   - `tls_frag_enabled = true` (`10..20` байт, `2..4 мс`) на белых доменах (`*.ktalk.ru`, `*.ktalk.host`) режет `ClientHello` на ~100–105 сегментов, добавляет ~1.24 с задержки старта и создаёт аномалию для DPI. На белых релеях должно быть `tls_frag_enabled = false` (дефолт в коде уже `false`, но нужно следить в пользовательских конфигах).
+   - `tls_frag_enabled = true` (`10..20` байт, `2..4 мс`) на белых доменах (`*.ktalk.ru`, `*.ktalk.host`) режет `ClientHello` на ~100–105 сегментов, добавляет ~1.24 с задержки старта и создаёт аномалию для DPI. На белых релеях остаётся `tls_frag_enabled = false` (`@b933253`, `@cec5d53` — добавлены явные предупреждения в шаблонах конфигов).
 4. **[P1] Периодические SRTCP-всплески и лишние аудио-SSRC в `ws`-режиме:**
-   - `configure_rtcp_reports(Registry::new())` в `rtc-interceptor` шлёт Receiver Reports с фиксированным интервалом ровно `1.000 s` без RFC 3550 джиттера и пачкой по всем 22+ аудио-SSRC за 0.2 мс.
-   - В `WrtcMode::Ws` отключать ненужные RTCP-репорты и/или не подписываться на лишние медиапотоки там, где это не ломает Colibri-WS.
+   - `configure_rtcp_reports(Registry::new())` в `rtc-interceptor` слал Receiver Reports с фиксированным интервалом ровно `1.000 s` без RFC 3550 джиттера и пачкой по всем 22+ аудио-SSRC за 0.2 мс.
+   - *Статус:* ✅ **реализовано** (`@4812c43`, `@4ff7816`, `@e75d5c6`) — в `WrtcMode::Ws` при `[wrtc].rtcp_in_ws_mode = false` RTCP-репорты отключаются, а при включённом RTCP используется `JitteredRtcpReportInterceptor`.
 5. **[P2 / Стратегически] DTLS 1.2 vs DTLS 1.3 + `X25519MLKEM768`:**
-   - `rtc-dtls` поддерживает только DTLS 1.2 (155-байтный `ClientHello`). Выравнивание списка шифров/расширений DTLS 1.2 возможно в `patches/rtc-dtls`, но полноценный переход на **DTLS 1.3 + `X25519MLKEM768`** потребует либо апстрим-поддержки в `webrtc-rs/rtc`, либо альтернативной DTLS-реализации (например, поверх BoringSSL).
+   - `rtc-dtls` (`0.21.5`) поддерживает только DTLS 1.2 (155-байтный `ClientHello`). Выравнивание списка шифров/расширений DTLS 1.2 возможно в `patches/rtc-dtls`, но полноценный переход на **DTLS 1.3 + `X25519MLKEM768`** потребует либо апстрим-поддержки в `webrtc-rs/rtc`, либо альтернативной DTLS-реализации (например, поверх BoringSSL). *(Блокер в `roadmap.ru.md` §3: общий `rustls` в workspace закреплён на `ring`, без перехода к единому PQC-стеку и `aws-lc-rs`)*
 
 ### 2.3. Собственный протокол туннеля ANet (`auth.rs`, `crypto_utils.rs`, `encryption.rs`)
 
@@ -92,9 +95,9 @@
 ## 3. План реализации (разбивка по атомарным задачам)
 
 ### Этап A — P0 Hardening WebRTC DTLS (быстрый, без смены зависимостей)
-- [x] Генерация Chrome-совместимого `RTCCertificate` (`CN = "WebRTC"`, `now - 1d .. now + lifetime_days` UTCTime, без SAN, 63-bit random positive serial; настройки `[wrtc]` `dtls_cert_key_type`, `dtls_cert_common_name`, `dtls_cert_lifetime_days`) в `WrtcPeer` и `create_p2p_channel` (`@4812c43`).
-- [ ] Локальный `patches/rtc-dtls` в `[patch.crates-io]`: убрать принудительный `SNI = "localhost"` при `insecure_skip_verify == true`.
-- [x] Убрать фиксированный 1.000s 23-пакетный SRTCP-бёрст в `WrtcMode::Ws` (`[wrtc].rtcp_in_ws_mode = false`) и добавить RFC 3550 джиттер там, где RTCP включён (`[wrtc].rtcp_report_jitter_percent = 50`) (`@4812c43`).
+- [x] Генерация Chrome-совместимого `RTCCertificate` (`CN = "WebRTC"`, `now - 1d .. now + lifetime_days` UTCTime, без SAN, 63-bit random positive serial; настройки `[wrtc]` `dtls_cert_key_type`, `dtls_cert_common_name`, `dtls_cert_lifetime_days`) в `WrtcPeer` и `create_p2p_channel` (`@4812c43`, фиксы UTCTime/PKCS#8 DER: `@41428ab`, `@d8ff92a`, `@e75d5c6`).
+- [x] Локальный `patches/rtc-dtls` (`0.21.5`) в `[patch.crates-io]`: убрать принудительный `SNI = "localhost"` при `insecure_skip_verify == true` (`@e75d5c6`).
+- [x] Убрать фиксированный 1.000s 23-пакетный SRTCP-бёрст в `WrtcMode::Ws` (`[wrtc].rtcp_in_ws_mode = false`) и добавить RFC 3550 джиттер там, где RTCP включён (`[wrtc].rtcp_report_jitter_percent = 50`) (`@4812c43`, фиксы таймера и тесты: `@4ff7816`, `@e75d5c6`).
 
 ### Этап B — Обновление браузерных FP на текущем `boring` (Chrome 159 / Firefox 162 / Safari 27.2)
 - [ ] Снять/сверить эталонные параметры `ClientHello` (JA3/JA4), `cipher_list`, `curves`, `sigalgs`, расширения и HTTP/2 `SETTINGS` по живым дампам актуальных релизов (`tshark` против Chrome 159 / Firefox 162 / Safari 27.2).
@@ -104,9 +107,9 @@
 - [x] Обновить unit-тесты `parse_client_hello_record` в `boring_tls.rs` и `http_help.rs` (`@df620a0`).
 
 ### Этап C — Апгрейд `boring` под 2027 (`trust_anchors 0xca34`, новый ALPS, MTC / ML-DSA)
-- [ ] Проверить свежую версию `boring` / `boring-sys` (сейчас `5.6.1`) и совместимость `patches/reqwest-boring`.
-- [ ] Добавить поддержку `TLSEXT_TYPE_trust_anchors` (`0xca34`) в профиль Chrome (и Firefox по мере релиза).
-- [ ] Подготовить верификатор сертификатов к **MTC / ML-DSA** (февраль 2027).
+- [ ] Проверить свежую версию `boring` / `boring-sys` (сейчас выровнено на `5.7.2` + `mldsa` и `patches/reqwest-boring` в `@b933253`; дальнейший апгрейд > `5.7.2` ждёт живых дампов Chrome/Firefox/Safari и публикации нового крейта).
+- [x] Добавить поддержку `TLSEXT_TYPE_trust_anchors` (`0xca34`) в `TlsClientConfig` / `[[browser_profiles]]` (`@b933253`, `@cec5d53`; зашитие конкретных Chrome Root Store `trust_anchor_ids` по умолчанию ждёт живого дампа).
+- [x] Подготовить верификатор сертификатов к **MTC / ML-DSA** (`[stealth].verify_mtc_certs = true`, `X509_V_FLAG_USE_MTC_DRAFT_PLANTS_07`, `mldsa` — `@b933253`, `@cec5d53`; добавление `mldsa*` в `CHROME_SIGALGS` ждёт живого дампа).
 
 ### Этап D — PQC остальных транспортов и ядра ANet
 - [ ] QUIC: переключение `rustls` / `quinn` с `ring` на `aws-lc-rs` + сертификаты P-384/RSA-3072.

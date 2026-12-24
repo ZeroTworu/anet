@@ -1,6 +1,6 @@
 # Транспорт `ws://` / `wss://` (WebSocket): топология, режимы работы и настройка
 
-> Актуально на @20bb771
+> Актуально на @b933253 (базовая спецификация `@20bb771` с доработками `@072b0b1`, `@4812c43`, `@4ff7816`, `@b933253`)
 
 ## 1. Режимы развёртывания: напрямую и через CDN / Edge-прокси
 
@@ -392,7 +392,7 @@ resume_allow_fresh_fallback = true
    * В отличие от обычных Fetch/REST-запросов (`apply_to_reqwest`), в HTTP/1.1 WebSocket Upgrade для `Chrome` заголовок `Pragma: no-cache` сохранён в соответствии с `ws_headers_order`.
 ---
 
-## Обновление: Профильные HTTP/2 `SETTINGS`, порядок заголовков (`patches/h2`) и общий таймаут H2 decoy
+## Обновление @b933253 / @4ff7816: Профильные HTTP/2 `SETTINGS`, порядок заголовков (`patches/h2`) и общий таймаут H2 decoy
 
 1. **Профильные `SETTINGS` и порядок заголовков в `try_open_h2_ws_socket` (`anet-client-core/src/transport/websocket.rs`):**
    * `h2::client::Builder` теперь настраивается напрямую из активного `BrowserProfile`: выставляются `pseudo_header_order` (`m,a,s,p` для Chrome, `m,p,a,s` для Firefox, `m,s,p,a` для Safari), `header_table_size`, `max_frame_size` (в диапазоне `16384..=16777215`), `max_concurrent_streams` и `header_order`.
