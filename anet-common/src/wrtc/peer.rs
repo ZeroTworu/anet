@@ -4011,6 +4011,7 @@ impl WrtcPeer {
             colibri_ws_ip,
             active_video_constraints,
             video_assumed_bandwidth_bps,
+            video_max_height,
             bind_addr,
             ice_tier_summary,
             local_candidates_summary,
