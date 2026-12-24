@@ -218,6 +218,13 @@ block = []
 # 7) VNC (`vnc://`):
 #    ?pass=SECRET                       (алиас: vnc_password) — дополнительный пароль VNC Authentication (SecurityType=2)
 #    ?decoy=2..6                        (алиас: vnc_decoy_interval; "0" — откл.) — интервал фоновых RFB decoy-сообщений (сек)
+#
+# 8) DoH / DNS-53 (`doh://`, `dns://`):
+#    ?resolver=doh://...|dns://...      — резолвер (можно указать несколько `&resolver=...`; для `dns://` все резолверы принудительно переводятся на UDP:53)
+#    ?arq=true|false                    — двусторонний канальный ARQ/SACK/NACK (по умолчанию из `[doh].arq_enabled`)
+#    ?dup=1..3                          — дублирование приоритетных пакетов через разные резолверы (по умолчанию из `[doh].dup_count`)
+#    ?dup_hs=true|false                 — дублирование чанков хендшейка через разные резолверы (по умолчанию из `[doh].dup_hs`)
+#    ?hold_ms=N                         — информационное целевое удержание клиента (на сервере регулируется `[doh_transport]`)
 # =========================================================================
 
 [ahttp]
@@ -556,7 +563,7 @@ timeout_secs = 8
 # timeout_secs = 15
 # server_pub_key = "<BASE64_ED25519_PUBLIC_KEY>"
 
-# 6. IMAP (Mail.ru / VK Cloud): скрытный транспорт поверх почтовых папок Drafts / Notes (порт 993/TLS)
+# 7. IMAP (Mail.ru / VK Cloud): скрытный транспорт поверх почтовых папок Drafts / Notes (порт 993/TLS)
 # Поддерживает пул аккаунтов через ?acc=user1:pass1&acc=user2:pass2 для бесшовного Failover без смены туннельного IP.
 # [[servers]]
 # name = "Mail Node [IMAP]"
@@ -564,18 +571,27 @@ timeout_secs = 8
 # timeout_secs = 20
 # server_pub_key = "<BASE64_ED25519_PUBLIC_KEY>"
 
-# 7. DoH / DNS (DNS-over-HTTPS / Classic UDP DNS / ASTP-L): Аварийный туннель через рекурсивные DNS-резолверы.
-# Внешняя схема DSN: `doh://` (по умолчанию DoH) или `dns://` (принудительный классический UDP DNS :53).
+# 8. DoH / DNS-53 (DNS-over-HTTPS / Classic UDP DNS / ASTP-L): Аварийный туннель через рекурсивные DNS-резолверы.
+# Внешняя схема DSN: `dns://` (быстрый классический UDP DNS:53) или `doh://` (DNS-over-HTTPS).
 # Базовые параметры можно переопределить в Query-параметрах DSN, а тонкие тайминги/ARQ/Poller — в секции `[doh]`:
-#   resolver - адрес публичного резолвера: `doh://host/dns-query` (DoH) или `dns://ip:53` (Classic UDP DNS)
+#   resolver - адрес публичного резолвера: `dns://ip:53` (Classic UDP DNS) или `doh://host/dns-query` (DoH)
 #   arq      - двусторонний канальный ARQ/SACK/NACK (по умолчанию true)
 #   dup      - коэффициент проактивного дублирования приоритетных пакетов через разные резолверы (по умолчанию 2)
 #   dup_hs   - дублирование чанков хендшейка через разные резолверы для быстрого RTT (по умолчанию true)
-#   hold_ms  - целевое удержание (информационно, на сервере управляется `[doh_transport].poll_hold_timeout_ms`)
+#   hold_ms  - информационное целевое удержание (на сервере регулируется `[doh_transport].poll_hold_timeout_ms` и `poll_hold_max_ms`)
+#
+# Пресет 1 — Classic UDP DNS:53 (быстрый аварийный канал с минимальным overhead):
+# [[servers]]
+# name = "Emergency DNS-53"
+# dsn = "dns://t1.anet-vpn.com?resolver=dns://77.88.8.7:53&resolver=dns://77.88.8.8:53&resolver=dns://77.88.8.1:53&arq=true&dup=2&dup_hs=true"
+# timeout_secs = 15
+# server_pub_key = "<BASE64_ED25519_PUBLIC_KEY>"
+#
+# Пресет 2 — Гибридный DoH + UDP DNS (если UDP:53 зарезан у провайдера):
 # [[servers]]
 # name = "Emergency DoH Tunnel"
 # dsn = "doh://t1.anet-vpn.com?resolver=doh://77.88.8.7/dns-query&resolver=doh://dns.adguard-dns.com/dns-query&resolver=dns://77.88.8.8:53&arq=true&dup=2&dup_hs=true"
-# timeout_secs = 10
+# timeout_secs = 15
 # server_pub_key = "<BASE64_ED25519_PUBLIC_KEY>"
 
 
