@@ -1663,9 +1663,7 @@ impl ClientBuilder {
         self
     }
 
-    /// Sets the maximum size of received header frames for HTTP2.
-    ///
-    /// Default is currently 16KB, but can change.
+    /// Sets the maximum size of the HPACK header compression table for HTTP2.
     #[cfg(feature = "http2")]
     #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
     pub fn http2_header_table_size(mut self, size: impl Into<Option<u32>>) -> ClientBuilder {
@@ -1673,6 +1671,9 @@ impl ClientBuilder {
         self
     }
 
+    /// Sets the maximum size of received header frames for HTTP2.
+    ///
+    /// Default is currently 16KB, but can change.
     #[cfg(feature = "http2")]
     #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
     pub fn http2_max_header_list_size(mut self, max_header_size_bytes: u32) -> ClientBuilder {
@@ -1680,6 +1681,7 @@ impl ClientBuilder {
         self
     }
 
+    /// Sets the maximum number of concurrent streams advertised in HTTP2 SETTINGS.
     #[cfg(feature = "http2")]
     #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
     pub fn http2_max_concurrent_streams(mut self, max: impl Into<Option<u32>>) -> ClientBuilder {
@@ -1687,6 +1689,7 @@ impl ClientBuilder {
         self
     }
 
+    /// Sets the HTTP/2 pseudo-header order for requests sent by this client.
     #[cfg(feature = "http2")]
     #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
     pub fn http2_pseudo_header_order(
@@ -1697,6 +1700,7 @@ impl ClientBuilder {
         self
     }
 
+    /// Sets the default HTTP/2 regular header order for requests sent by this client.
     #[cfg(feature = "http2")]
     #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
     pub fn http2_headers_order(
