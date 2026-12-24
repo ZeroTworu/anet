@@ -471,38 +471,34 @@ where
         // Set-Cookie в profile.cookie_jar и держим H2-соединение открытым 30..90 с,
         // пока поверх HTTP/1.1 работает WebSocket — ровно как вкладка браузера.
         if let Ok(decoy_req) = profile.build_h2_decoy_get_request(url) {
-            if let Some(mut ready_decoy) =
-                tokio::time::timeout(decoy_timeout, send_req.ready())
-                    .await
-                    .ok()
-                    .and_then(|r| r.ok())
+            if let Ok(Some((ready_decoy, resp))) = tokio::time::timeout(decoy_timeout, async {
+                let mut ready_decoy = send_req.ready().await.ok()?;
+                let (resp_fut, _) = ready_decoy.send_request(decoy_req, true).ok()?;
+                let resp = resp_fut.await.ok()?;
+                Some((ready_decoy, resp))
+            })
+            .await
             {
-                if let Ok((resp_fut, _)) = ready_decoy.send_request(decoy_req, true) {
-                    if let Ok(Ok(resp)) =
-                        tokio::time::timeout(decoy_timeout, resp_fut).await
-                    {
-                        profile.store_response_cookies(url, resp.headers());
-                        let mut body = resp.into_body();
-                        let keep_secs = rand::rngs::OsRng.gen_range(30u64..=90u64);
-                        tokio::spawn(async move {
-                            let _hold_h2 = ready_decoy;
-                            let mut drained = 0usize;
-                            let _ = tokio::time::timeout(decoy_timeout, async {
-                                while drained < 256 * 1024 {
-                                    match body.data().await {
-                                        Some(Ok(chunk)) => {
-                                            drained = drained.saturating_add(chunk.len());
-                                            let _ = body.flow_control().release_capacity(chunk.len());
-                                        }
-                                        _ => break,
-                                    }
+                profile.store_response_cookies(url, resp.headers());
+                let mut body = resp.into_body();
+                let keep_secs = rand::rngs::OsRng.gen_range(30u64..=90u64);
+                tokio::spawn(async move {
+                    let _hold_h2 = ready_decoy;
+                    let mut drained = 0usize;
+                    let _ = tokio::time::timeout(decoy_timeout, async {
+                        while drained < 256 * 1024 {
+                            match body.data().await {
+                                Some(Ok(chunk)) => {
+                                    drained = drained.saturating_add(chunk.len());
+                                    let _ = body.flow_control().release_capacity(chunk.len());
                                 }
-                            })
-                            .await;
-                            tokio::time::sleep(Duration::from_secs(keep_secs)).await;
-                        });
-                    }
-                }
+                                _ => break,
+                            }
+                        }
+                    })
+                    .await;
+                    tokio::time::sleep(Duration::from_secs(keep_secs)).await;
+                });
             }
         }
         return Ok(None);

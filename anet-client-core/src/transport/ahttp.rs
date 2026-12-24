@@ -202,11 +202,16 @@ impl AhttpClientSlot {
         self.inner.read().unwrap().1.store(true, Ordering::Release);
     }
 
-    fn suppress_and_rebuild(&self, factory: &AhttpClientFactory) {
+    /// Помечает старый `reqwest::Client` (уровень пула, т.к. reqwest не даёт per-socket hook)
+    /// на подавление `close_notify` и пересобирает свежий `Client` со сброшенным флагом.
+    fn suppress_and_rebuild(&self, factory: &AhttpClientFactory) -> bool {
         let mut guard = self.inner.write().unwrap();
         guard.1.store(true, Ordering::Release);
         if let Ok(fresh) = factory.build(self.total_timeout) {
             *guard = fresh;
+            true
+        } else {
+            false
         }
     }
 }
@@ -216,6 +221,7 @@ struct AhttpReauthContext {
     server: ServerConfig,
     profile: BrowserProfile,
     client_pool: Arc<Vec<AhttpClientSlot>>,
+    slot_warmed: Arc<Vec<(AtomicBool, Mutex<()>)>>,
     factory: Arc<AhttpClientFactory>,
     base_url: String,
     origin: String,
@@ -488,6 +494,7 @@ async fn try_reconnect_ahttp(
                     "[AHTTP] Session resumed/reconnected cleanly (gen {} -> {}, session {})",
                     current.gen_id, next_gen, next_state.session_id
                 );
+                reauth_ctx.slot_warmed[slot_idx].0.store(true, Ordering::Release);
                 consecutive_failures.store(0, Ordering::Release);
                 let _ = state_tx.send(next_state);
                 let _ = downlink_tx.send((next_gen, Vec::new())).await;
@@ -495,8 +502,10 @@ async fn try_reconnect_ahttp(
                 return true;
             }
             Ok(Err(e)) => {
-                if !ahttp_cfg.close_notify_on_forced_close {
-                    slot.suppress_and_rebuild(&reauth_ctx.factory);
+                if !ahttp_cfg.close_notify_on_forced_close
+                    && slot.suppress_and_rebuild(&reauth_ctx.factory)
+                {
+                    reauth_ctx.slot_warmed[slot_idx].0.store(false, Ordering::Release);
                 }
                 if e.downcast_ref::<AuthDenyError>().is_some() {
                     warn!("[AHTTP] Server denied session reconnect: {e:#}");
@@ -507,8 +516,10 @@ async fn try_reconnect_ahttp(
                 warn!("[AHTTP] Session reconnect attempt failed: {e:#}");
             }
             Err(_) => {
-                if !ahttp_cfg.close_notify_on_forced_close {
-                    slot.suppress_and_rebuild(&reauth_ctx.factory);
+                if !ahttp_cfg.close_notify_on_forced_close
+                    && slot.suppress_and_rebuild(&reauth_ctx.factory)
+                {
+                    reauth_ctx.slot_warmed[slot_idx].0.store(false, Ordering::Release);
                 }
                 warn!("[AHTTP] Session reconnect attempt timed out");
             }
@@ -847,6 +858,7 @@ impl ClientTransport for AHttpTransport {
             server: self.server.clone(),
             profile: profile.clone(),
             client_pool: client_pool.clone(),
+            slot_warmed: slot_warmed.clone(),
             factory: client_factory.clone(),
             base_url: base_url.clone(),
             origin: origin.clone(),
@@ -1154,8 +1166,10 @@ impl ClientTransport for AHttpTransport {
                                             break;
                                         }
                                         Ok(Err(e)) => {
-                                            if !cfg_clone.close_notify_on_forced_close {
-                                                ul_pool_clone[slot_idx].suppress_and_rebuild(&ul_factory_clone);
+                                            if !cfg_clone.close_notify_on_forced_close
+                                                && ul_pool_clone[slot_idx].suppress_and_rebuild(&ul_factory_clone)
+                                            {
+                                                slot_warmed_clone[slot_idx].0.store(false, Ordering::Release);
                                             }
                                             let e = anyhow::Error::from(e);
                                             let msg = format!("Uplink ack read error: {e:#}");
@@ -1170,8 +1184,10 @@ impl ClientTransport for AHttpTransport {
                                             last_error = Some(msg);
                                         }
                                         Err(_) => {
-                                            if !cfg_clone.close_notify_on_forced_close {
-                                                ul_pool_clone[slot_idx].suppress_and_rebuild(&ul_factory_clone);
+                                            if !cfg_clone.close_notify_on_forced_close
+                                                && ul_pool_clone[slot_idx].suppress_and_rebuild(&ul_factory_clone)
+                                            {
+                                                slot_warmed_clone[slot_idx].0.store(false, Ordering::Release);
                                             }
                                             let msg = format!(
                                                 "Uplink ack read timed out after {}s",
@@ -1218,8 +1234,10 @@ impl ClientTransport for AHttpTransport {
                                     }
                                 }
                                 Err(e) => {
-                                    if !cfg_clone.close_notify_on_forced_close {
-                                        ul_pool_clone[slot_idx].suppress_and_rebuild(&ul_factory_clone);
+                                    if !cfg_clone.close_notify_on_forced_close
+                                        && ul_pool_clone[slot_idx].suppress_and_rebuild(&ul_factory_clone)
+                                    {
+                                        slot_warmed_clone[slot_idx].0.store(false, Ordering::Release);
                                     }
                                     let e = anyhow::Error::from(e);
                                     let msg = format!("Uplink request failed: {e:#}");

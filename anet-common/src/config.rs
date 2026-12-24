@@ -2,14 +2,14 @@ use crate::boring_tls::{TlsClientConfig, TlsFingerprint, TlsFragConfig};
 use crate::consts::{
     MAX_VIDEO_BATCH_BYTES, WRTC_BATCHER_MAX_BYTES, WRTC_BATCHER_MAX_DELAY_MS,
     WRTC_COLIBRI_WS_PING_INTERVAL_SECS, WRTC_COLIBRI_WS_READ_TIMEOUT_SECS,
-    WRTC_DEFAULT_ASSUMED_BANDWIDTH_BPS,
+    WRTC_DEFAULT_ASSUMED_BANDWIDTH_BPS, WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
     WRTC_DOWNLINK_PACING_NS_PER_BYTE, WRTC_MIN_TUN_MTU, WRTC_PACING_HORIZON_NS,
     WRTC_TCP_PORT_HOP_ATTEMPTS, WRTC_TCP_PORT_HOP_TIMEOUT_MS, WRTC_UDP_ICE_SOCKET_COUNT,
     WRTC_UPLINK_BURST_MAX_PACKETS, WRTC_UPLINK_PACING_NS_PER_BYTE, WRTC_VIDEO_BATCH_MAX_PACKETS,
     WRTC_VIDEO_MTU_OVERHEAD,
 };
 use crate::padding_utils::PaddingSpec;
-use crate::wrtc::colibri::WrtcBweMode;
+use crate::wrtc::colibri::{WrtcBweMode, WrtcPacingMode};
 use serde::{Deserialize, Deserializer, Serialize};
 
 fn default_tls_verify_peer() -> bool {
@@ -336,6 +336,12 @@ pub struct WrtcConfig {
     /// По умолчанию `100_000_000` (100 Мбит/с) для активного видеопотока (`lastN != 0`);
     /// задайте `0`, чтобы отключить отправку этого поля.
     pub video_assumed_bandwidth_bps: Option<i64>,
+    /// Максимальная высота видео `maxHeight` в `ReceiverVideoConstraints` (по умолчанию `1080`).
+    /// Влияет только на лимит принимаемого разрешения, запрашиваемый у JVB (можно поднять до `2160` под старый 4K-профиль).
+    /// НЕ меняет заголовок VP8-кадров (`1920x1080`) и само по себе не увеличивает BWE/лимит полосы на JVB.
+    pub video_max_height: u32,
+    /// Режим работы видео-пейсера `media_video`: `"adaptive"` (по умолчанию) или `"fixed"` (чистый EDT без автоотката).
+    pub pacing_mode: WrtcPacingMode,
     /// Пейсинг EDT micro-pacer на Downlink сервером (нc/байт; `80` = 100 Мбит/с, `0` — отключить pacing).
     pub downlink_pacing_ns_per_byte: u64,
     /// Пейсинг EDT micro-pacer на Uplink клиентом (нc/байт; `90` ≈ 89 Мбит/с, `0` — отключить pacing).
@@ -415,6 +421,8 @@ impl Default for WrtcConfig {
             video_keepalive_interval_ms: 1000,
             bwe_mode: WrtcBweMode::Twcc,
             video_assumed_bandwidth_bps: Some(WRTC_DEFAULT_ASSUMED_BANDWIDTH_BPS),
+            video_max_height: WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
+            pacing_mode: WrtcPacingMode::Adaptive,
             downlink_pacing_ns_per_byte: WRTC_DOWNLINK_PACING_NS_PER_BYTE,
             uplink_pacing_ns_per_byte: WRTC_UPLINK_PACING_NS_PER_BYTE,
             pacing_horizon_ns: WRTC_PACING_HORIZON_NS,
@@ -723,6 +731,8 @@ mod tests {
         assert_eq!(def_wrtc.idle_room_rotation_jitter_percent, 30);
         assert!(!def_wrtc.turns_alpn);
         assert!(def_wrtc.turns_lazy_proxy);
+        assert_eq!(def_wrtc.video_max_height, WRTC_DEFAULT_MAX_VIDEO_HEIGHT);
+        assert_eq!(def_wrtc.pacing_mode, WrtcPacingMode::Adaptive);
 
         let custom_wrtc: WrtcConfig = toml::from_str(
             r#"
@@ -737,6 +747,8 @@ mod tests {
                 idle_room_rotation_jitter_percent = 20
                 turns_alpn = true
                 turns_lazy_proxy = false
+                video_max_height = 2160
+                pacing_mode = "fixed"
             "#,
         )
         .unwrap();
@@ -751,6 +763,8 @@ mod tests {
         assert_eq!(custom_wrtc.idle_room_rotation_jitter_percent, 20);
         assert!(custom_wrtc.turns_alpn);
         assert!(!custom_wrtc.turns_lazy_proxy);
+        assert_eq!(custom_wrtc.video_max_height, 2160);
+        assert_eq!(custom_wrtc.pacing_mode, WrtcPacingMode::Fixed);
 
         let bp: BrowserProfileConfig = toml::from_str(
             r#"

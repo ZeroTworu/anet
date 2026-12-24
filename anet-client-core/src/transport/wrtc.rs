@@ -7,7 +7,7 @@ use anet_common::consts::{
     COALESCE_BUDGET_BYTES, VIDEO_BATCH_MARKER, VIDEO_WARMUP_MARKER_HI, VIDEO_WARMUP_MARKER_LO,
     VIDEO_WARMUP_PAYLOAD, VP8_ASTP_PREFIX_LEN, WRTC_CLIENT_CONSTRAINTS_REASSERT_COUNT,
     WRTC_CLIENT_CONSTRAINTS_REASSERT_INTERVAL_SECS, WRTC_DEFAULT_FALLBACK_JVB_IP,
-    WRTC_DEFAULT_FALLBACK_JVB_PORT, WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
+    WRTC_DEFAULT_FALLBACK_JVB_PORT,
     WRTC_DISCOVER_BROADCAST_INTERVAL_SECS, WRTC_DUPLEX_BUFFER_SIZE,
     WRTC_MIN_ASTP_VIDEO_FRAME_LEN, WRTC_MIN_IP_PACKET_LEN, WRTC_P2P_ICE_GATHER_POLL_ATTEMPTS,
     WRTC_P2P_ICE_GATHER_POLL_INTERVAL_MS, WRTC_VIDEO_CHANNEL_CAPACITY, WRTC_WATCHDOG_TICK_SECS,
@@ -115,7 +115,7 @@ async fn evaluate_dl_video_stall(
             );
             let constraints = ReceiverVideoConstraints::for_endpoint(
                 target_srv_tx,
-                WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
+                peer_tx.video_max_height,
             );
             let _ = peer_tx.send_video_constraints(&constraints).await;
         } else {
@@ -525,7 +525,7 @@ impl ClientTransport for WrtcTransport {
                 if !srv_occupants.is_empty() {
                     let pre_constraints = ReceiverVideoConstraints::for_endpoints(
                         &srv_occupants,
-                        WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
+                        peer.video_max_height,
                     );
                     let _ = peer.send_video_constraints(&pre_constraints).await;
                 }
@@ -639,7 +639,7 @@ impl ClientTransport for WrtcTransport {
 
                                         let constraints = ReceiverVideoConstraints::for_endpoint(
                                             &server_id,
-                                            WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
+                                            peer.video_max_height,
                                         );
                                         let _ = peer.send_video_constraints(&constraints).await;
                                     }
@@ -835,7 +835,7 @@ impl ClientTransport for WrtcTransport {
                                                 if !filtered_video_ssrcs.is_empty() && needs_constraints {
                                                     let constraints = ReceiverVideoConstraints::for_endpoint(
                                                         &target_srv_xmpp,
-                                                        WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
+                                                        peer_xmpp.video_max_height,
                                                     );
                                                     let _ = peer_xmpp.send_video_constraints(&constraints).await;
                                                     peer_xmpp.force_next_keyframe();
@@ -858,7 +858,7 @@ impl ClientTransport for WrtcTransport {
                                                 if matches!(wrtc_mode, WrtcMode::MediaVideo | WrtcMode::Auto) {
                                                     let constraints = ReceiverVideoConstraints::for_endpoint(
                                                         &target_srv_xmpp,
-                                                        WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
+                                                        peer_xmpp.video_max_height,
                                                     );
                                                     let _ = peer_xmpp.send_video_constraints(&constraints).await;
                                                     peer_xmpp.force_next_keyframe();
@@ -879,7 +879,7 @@ impl ClientTransport for WrtcTransport {
                                         if needs_constraints {
                                             let constraints = ReceiverVideoConstraints::for_endpoint(
                                                 &target_srv_xmpp,
-                                                WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
+                                                peer_xmpp.video_max_height,
                                             );
                                             let _ = peer_xmpp.send_video_constraints(&constraints).await;
                                             peer_xmpp.force_next_keyframe();
@@ -1181,6 +1181,7 @@ impl ClientTransport for WrtcTransport {
         let mut batcher = PacketBatcher::new(ws_batcher_max_bytes, ws_batcher_max_delay_ms);
 
         let uplink_pacing_ns_per_byte = self.config.wrtc.uplink_pacing_ns_per_byte;
+        let ul_pacing_mode = self.config.wrtc.pacing_mode;
         let pacing_horizon = Duration::from_nanos(self.config.wrtc.pacing_horizon_ns);
         let domain_for_fallback = domain.clone();
         let turns_already_enabled = wrtc_cfg.jvb_use_turn || wrtc_cfg.turns_proxy_priority;
@@ -1204,7 +1205,7 @@ impl ClientTransport for WrtcTransport {
             let mut last_bwe_report_at: Option<TokioInstant> = None;
             let mut stall_check_interval = interval(Duration::from_millis(500));
             stall_check_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-            let mut ul_pacer = AdaptiveVideoPacer::new(uplink_pacing_ns_per_byte);
+            let mut ul_pacer = AdaptiveVideoPacer::with_mode(uplink_pacing_ns_per_byte, ul_pacing_mode);
             let mut pacing_next_at = TokioInstant::now();
             let mut ws_stall_bulk_limiter = WsFallbackBulkLimiter::new(
                 4_000,
@@ -1842,13 +1843,13 @@ impl ClientTransport for WrtcTransport {
                                     last_constraints_refresh_at = Some(TokioInstant::now());
                                     let constraints = ReceiverVideoConstraints::for_endpoint(
                                         &target_srv_rx,
-                                        WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
+                                        peer_rx.video_max_height,
                                     );
                                     let _ = peer_rx.send_video_constraints(&constraints).await;
                                     peer_rx.force_next_keyframe();
                                     info!(
                                         "[WRTC Client] Re-asserted ReceiverVideoConstraints ({}p) for server {} on server request",
-                                        WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
+                                        peer_rx.video_max_height,
                                         target_srv_rx
                                     );
                                 }
@@ -2005,7 +2006,7 @@ impl ClientTransport for WrtcTransport {
                         }
                         let constraints = ReceiverVideoConstraints::for_endpoint(
                             &srv_ep_reassert,
-                            WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
+                            peer_reassert.video_max_height,
                         );
                         let _ = peer_reassert.send_video_constraints(&constraints).await;
                         info!(

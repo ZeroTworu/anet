@@ -1783,7 +1783,7 @@ mod boring_tls_conn {
             if this
                 .suppress_close_notify
                 .as_ref()
-                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
             {
                 return Poll::Ready(Ok(()));
             }

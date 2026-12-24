@@ -4,7 +4,7 @@ use crate::config::Config;
 use anet_common::consts::{
     MAX_PACKET_SIZE, VIDEO_BATCH_MARKER, VIDEO_WARMUP_ACK_PAYLOAD, VIDEO_WARMUP_MARKER_HI,
     VIDEO_WARMUP_MARKER_LO, VIDEO_WARMUP_PAYLOAD, VP8_ASTP_PREFIX_LEN,
-    WRTC_COLIBRI_CHANNEL_CAPACITY, WRTC_DEFAULT_FALLBACK_JVB_IP, WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
+    WRTC_COLIBRI_CHANNEL_CAPACITY, WRTC_DEFAULT_FALLBACK_JVB_IP,
     WRTC_HANDSHAKE_PROCESS_TIMEOUT_SECS,
     WRTC_MIN_ASTP_VIDEO_FRAME_LEN, WRTC_MIN_IP_PACKET_LEN, WRTC_P2P_ICE_GATHER_POLL_ATTEMPTS,
     WRTC_P2P_ICE_GATHER_POLL_INTERVAL_MS, WRTC_SDP_RENEGOTIATE_TIMEOUT_SECS,
@@ -138,7 +138,7 @@ async fn handle_wrtc_warmup_tick(
                 if !video_eps.is_empty() {
                     let constraints = ReceiverVideoConstraints::for_endpoints(
                         &video_eps,
-                        WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
+                        peer_downlink.video_max_height,
                     );
                     let _ = peer_downlink.send_video_constraints(&constraints).await;
                 }
@@ -826,7 +826,7 @@ pub async fn run_wrtc_server(
                                                 if let Some(video_eps) = video_eps_opt {
                                                     let constraints = ReceiverVideoConstraints::for_endpoints(
                                                         &video_eps,
-                                                        WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
+                                                        peer_j.video_max_height,
                                                     );
                                                     let _ = peer_j.send_video_constraints(&constraints).await;
                                                     peer_j.force_next_keyframe();
@@ -857,7 +857,7 @@ pub async fn run_wrtc_server(
                                                 .collect();
                                             let constraints = ReceiverVideoConstraints::for_endpoints(
                                                 &video_eps,
-                                                WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
+                                                shared_peer.video_max_height,
                                             );
                                             let peer_j = shared_peer.clone();
                                             tokio::spawn(async move {
@@ -886,7 +886,7 @@ pub async fn run_wrtc_server(
                                     if !video_eps.is_empty() {
                                         let constraints = ReceiverVideoConstraints::for_endpoints(
                                             &video_eps,
-                                            WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
+                                            shared_peer.video_max_height,
                                         );
                                         let peer_j = shared_peer.clone();
                                         tokio::spawn(async move {
@@ -966,7 +966,7 @@ pub async fn run_wrtc_server(
                                                 if let Some(video_eps) = video_eps_opt {
                                                     let constraints = ReceiverVideoConstraints::for_endpoints(
                                                         &video_eps,
-                                                        WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
+                                                        peer_p.video_max_height,
                                                     );
                                                     let _ = peer_p.send_video_constraints(&constraints).await;
                                                 }
@@ -1078,7 +1078,7 @@ pub async fn run_wrtc_server(
                             .await;
                             let constraints = ReceiverVideoConstraints::for_endpoints(
                                 &video_eps,
-                                WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
+                                peer_disc.video_max_height,
                             );
                             let _ = peer_disc.send_video_constraints(&constraints).await;
                         }
@@ -1155,7 +1155,7 @@ pub async fn run_wrtc_server(
                             if !video_eps.is_empty() {
                                 let constraints = ReceiverVideoConstraints::for_endpoints(
                                     &video_eps,
-                                    WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
+                                    shared_peer.video_max_height,
                                 );
                                 let peer_ref = shared_peer.clone();
                                 let client_ip = client_info.assigned_ip.clone();
@@ -1164,7 +1164,7 @@ pub async fn run_wrtc_server(
                                     peer_ref.force_next_keyframe();
                                     info!(
                                         "[WRTC Server] Re-asserted ReceiverVideoConstraints ({}p) on client {} refresh request",
-                                        WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
+                                        peer_ref.video_max_height,
                                         client_ip
                                     );
                                 });
@@ -1490,6 +1490,7 @@ pub async fn run_wrtc_server(
                                                     .min(cfg_max_video_batch_bytes);
                                                 let downlink_pacing_ns_per_byte =
                                                     cfg_hs.wrtc.downlink_pacing_ns_per_byte;
+                                                let dl_pacing_mode = cfg_hs.wrtc.pacing_mode;
                                                 let dl_pacing_horizon =
                                                     Duration::from_nanos(cfg_hs.wrtc.pacing_horizon_ns);
 
@@ -1509,7 +1510,7 @@ pub async fn run_wrtc_server(
                                                     let mut batch_buf = BytesMut::with_capacity(MAX_PACKET_SIZE);
                                                     let mut prio_q: VecDeque<Bytes> = VecDeque::with_capacity(128);
                                                     let mut bulk_q: VecDeque<Bytes> = VecDeque::with_capacity(WRTC_DL_BULK_QUEUE_CAP);
-                                                    let mut dl_pacer = AdaptiveVideoPacer::new(downlink_pacing_ns_per_byte);
+                                                    let mut dl_pacer = AdaptiveVideoPacer::with_mode(downlink_pacing_ns_per_byte, dl_pacing_mode);
                                                     let mut dl_pacing_next_at = Instant::now();
                                                     let mut ws_stall_bulk_limiter = WsFallbackBulkLimiter::new(
                                                         4_000,

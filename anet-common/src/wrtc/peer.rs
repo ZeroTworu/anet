@@ -8,7 +8,7 @@ use crate::consts::{
     WRTC_COLIBRI_WS_TCP_KEEPALIVE_INTERVAL_SECS,
     WRTC_COLIBRI_WS_TCP_KEEPALIVE_TIME_SECS, WRTC_CONSTRAINTS_RETRY_ATTEMPTS,
     WRTC_CONSTRAINTS_RETRY_INTERVAL_MS, WRTC_DC_SEND_MAX_RETRIES, WRTC_DC_SEND_RETRY_DELAY_MS,
-    WRTC_DEFAULT_MAX_VIDEO_HEIGHT, WRTC_ICE_GATHER_POLL_ATTEMPTS,
+    WRTC_ICE_GATHER_POLL_ATTEMPTS,
     WRTC_ICE_GATHER_POLL_INTERVAL_MS, WRTC_INITIAL_FORCE_KEYFRAMES, WRTC_OPUS_CHANNELS,
     WRTC_OPUS_CLOCK_RATE, WRTC_OPUS_PAYLOAD_TYPE, WRTC_OPUS_SILENCE_FRAME,
     WRTC_OUTGOING_BULK_CHANNEL_CAPACITY, WRTC_P2P_CHANNEL_CAPACITY,
@@ -1462,28 +1462,63 @@ fn build_webrtc_dtls_certificate(wrtc_cfg: &WrtcConfig) -> AnyhowResult<Option<R
 struct JitteredRtcpReportInterceptor<I> {
     inner: I,
     base_interval: Duration,
+    min_inner_interval: Duration,
     jitter_percent: u8,
     next_due: Option<Instant>,
 }
 
 impl<I> JitteredRtcpReportInterceptor<I> {
-    fn new(inner: I, base_interval: Duration, jitter_percent: u8) -> Self {
+    fn min_interval_for(base_interval: Duration, jitter_percent: u8) -> Duration {
+        let pct = u128::from(jitter_percent.min(95));
+        let nanos = ((base_interval.as_nanos() * (100 - pct)) / 100).max(1);
+        Duration::from_nanos(nanos as u64)
+    }
+
+    fn new(
+        inner: I,
+        base_interval: Duration,
+        min_inner_interval: Duration,
+        jitter_percent: u8,
+    ) -> Self {
         Self {
             inner,
             base_interval,
-            jitter_percent,
+            min_inner_interval,
+            jitter_percent: jitter_percent.min(95),
             next_due: None,
         }
     }
 
-    fn maybe_arm_jittered_timer(&mut self, inner_poll: Option<Instant>) {
-        if self.next_due.is_none() {
-            if let Some(inner_due) = inner_poll {
-                let base_now = inner_due
-                    .checked_sub(self.base_interval)
-                    .unwrap_or(inner_due);
-                self.next_due =
-                    Some(base_now + jittered_duration(self.base_interval, self.jitter_percent));
+    fn next_jittered_delay(&self) -> Duration {
+        jittered_duration(self.base_interval, self.jitter_percent).max(self.min_inner_interval)
+    }
+}
+
+impl<I> JitteredRtcpReportInterceptor<I>
+where
+    I: SansioProtocol<
+        TaggedPacket,
+        TaggedPacket,
+        (),
+        Rout = TaggedPacket,
+        Wout = TaggedPacket,
+        Eout = (),
+        Time = Instant,
+        Error = RtcError,
+    >,
+{
+    fn maybe_sync_timer(&mut self) {
+        match self.inner.poll_timeout() {
+            Some(inner_due) => {
+                if self.next_due.is_none() {
+                    let base_now = inner_due
+                        .checked_sub(self.min_inner_interval)
+                        .unwrap_or(inner_due);
+                    self.next_due = Some(base_now + self.next_jittered_delay());
+                }
+            }
+            None => {
+                self.next_due = None;
             }
         }
     }
@@ -1511,8 +1546,7 @@ where
 
     fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
         self.inner.handle_read(msg)?;
-        let inner_due = self.inner.poll_timeout();
-        self.maybe_arm_jittered_timer(inner_due);
+        self.maybe_sync_timer();
         Ok(())
     }
 
@@ -1522,8 +1556,7 @@ where
 
     fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
         self.inner.handle_write(msg)?;
-        let inner_due = self.inner.poll_timeout();
-        self.maybe_arm_jittered_timer(inner_due);
+        self.maybe_sync_timer();
         Ok(())
     }
 
@@ -1532,19 +1565,23 @@ where
     }
 
     fn handle_timeout(&mut self, now: Instant) -> Result<(), Self::Error> {
+        self.maybe_sync_timer();
         if let Some(due) = self.next_due {
             if now >= due {
-                let inner_now = self.inner.poll_timeout().map_or(now, |d| d.max(now));
-                self.inner.handle_timeout(inner_now)?;
-                self.next_due =
-                    Some(now + jittered_duration(self.base_interval, self.jitter_percent));
+                self.inner.handle_timeout(now)?;
+                if self.inner.poll_timeout().is_some() {
+                    self.next_due = Some(now + self.next_jittered_delay());
+                } else {
+                    self.next_due = None;
+                }
             }
         }
         Ok(())
     }
 
     fn poll_timeout(&mut self) -> Option<Instant> {
-        self.next_due.or_else(|| self.inner.poll_timeout())
+        self.maybe_sync_timer();
+        self.next_due
     }
 }
 
@@ -1554,18 +1591,22 @@ where
 {
     fn bind_local_stream(&mut self, info: &StreamInfo) {
         self.inner.bind_local_stream(info);
+        self.maybe_sync_timer();
     }
 
     fn unbind_local_stream(&mut self, info: &StreamInfo) {
         self.inner.unbind_local_stream(info);
+        self.maybe_sync_timer();
     }
 
     fn bind_remote_stream(&mut self, info: &StreamInfo) {
         self.inner.bind_remote_stream(info);
+        self.maybe_sync_timer();
     }
 
     fn unbind_remote_stream(&mut self, info: &StreamInfo) {
         self.inner.unbind_remote_stream(info);
+        self.maybe_sync_timer();
     }
 }
 
@@ -1574,20 +1615,23 @@ fn configure_rtcp_reports_with_jitter(registry: Registry, jitter_percent: u8) ->
         return configure_rtcp_reports(registry);
     }
     let interval = Duration::from_secs(1);
+    let min_inner = JitteredRtcpReportInterceptor::<()>::min_interval_for(interval, jitter_percent);
     registry
         .with(
             Slot::ReceiverReport,
             JitteredRtcpReportInterceptor::new(
-                ReceiverReportBuilder::new().with_interval(interval).build(),
+                ReceiverReportBuilder::new().with_interval(min_inner).build(),
                 interval,
+                min_inner,
                 jitter_percent,
             ),
         )
         .with(
             Slot::SenderReport,
             JitteredRtcpReportInterceptor::new(
-                SenderReportBuilder::new().with_interval(interval).build(),
+                SenderReportBuilder::new().with_interval(min_inner).build(),
                 interval,
+                min_inner,
                 jitter_percent,
             ),
         )
@@ -1738,7 +1782,6 @@ fn build_ice_server_tiers(
             if s.is_tcp_or_tls {
                 if include_turn && s.is_turn && include_tcp_tls {
                     if wrtc_cfg.turns_lazy_proxy {
-                        has_turn = true;
                         deferred_turns.push(make_spec(s));
                     } else if let Some((ref local_url, ref disp)) = proxy_by_idx[idx] {
                         has_turn = true;
@@ -1874,6 +1917,9 @@ pub async fn create_p2p_channel(
 
     for mut tier in tiers {
         materialize_tier_turns_proxies(&mut tier, &mut turns_proxies, tls_cfg, wrtc_cfg.turns_alpn);
+        if tier.servers.is_empty() {
+            continue;
+        }
         let tier_label = tier.label;
         let tier_has_turn = tier.has_turn;
         let tier_urls = tier.display_urls;
@@ -2076,6 +2122,7 @@ pub struct WrtcPeer {
     pub colibri_ws_ip: Arc<StdMutex<Option<IpAddr>>>,
     pub active_video_constraints: Arc<StdMutex<Option<ReceiverVideoConstraints>>>,
     pub video_assumed_bandwidth_bps: Option<i64>,
+    pub video_max_height: u32,
     pub bind_addr: String,
     pub ice_tier_summary: String,
     pub local_candidates_summary: Vec<String>,
@@ -2128,6 +2175,7 @@ impl WrtcPeer {
             .unwrap_or(ProviderKind::KonturTalk);
         let constraints_format = provider_kind.video_constraints_format();
         let video_assumed_bandwidth_bps = wrtc_cfg.video_assumed_bandwidth_bps;
+        let video_max_height = wrtc_cfg.video_max_height.max(180);
         let has_colibri_ws = session_opt
             .and_then(|s| s.transport.colibri_ws_url.as_ref())
             .is_some();
@@ -2410,7 +2458,7 @@ impl WrtcPeer {
                                     .and_then(|g| g.clone())
                                     .or_else(|| {
                                         Some(ReceiverVideoConstraints::new_all(
-                                            WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
+                                            video_max_height,
                                         ))
                                     })
                             } else {
@@ -2838,6 +2886,9 @@ impl WrtcPeer {
                     &turns_tls_cfg,
                     wrtc_cfg.turns_alpn,
                 );
+                if tier.servers.is_empty() {
+                    continue;
+                }
                 let tier_label = tier.label;
                 let tier_has_turn = tier.has_turn;
                 let tier_urls = tier.display_urls;
@@ -3189,7 +3240,7 @@ impl WrtcPeer {
                                                     .and_then(|g| g.clone())
                                                     .unwrap_or_else(|| {
                                                         ReceiverVideoConstraints::new_all(
-                                                            WRTC_DEFAULT_MAX_VIDEO_HEIGHT,
+                                                            video_max_height,
                                                         )
                                                     });
                                                 let normalized = constraints
@@ -4754,16 +4805,22 @@ mod tests {
     #[test]
     fn test_jittered_rtcp_report_interceptor_bounds() {
         let base = Duration::from_secs(1);
+        let min_inner = JitteredRtcpReportInterceptor::<()>::min_interval_for(base, 50);
+        assert_eq!(min_inner, Duration::from_millis(500));
         let mut interceptor = JitteredRtcpReportInterceptor::new(
-            SenderReportBuilder::new().with_interval(base).build(),
+            SenderReportBuilder::new().with_interval(min_inner).build(),
             base,
+            min_inner,
             50,
         );
-        interceptor.bind_local_stream(&StreamInfo {
+        assert!(interceptor.poll_timeout().is_none());
+
+        let stream_info = StreamInfo {
             ssrc: 0x11223344,
             clock_rate: 90_000,
             ..Default::default()
-        });
+        };
+        interceptor.bind_local_stream(&stream_info);
         let t0 = Instant::now();
         let rtp_pkt = RtpPacket {
             header: RtpHeader {
@@ -4787,7 +4844,33 @@ mod tests {
         let _ = interceptor.poll_write();
         let due = interceptor.poll_timeout().expect("timer must be armed");
         let delta = due.duration_since(t0);
-        assert!(delta >= Duration::from_millis(499) && delta <= Duration::from_millis(1501));
+        assert!(delta >= Duration::from_millis(500) && delta <= Duration::from_millis(1501));
+
+        // Early tick before `due` must not fire or re-arm.
+        interceptor
+            .handle_timeout(due - Duration::from_millis(10))
+            .unwrap();
+        assert_eq!(interceptor.poll_timeout(), Some(due));
+
+        // Firing at `due` with real timestamp emits RTCP SenderReport and re-arms within bounds.
+        interceptor.handle_timeout(due).unwrap();
+        assert!(
+            interceptor.poll_write().is_some(),
+            "real-time handle_timeout at due must trigger inner RTCP SenderReport"
+        );
+        let next_due = interceptor
+            .poll_timeout()
+            .expect("timer must re-arm while stream is bound");
+        let next_delta = next_due.duration_since(due);
+        assert!(
+            next_delta >= Duration::from_millis(500) && next_delta <= Duration::from_millis(1501)
+        );
+
+        // Unbinding all streams clears timer (no unconditional re-arm / busy-loop).
+        interceptor.unbind_local_stream(&stream_info);
+        if interceptor.inner.poll_timeout().is_none() {
+            assert!(interceptor.poll_timeout().is_none());
+        }
     }
 
     #[test]

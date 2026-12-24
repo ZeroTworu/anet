@@ -241,6 +241,20 @@ impl FromStr for WrtcMode {
 
 /// Политика телеметрии RTCP и оценки пропускной способности (BWE / TWCC)
 /// для WebRTC PeerConnection.
+/// Режим работы видео-пейсера `media_video`:
+/// - `Adaptive` (по умолчанию): адаптивный AIMD/BWE-пейсер с мягким стартом и разделением
+///   реакции на ошибки сокета (`tx_errors`) и транзиентные паузы JVB (`ForwardedSources: []`);
+/// - `Fixed`: чистый фиксированный EDT micro-pacer строго по `downlink_pacing_ns_per_byte` /
+///   `uplink_pacing_ns_per_byte` без автоотката и старта с 32 Мбит/с.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WrtcPacingMode {
+    #[default]
+    Adaptive,
+    #[serde(alias = "edt")]
+    Fixed,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WrtcBweMode {
@@ -559,19 +573,21 @@ pub fn verify_beacon(
     Ok(verifying_key.verify(&message, &signature).is_ok())
 }
 
-/// Адаптивный микро-пейсер EDT для видеоканала WRTC: защищает штатный клиентский `SO_RCVBUF`
-/// (416 KiB без `sysctl`) от резких всплесков, разделяет реакцию на реальный `stall`
-/// и на шумные провалы `estimatedDownlinkBandwidth` от JVB, запоминает «потолок срыва»
-/// (`stall_ceiling_ns`) и использует адаптивный порог пробинга без дедлока на низких скоростях.
+/// Адаптивный/фиксированный микро-пейсер EDT для видеоканала WRTC: защищает штатный клиентский
+/// `SO_RCVBUF` (416 KiB без `sysctl`) и очередь `CF WARP` от мгновенных бёрстов.
+/// В режиме `WrtcPacingMode::Adaptive` разделяет реальные ошибки отправки (`tx_errors`) и
+/// транзиентные 5-секундные отсечки JVB (`ForwardedSources: []`) без эффекта храповика до 2 Мбит/с;
+/// в режиме `WrtcPacingMode::Fixed` работает строго с заданным `configured_ns_per_byte`.
 #[derive(Debug, Clone)]
 pub struct AdaptiveVideoPacer {
+    mode: WrtcPacingMode,
     min_ns_per_byte: u64,
     max_ns_per_byte: u64,
     initial_ns_per_byte: u64,
-    /// Потолок отката (~6.4 Мбит/с) при падении BWE *без* подтверждённого stall.
+    /// Потолок отката (~10 Мбит/с) при падении BWE или транзиентном stall *без* ошибок сокета.
     bwe_only_max_ns: u64,
     current_ns_per_byte: u64,
-    /// Безопасный коридор (~83% от скорости, вызвавшей реальный stall), постепенно ослабляемый на чистой серии.
+    /// Безопасный коридор при реальной деградации сокета/канала, постепенно ослабляемый на чистой серии.
     stall_ceiling_ns: Option<u64>,
     last_adjust_at: Instant,
     window_bytes: u64,
@@ -582,10 +598,17 @@ pub struct AdaptiveVideoPacer {
 }
 
 impl AdaptiveVideoPacer {
-    /// Создаёт новый адаптивный пейсер. Если `configured_ns_per_byte == 0`, пейсинг отключён.
+    /// Создаёт новый адаптивный пейсер в режиме `WrtcPacingMode::Adaptive`.
     pub fn new(configured_ns_per_byte: u64) -> Self {
+        Self::with_mode(configured_ns_per_byte, WrtcPacingMode::Adaptive)
+    }
+
+    /// Создаёт пейсер с явным выбором режима (`Adaptive` или `Fixed`).
+    /// Если `configured_ns_per_byte == 0`, пейсинг отключён в любом режиме.
+    pub fn with_mode(configured_ns_per_byte: u64, mode: WrtcPacingMode) -> Self {
         if configured_ns_per_byte == 0 {
             return Self {
+                mode,
                 min_ns_per_byte: 0,
                 max_ns_per_byte: 0,
                 initial_ns_per_byte: 0,
@@ -600,17 +623,35 @@ impl AdaptiveVideoPacer {
                 prev_jvb_bwe_bps: None,
             };
         }
-        // Безопасный потолок <= 125 Мбит/с (min_ns >= 64 нс/Б) защищает штатный SO_RCVBUF (416 KiB)
-        // от мгновенных 200+ Мбит/с всплесков даже при агрессивных значениях (18/22) в старых конфигах.
-        let min_ns = configured_ns_per_byte.max(64);
-        // Полный диапазон отката до ~2 Мбит/с (4000 нс/Б) при реальном stall или ошибках сокета.
+
+        if mode == WrtcPacingMode::Fixed {
+            return Self {
+                mode,
+                min_ns_per_byte: configured_ns_per_byte,
+                max_ns_per_byte: configured_ns_per_byte,
+                initial_ns_per_byte: configured_ns_per_byte,
+                bwe_only_max_ns: configured_ns_per_byte,
+                current_ns_per_byte: configured_ns_per_byte,
+                stall_ceiling_ns: None,
+                last_adjust_at: Instant::now(),
+                window_bytes: 0,
+                clean_windows: 0,
+                prev_tx_errors: 0,
+                was_stalled: false,
+                prev_jvb_bwe_bps: None,
+            };
+        }
+
+        // Уважаем явно заданный потолок `configured_ns_per_byte` без скрытого зажима.
+        let min_ns = configured_ns_per_byte;
+        // Полный диапазон отката до ~2 Мбит/с (4000 нс/Б) зарезервирован только под ошибки сокета (`tx_errors`).
         let max_ns = min_ns.max(4_000);
-        // Мягкий старт ~32 Мбит/с (250 нс/Б): не срывает JVB и 416 KiB SO_RCVBUF в первую секунду,
-        // а на чистом канале плавно разгоняется до min_ns.
-        let initial_ns = min_ns.max(250).min(max_ns);
-        // При провале JVB BWE *без* реального stall не душим живой канал глубже ~6.4 Мбит/с (1250 нс/Б).
-        let bwe_only_max_ns = min_ns.max(1_250).min(max_ns);
+        // Мягкий старт ~40 Мбит/с (200 нс/Б) или медленнее, если конфигом задан более консервативный темп.
+        let initial_ns = min_ns.max(200).min(max_ns);
+        // При транзиентном stall / падении JVB BWE без ошибок сокета не душим поток глубже ~10 Мбит/с (800 нс/Б).
+        let bwe_only_max_ns = min_ns.max(800).min(max_ns);
         Self {
+            mode,
             min_ns_per_byte: min_ns,
             max_ns_per_byte: max_ns,
             initial_ns_per_byte: initial_ns,
@@ -643,7 +684,7 @@ impl AdaptiveVideoPacer {
         floor_ns.min(self.max_ns_per_byte)
     }
 
-    /// Фиксирует отправку кадра и обновляет AIMD/BWE-оценку.
+    /// Фиксирует отправку кадра и обновляет AIMD/BWE-оценку (в `Fixed` — сразу возвращает `min_ns_per_byte`).
     /// Возвращает актуальный интервал пейсинга (нc/байт; `0` = отключён).
     pub fn update_and_get_ns_per_byte(
         &mut self,
@@ -653,8 +694,8 @@ impl AdaptiveVideoPacer {
         jvb_bwe_bps: Option<u64>,
         tx_errors: u64,
     ) -> u64 {
-        if self.min_ns_per_byte == 0 {
-            return 0;
+        if self.min_ns_per_byte == 0 || self.mode == WrtcPacingMode::Fixed {
+            return self.min_ns_per_byte;
         }
         self.window_bytes = self.window_bytes.saturating_add(sent_bytes);
 
@@ -680,30 +721,15 @@ impl AdaptiveVideoPacer {
             self.prev_jvb_bwe_bps = Some(bps);
         }
 
-        if entered_stall || new_tx_err {
-            // Реальный stall или ошибка отправки: фиксируем мягкий потолок срыва без монотонного
-            // защёлкивания вниз до 2 Мбит/с на серии транзиентных `ForwardedSources: []` от JVB.
+        if new_tx_err {
+            // Реальная ошибка сокета/переполнение буфера отправки: жёсткий откат и фиксация потолка.
             let pre_ns = self.current_ns_per_byte;
-            let ceil_cap = if new_tx_err {
-                self.max_ns_per_byte
-            } else {
-                self.bwe_only_max_ns
-            };
-            let candidate_ceil = match self.stall_ceiling_ns {
-                // Повторный stall без ошибки сокета: двигаем прежний потолок мягко (+10%),
-                // а не от уже просаженного `current_ns_per_byte` (защита от эффекта храповика).
-                Some(prev_ceil) if !new_tx_err => prev_ceil
-                    .saturating_mul(110)
-                    .saturating_div(100)
-                    .max(prev_ceil.saturating_add(16)),
-                _ => pre_ns
-                    .saturating_mul(115)
-                    .saturating_div(100)
-                    .max(pre_ns.saturating_add(24)),
-            }
-            .min(ceil_cap);
+            let candidate_ceil = pre_ns
+                .saturating_mul(115)
+                .saturating_div(100)
+                .max(pre_ns.saturating_add(24))
+                .min(self.max_ns_per_byte);
             self.stall_ceiling_ns = Some(candidate_ceil);
-
             self.current_ns_per_byte = pre_ns
                 .saturating_mul(150)
                 .saturating_div(100)
@@ -712,14 +738,29 @@ impl AdaptiveVideoPacer {
             self.clean_windows = 0;
             self.window_bytes = 0;
             self.last_adjust_at = now;
+        } else if entered_stall {
+            // Транзиентная пауза на мосту JVB (например 5.00 с `ForwardedSources: []`) без ошибок сокета:
+            // мягкий откат, ограниченный `bwe_only_max_ns` (~10 Мбит/с), без защёлкивания потолка на серии.
+            let pre_ns = self.current_ns_per_byte;
+            let soft_target = pre_ns
+                .saturating_mul(125)
+                .saturating_div(100)
+                .max(pre_ns.saturating_add(25))
+                .min(self.bwe_only_max_ns);
+            if soft_target > self.current_ns_per_byte {
+                self.current_ns_per_byte = soft_target;
+            }
+            self.clean_windows = 0;
+            self.window_bytes = 0;
+            self.last_adjust_at = now;
         } else if sharp_bwe_drop {
             // Резкое падение BWE *без* реального stall: умеренный откат, ограниченный
-            // bwe_only_max_ns (~6.4 Мбит/с), чтобы ложный шум GCC не ронял поток в 1–2 Мбит/с.
+            // bwe_only_max_ns (~10 Мбит/с), чтобы ложный шум GCC не ронял поток.
             let mut target_ns = self
                 .current_ns_per_byte
-                .saturating_mul(130)
+                .saturating_mul(125)
                 .saturating_div(100)
-                .max(self.current_ns_per_byte.saturating_add(30));
+                .max(self.current_ns_per_byte.saturating_add(25));
             if let Some(bps) = valid_bwe {
                 let drop_ns = self.bps_to_ns_per_byte(bps.saturating_mul(90) / 100);
                 if drop_ns > target_ns {
@@ -735,20 +776,23 @@ impl AdaptiveVideoPacer {
         } else if now.duration_since(self.last_adjust_at) >= Duration::from_millis(300) {
             let elapsed = now.duration_since(self.last_adjust_at);
             if is_stalled_now {
-                // Продолжительный stall: дополнительно разгружаем JVB/сокет вплоть до max_ns.
-                self.current_ns_per_byte = self
+                // Во время затяжного JVB stall без `tx_errors` не проваливаемся глубже `bwe_only_max_ns`
+                // (исключает деградацию 250 -> 4000 нс/Б за одну 5-секундную паузу `ForwardedSources: []`).
+                let next_ns = self
                     .current_ns_per_byte
-                    .saturating_mul(115)
+                    .saturating_mul(110)
                     .saturating_div(100)
-                    .min(self.max_ns_per_byte);
+                    .min(self.bwe_only_max_ns);
+                if next_ns > self.current_ns_per_byte {
+                    self.current_ns_per_byte = next_ns;
+                }
                 self.clean_windows = 0;
             } else {
                 let prev_clean = self.clean_windows;
                 let ticks = (elapsed.as_millis() / 300).clamp(1, 20) as u32;
                 self.clean_windows = self.clean_windows.saturating_add(ticks);
 
-                // Раз в 5 чистых 300-мс окон (~1.5 сек без stall) ослабляем потолок срыва:
-                // на 10% обычно и на 15%, когда JVB TWCC держит здоровый потолок (>= 19 Мбит/с).
+                // Раз в 5 чистых 300-мс окон (~1.5 сек без stall) ослабляем потолок после ошибок сокета.
                 if self.clean_windows / 5 > prev_clean / 5 {
                     if let Some(ceil_ns) = self.stall_ceiling_ns {
                         let relax_divisor = if valid_bwe.is_some_and(|b| b >= 19_000_000) {
@@ -766,7 +810,7 @@ impl AdaptiveVideoPacer {
                 }
 
                 // Адаптивный порог пробинга: 25% от теоретического бюджета 300-мс окна текущей
-                // скорости, зажатый в [4 KiB, 64 KiB]. Исключает дедлок на 4000 нс/Б (бюджет 73.2 KiB).
+                // скорости, зажатый в [4 KiB, 64 KiB]. Исключает дедлок на низких скоростях.
                 let window_budget_bytes = 300_000_000u64 / self.current_ns_per_byte.max(1);
                 let probe_threshold_bytes = (window_budget_bytes / 4).clamp(4 * 1024, 64 * 1024);
                 let eff_floor_ns = self.effective_floor_ns();
@@ -779,8 +823,8 @@ impl AdaptiveVideoPacer {
                         .saturating_sub(dec)
                         .max(eff_floor_ns);
                 } else if self.clean_windows >= 5 {
-                    // Низкий трафик / простой (например, после TCP RTO): мягкий decay к безопасному
-                    // стартовому темпу, чтобы пейсер не залипал на 4000 нс/Б после паузы.
+                    // Низкий трафик / простой (например, после TCP RTO или 5с JVB паузы): мягкий decay
+                    // к безопасному стартовому темпу, чтобы пейсер не залипал на медленном темпе.
                     let decay_target = eff_floor_ns.max(self.initial_ns_per_byte);
                     if self.current_ns_per_byte > decay_target {
                         let dec = if elapsed >= Duration::from_secs(3) {
@@ -843,5 +887,33 @@ impl WsFallbackBulkLimiter {
         self.next_at =
             start + Duration::from_nanos((bytes as u64).saturating_mul(self.ns_per_byte));
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_pacer_respects_fixed_and_configured_floor() {
+        let mut fixed = AdaptiveVideoPacer::with_mode(159, WrtcPacingMode::Fixed);
+        assert_eq!(fixed.current_ns_per_byte(), 159);
+        assert_eq!(
+            fixed.update_and_get_ns_per_byte(10_000, true, true, Some(5_000_000), 10),
+            159
+        );
+
+        let mut fast = AdaptiveVideoPacer::with_mode(50, WrtcPacingMode::Adaptive);
+        assert_eq!(fast.min_ns_per_byte, 50);
+        assert_eq!(fast.current_ns_per_byte(), 200);
+        // Transient stall without tx_errors must not lock stall_ceiling_ns or drop below bwe_only_max_ns (800).
+        let after_stall = fast.update_and_get_ns_per_byte(1200, true, false, Some(20_000_000), 0);
+        assert!(after_stall <= 800 && after_stall >= 200);
+        assert!(fast.stall_ceiling_ns.is_none());
+
+        // Real socket tx_error sets stall_ceiling_ns and backs off harder.
+        let after_err = fast.update_and_get_ns_per_byte(1200, false, false, Some(20_000_000), 1);
+        assert!(after_err > after_stall);
+        assert!(fast.stall_ceiling_ns.is_some());
     }
 }
