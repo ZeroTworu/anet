@@ -320,8 +320,12 @@ http2_adaptive_window = true
 # http2_adaptive_window = false # для CDNVideo при жёстком окне edge-узла
 # http2_initial_stream_window_size = 49152
 # http2_initial_connection_window_size = 49152
-http2_max_frame_size = 65536
-http2_max_header_list_size = 65536
+# Активные браузерные значения SETTINGS (1, 3, 4, 5, 6) берутся из [[browser_profiles]], если не заданы ниже.
+# Значение 0 для header_table_size / max_frame_size / max_concurrent_streams отключает отправку соответствующего SETTINGS ID.
+# http2_header_table_size = 65536
+# http2_max_frame_size = 0
+# http2_max_concurrent_streams = 100
+# http2_max_header_list_size = 262144
 http2_keep_alive_interval_secs = 20
 # http2_keep_alive_interval_secs = 15 # для CDN / Cloudflare
 http2_keep_alive_timeout_secs = 10
@@ -479,3 +483,21 @@ heavy_uplink_threshold_bytes = 8192
    * Через `patches/reqwest-boring` (`tls_suppress_close_notify_flag`) и `AhttpClientSlot` в `anet-client-core/src/transport/ahttp.rs` при сетевой ошибке, таймауте или принудительном реконнекте флаг подавления устанавливается в `true`, и слот закрывается без отправки TLS `close_notify` в сломанный канал (при этом поведение по умолчанию на живом HTTP/1.1 не ломается).
 4. **Согласование заголовков `Pragma` и `Priority` с профилями `[[browser_profiles]]`:**
    * Из `BrowserProfile::apply_to_reqwest` убран безусловный `Pragma: no-cache` (управляется через `send_pragma_no_cache`, по умолчанию `false`), а заголовок RFC 9218 `Priority` (`priority_header`) выставляется профильно (`"u=1, i"` для `Chrome` и `Firefox`, и отсутствует для `Safari`).
+---
+
+## Обновление: Akamai HTTP/2 `SETTINGS`, порядок заголовков (`patches/h2`) и MTC/TrustAnchors
+
+1. **Полный контроль кадра HTTP/2 `SETTINGS` (`patches/reqwest-boring`, `anet-common`, `anet-client-core`):**
+   * В `[ahttp]` добавлены опциональные поля `http2_header_table_size` и `http2_max_concurrent_streams`; передача `http2_max_frame_size` в `hyper_util` сделана безусловной (`Option<u32>`), чтобы `None` / `0` отключали дефолтный `SETTINGS_MAX_FRAME_SIZE = 16384` (как у **Chrome** и **Safari**). Ненулевые значения `max_frame_size` ограничиваются допустимым диапазоном RFC 9113 (`16384..=16777215`).
+   * По умолчанию `AhttpClientFactory::build` берёт профиль из `BrowserProfile`:
+     * **Chrome:** `1:65536, 2:0, 4:6291456, 6:262144` (без `3` и `5`);
+     * **Firefox:** `1:65536, 2:0, 4:131072, 5:16384, 6:65536`;
+     * **Safari:** `2:0, 3:100, 4:4194304, 6:65536` (без `1` и `5`).
+   * Все параметры также переопределяются в `[[browser_profiles]]` (`h2_header_table_size`, `h2_max_frame_size`, `h2_max_concurrent_streams`).
+
+2. **Браузерный порядок псевдозаголовков и обычных HTTP/2-заголовков (`patches/h2`):**
+   * Через `[patch.crates-io]` подключён локальный форк `patches/h2` (`h2 0.4.20`), добавляющий `h2::ext::PseudoHeaderOrder` и `h2::ext::HeaderOrder` при HPACK-кодировании (на уровне соединения в `h2::client::Builder` и на уровне отдельных запросов через `http::Extensions`).
+   * `BrowserProfile::build_reqwest_builder` передаёт в `reqwest-boring` профильный порядок псевдозаголовков (`Chrome` `m,a,s,p`, `Firefox` `m,p,a,s`, `Safari` `m,s,p,a`) и дефолтный порядок обычных заголовков (`h2_headers_order`).
+
+3. **TLS-стек `PrebuiltBoringTls` (`[stealth].verify_mtc_certs`, `trust_anchors`):**
+   * Общий `SSL_CTX` в `REQWEST_TLS_CACHE` учитывает флаг `[stealth].verify_mtc_certs = true` (`X509_V_FLAG_USE_MTC_DRAFT_PLANTS_07` + фича `mldsa` в `boring 5.7.2`) и опциональное расширение `TLSEXT_TYPE_trust_anchors` (`0xca34`) из `[[browser_profiles]]`.

@@ -234,12 +234,14 @@ openssl s_client -connect example.com:443 -servername example.com </dev/null 2>/
 * `user_agents` — список строк `User-Agent` (при создании профиля выбирается случайная строка из списка; для Chrome/Edge/YaBrowser автоматически пересчитываются `sec-ch-ua`, `sec-ch-ua-mobile` и `sec-ch-ua-platform`, если они не переопределены явно в `headers`).
 * `headers` — упорядоченный список дополнительных HTTP-заголовков в формате `"Header-Name: value"` (применяется к HTTP/HTTPS запросам в указанном порядке).
 * `ws_headers_order` — порядок заголовков HTTP/1.1 WebSocket Upgrade.
-* `h2_initial_stream_window_size`, `h2_initial_connection_window_size`, `h2_max_header_list_size` — синхронизированные с браузером параметры кадра HTTP/2 `SETTINGS`.
+* `trust_anchors`, `trust_anchor_ids` — включение расширения TLS `TLSEXT_TYPE_trust_anchors` (`0xca34`) и список идентификаторов доверенных якорей (relative OID вроде `"32473.1"` или `hex:`/`0x`-строка).
+* `h2_header_table_size`, `h2_max_frame_size`, `h2_max_concurrent_streams`, `h2_initial_stream_window_size`, `h2_initial_connection_window_size`, `h2_max_header_list_size` — синхронизированные с браузером параметры кадра HTTP/2 `SETTINGS` (`0` отключает отправку соответствующего ID для `header_table_size` / `max_frame_size` / `max_concurrent_streams`).
+* `h2_pseudo_headers_order`, `h2_headers_order` — порядок псевдозаголовков HTTP/2 (`"m,a,s,p"`, `"m,p,a,s"`, `"m,s,p,a"`, `"m,s,a,p"`) и порядок обычных заголовков HTTP/2 в HPACK (`patches/h2`).
 * `send_pragma_no_cache` — отправлять ли устаревший `Pragma: no-cache` в `apply_to_reqwest` (по умолчанию `false`).
 * `priority_header` — профильное значение заголовка RFC 9218 `Priority` (`"u=1, i"` для `Chrome` и `Firefox`, отключён/`"none"` для `Safari`).
 
 ### 5.2. Синхронизация HTTP/2 `SETTINGS` и порядка заголовков WebSocket Upgrade
-* **`AHTTP` (`anet-client-core/src/transport/ahttp.rs`):** если в `[ahttp]` не заданы ручные переопределения окон, транспорт автоматически берёт `h2_initial_stream_window_size`, `h2_initial_connection_window_size` и `h2_max_header_list_size` из активного профиля браузера (`Chrome`: `6 MiB / 15 MiB / 256 KiB`; `Firefox`: `131072 / 12 MiB / 65536`; `Safari`: `4 MiB / 10 MiB / 65536`).
+* **`AHTTP` и `H2 WS` (`ahttp.rs`, `websocket.rs`, `patches/h2`, `patches/reqwest-boring`):** если в `[ahttp]` не заданы ручные переопределения, транспорты автоматически берут из активного профиля браузера полный набор Akamai HTTP/2 `SETTINGS` (`Chrome`: `1:65536, 2:0, 4:6291456, 6:262144` без `3`/`5`; `Firefox`: `1:65536, 2:0, 4:131072, 5:16384, 6:65536`; `Safari`: `2:0, 3:100, 4:4194304, 6:65536` без `1`/`5`), а также порядок псевдозаголовков и обычных заголовков HTTP/2 (per-client и per-request через `http::Extensions`). В `patches/reqwest-boring` параметр `http2_max_frame_size` передаётся в `hyper_util` безусловно (`Option<u32>`), чтобы `None` отключал дефолт `5:16384`.
 * **`WebSocket` (`websocket.rs`, `wrtc/xmpp.rs`, `wrtc/peer.rs`):** порядок заголовков в HTTP/1.1 `GET ... Upgrade: websocket` формируется строго по `ws_headers_order` выбранного профиля (`Chrome` включает `Pragma: no-cache`, `Cache-Control: no-cache`, `User-Agent`, `Upgrade`, `Origin`, `Sec-WebSocket-Version`, `Accept-Encoding`, `Accept-Language`, `Sec-WebSocket-Key`, `Sec-WebSocket-Extensions`; `Firefox` и `Safari` используют свой нативный порядок без нехарактерных заголовков).
 * **100% покрытие HTTP-трафика:** все исходящие HTTP/HTTPS-запросы в рабочей области (`ahttp`, `websocket`, `wrtc/ktalk`, `updater`, `rule_updater`, `connectivity`, `probe_nodes`, `auth_provider`, `control_plane`, `anet-auth/compiler_worker`) создаются исключительно через `BrowserProfile::build_reqwest_builder` + `apply_to_reqwest`.
 
@@ -249,6 +251,7 @@ openssl s_client -connect example.com:443 -servername example.com </dev/null 2>/
 
 ### 6.1. Запуск встроенных модульных тестов
 ```bash
+cargo test --package h2 -- --nocapture
 cargo test --package anet-common boring_tls::tests -- --nocapture
 cargo test --package anet-common http_help::tests -- --nocapture
 cargo test --package anet-client-core config::tests::tls_fingerprint_and_verify_config_resolution -- --nocapture
@@ -328,3 +331,21 @@ tshark -r anet_client_hello.pcap -Y "tls.handshake.type == 1" \
    * В `anet-common/src/wrtc/peer.rs` (`build_webrtc_dtls_certificate`) самоподписанные X.509 сертификаты для DTLS 1.2 формируются средствами `boring::x509::X509Builder` (`CN="WebRTC"`, `UTCTime`, без SAN, 63-битный случайный serial) с выбором алгоритма ключа через `[wrtc].dtls_cert_key_type`.
 4. **Таймаут `reqwest` и заголовки Fetch/H2:**
    * Базовый `connect_timeout` в `BrowserProfile::build_reqwest_builder` поднят с `5` до `15` с (`probe_nodes` и `wrtc` сохраняют свои короткие значения), в `[[browser_profiles]]` вынесены `send_pragma_no_cache` и `priority_header`.
+---
+
+## Обновление: `patches/h2`, Akamai HTTP/2, `TLSEXT_TYPE_trust_anchors` (`0xca34`) и готовность к MTC / ML-DSA
+
+1. **Локальный форк `patches/h2` (`h2 0.4.20` + `[patch.crates-io]`):**
+   * Добавлены `h2::ext::PseudoHeaderOrder` (`Masp`, `Mpas`, `Mspa`, `Msap`) и `h2::ext::HeaderOrder` с поддержкой переупорядочивания на уровне клиента и каждого запроса (`http::Extensions`).
+   * В `.github/workflows/build-components.yaml` шаги `cargo update` дополнены флагом `-p h2`.
+
+2. **Выравнивание `boring` / `boring-sys` / `tokio-boring` на `5.7.2` и `TLSEXT_TYPE_trust_anchors` (`0xca34`):**
+   * Манифест `patches/reqwest-boring/Cargo.toml` выровнен с корневым `Cargo.toml` (`5.6.1` → `5.7.2`), в корневом `Cargo.toml` включена фича `mldsa`.
+   * В `TlsClientConfig` и `[[browser_profiles]]` добавлены `trust_anchors` и `trust_anchor_ids` (парсинг relative OID и `hex:`/`0x`), прокинутые в `SslContextBuilder::set_requested_trust_anchors*` (`0xca34`); добавлен парсинг `trust_anchors_data` в `ParsedClientHello` и юнит-тест `test_trust_anchors_extension_wire_format`.
+
+3. **Готовность верификатора к Merkle Tree Certificates (MTC) и ML-DSA (`[stealth].verify_mtc_certs = true`):**
+   * В `build_x509_store` (`anet-common/src/boring_tls.rs`) при `verify_mtc_certs = true` (значение по умолчанию) на `X509StoreBuilder` устанавливается флаг `X509_V_FLAG_USE_MTC_DRAFT_PLANTS_07`; флаг включён в ключи кэшей `TlsConnectorCacheKey` и `ReqwestTlsCacheKey`.
+   * В `boring_tls::tests::test_mtc_and_mldsa_verifier_readiness` проверяются установка флага MTC в `X509Store` и подпись/проверка `boring::mldsa` (`Algorithm::MlDsa65`).
+
+4. **Предупреждение для белых доменов (`contrib/config/client.toml`, `contrib/client_template.toml`):**
+   * Рядом с `tls_frag_enabled = false` добавлен явный комментарий о необходимости оставлять фрагментацию `ClientHello` отключённой на белых доменах ВКС (`*.ktalk.ru`, `*.ktalk.host`).

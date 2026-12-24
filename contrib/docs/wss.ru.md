@@ -390,3 +390,16 @@ resume_allow_fresh_fallback = true
    * При сбоях рукопожатия, auth/bind-ошибках, `GenCancelled` и принудительном `Disconnected` `close_ws_with_timeout` не вызывается и `poll_shutdown` не шлёт TLS `close_notify` (`close_notify_on_forced_close = false` по умолчанию). При штатной ротации `Rotated` или `TunnelClosed` выполняется чистое закрытие WebSocket и TLS.
 3. **Заголовки `Pragma` и `Priority`:**
    * В отличие от обычных Fetch/REST-запросов (`apply_to_reqwest`), в HTTP/1.1 WebSocket Upgrade для `Chrome` заголовок `Pragma: no-cache` сохранён в соответствии с `ws_headers_order`.
+---
+
+## Обновление: Профильные HTTP/2 `SETTINGS`, порядок заголовков (`patches/h2`) и общий таймаут H2 decoy
+
+1. **Профильные `SETTINGS` и порядок заголовков в `try_open_h2_ws_socket` (`anet-client-core/src/transport/websocket.rs`):**
+   * `h2::client::Builder` теперь настраивается напрямую из активного `BrowserProfile`: выставляются `pseudo_header_order` (`m,a,s,p` для Chrome, `m,p,a,s` для Firefox, `m,s,p,a` для Safari), `header_table_size`, `max_frame_size` (в диапазоне `16384..=16777215`), `max_concurrent_streams` и `header_order`.
+   * В `BrowserProfile::build_h2_ws_request` (RFC 8441 Extended `CONNECT`) и `BrowserProfile::build_h2_decoy_get_request` (фоллбэк `GET /`) к запросам через `http::Extensions` прикрепляются per-request `PseudoHeaderOrder` и профильный `HeaderOrder` (`h2_ws_headers_order` / `h2_decoy_headers_order`, с переопределением через `[[browser_profiles]].h2_headers_order`).
+
+2. **Уточнение бюджета `h2_decoy_timeout_secs` (`@4ff7816`):**
+   * `send_req.ready()`, `send_request` и ожидание ответа `resp_fut` объединены под одним `tokio::time::timeout(decoy_timeout, async { ... })`, чтобы фоллбэк H2 decoy не расходовал двойной бюджет времени из `handshake_timeout_secs`.
+
+3. **TLS-коннекторы `connect_h2_ws_tls_with_config` и `connect_ws_tls_with_config`:**
+   * Разделяют через `TLS_CONNECTOR_CACHE` поддержку `[stealth].verify_mtc_certs = true` (`X509_V_FLAG_USE_MTC_DRAFT_PLANTS_07` / `mldsa` в `boring 5.7.2`) и `TLSEXT_TYPE_trust_anchors` (`0xca34`) из `[[browser_profiles]]`.
