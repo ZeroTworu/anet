@@ -13,33 +13,29 @@
 - [x] **[P0] Chrome-совместимый `RTCCertificate` для DTLS** (`@4812c43`, `anet-common/src/wrtc/peer.rs`, фикс `@41428ab`):
   - Реализована генерация через `boring::x509::X509Builder` (`CN = "WebRTC"`, срок `now - 1d .. now + lifetime_days` в RFC 5280 `UTCTime`, без SAN, 63-битный случайный положительный serial) и передача через `with_certificates(...)` в `WrtcPeer::create` и `create_p2p_channel`.
   - Управляется через `[wrtc]` `dtls_cert_key_type` (`"ecdsa_p256"` по умолчанию, также `"ecdsa_p384"`, `"ed25519"`, `"default"`), `dtls_cert_common_name` (`"WebRTC"`), `dtls_cert_lifetime_days` (`30`). Живая проверка совместимости `ecdsa_p256` / `ecdsa_p384` с JVB — в §4.
-  - **Замечание ревью (`peer.rs:1303-1325`, приоритет низкий):** нормализация Ed25519 PKCS#8 `v2 -> v1` (`@41428ab`) ищет `INNER_PREFIX` по всему буферу через `.windows(INNER_PREFIX.len()).position(...)` и тихо откатывается на исходные `pkcs8_bytes` при несовпадении. Стоит проверять ожидаемую ASN.1-структуру/смещение заголовка и явно логировать/ошибаться при нестандартном формате.
-- [ ] **[P0] Убрать `SNI = "localhost"` из DTLS 1.2 `ClientHello` (`patches/rtc-dtls`)**:
-  - Добавить локальный патч `patches/rtc-dtls` через `[patch.crates-io]` в корневом `Cargo.toml` (сейчас в `patches/` есть только `reqwest-boring` и `rtc-turn`).
-  - При `insecure_skip_verify == true` не подставлять `"localhost"` и полностью опускать расширение SNI (`0x0000`).
-- [x] **[P1] Убрать фиксированный `1.000s` SRTCP-бёрст в `WrtcMode::Ws`** (`@4812c43`, `anet-common/src/wrtc/peer.rs`):
+  - **Замечание ревью (`peer.rs`, приоритет низкий):** *[Закрыто]* — поиск `.windows().position()` и тихий откат заменены на строгий ASN.1 DER-разбор (`parse_der_tlv` / `normalize_ed25519_pkcs8_to_v1`) с проверкой внешнего `SEQUENCE`, версии `v1`/`v2`, OID `1.3.101.112`, внутреннего `OCTET STRING` и опциональных `[0]`/`[1]` полей, явной ошибкой при несовпадении и юнит-тестом `test_normalize_ed25519_pkcs8_strict_der`.
+- [x] **[P0] Убрать `SNI = "localhost"` из DTLS 1.2 `ClientHello` (`patches/rtc-dtls`)**:
+  - Добавлен локальный форк `patches/rtc-dtls` (`0.21.5`) через `[patch.crates-io]` в корневом `Cargo.toml` (обновлены `Cargo.lock` и `.github/workflows/build-components.yaml`).
+  - В `ConfigBuilder::build` (`patches/rtc-dtls/src/config.rs`) при `is_client && server_name.is_empty() && !self.insecure_skip_verify` пропущена подстановка IP / `"localhost"` и предупреждение `conn.remote_addr is empty`: при `insecure_skip_verify == true` расширение SNI (`0x0000`) полностью опускается в `Flight1`/`Flight3` `ClientHello` (проверено тестом `test_insecure_skip_verify_omits_default_localhost_sni`).
+- [x] **[P1] Убрать фиксированный `1.000s` SRTCP-бёрст в `WrtcMode::Ws`** (`@4812c43`, `@4ff7816`, `anet-common/src/wrtc/peer.rs`):
   - В `WrtcMode::Ws` при `[wrtc].rtcp_in_ws_mode = false` (по умолчанию) `effective_bwe_mode` принудительно переключается в `Off` и RTCP Receiver/Sender Reports не регистрируются.
   - При включённом RTCP (`configure_rtcp_reports_with_jitter` + `JitteredRtcpReportInterceptor`) используется RFC 3550 джиттер по `[wrtc].rtcp_report_jitter_percent` (по умолчанию `50` -> `[0.5*T, 1.5*T]`).
-  - **Замечание ревью — нужно поправить (`peer.rs:1475-1489`, приоритет высокий):** в `JitteredRtcpReportInterceptor` 3 бага:
-    1. **Риск busy-loop:** `poll_timeout()` возвращает `self.next_due.or_else(|| self.inner.poll_timeout())`, а `handle_timeout()` работает только внутри `if let Some(due) = self.next_due`. Если `inner` взвёл таймер до `handle_read`/`handle_write`, event loop будет крутиться впустую до прихода пакета.
-    2. **Подмена времени в будущее:** `let inner_now = self.inner.poll_timeout().map_or(now, |d| d.max(now));` передаёт в `self.inner.handle_timeout(inner_now)` timestamp до `+0.5s` вперёд, искажая NTP timestamp / DLSR / `last_sent` в RTCP SR/RR.
-    3. **Лишний перевзвод таймера:** после срабатывания `self.next_due` безусловно перевзводится `Some(now + jittered_duration(...))`, даже если `self.inner.poll_timeout()` вернул `None` (например, все стримы unbound).
-    4. **Покрытие тестом (`peer.rs:4642`):** `test_jittered_rtcp_report_interceptor_bounds` проверяет только первичное взведение — добавить проверки срабатывания `handle_timeout` и unbind.
-    5. **Примечание:** `JitteredRtcpReportInterceptor` активен в `RtcpOnly` и `Twcc` (`peer.rs:2930, 2936`); для A/B-проверки отключается через `rtcp_report_jitter_percent = 0`.
+  - **Замечание ревью (`peer.rs`, приоритет высокий):** *[Закрыто в `@4ff7816` + расширены тесты]* — добавлен `maybe_sync_timer()` во все обработчики (устранён busy-loop), в `inner.handle_timeout(now)` передаётся реальный `now` без сдвига в будущее, `next_due` сбрасывается в `None` при `inner.poll_timeout() == None`; добавлен тест `test_jittered_rtcp_receiver_report_and_exact_timeout_sync` для `ReceiverReport`, точной передачи `now` и безусловного сброса при unbind.
 - [x] **[P1] Передача `[stealth]` TLS-конфига в `turns_proxy.rs` и опциональный `ALPN: stun.turn`** (`@4812c43`, `anet-common/src/wrtc/turns_proxy.rs`, `boring_tls.rs`):
   - В `spawn_turns_udp_proxy` проброшен пользовательский `&TlsClientConfig` из `create_p2p_channel` / `WrtcPeer::create` через `connect_turns_tls_with_config` (`ALPN_KIND_RAW` или `ALPN_KIND_STUN_TURN` при `[wrtc].turns_alpn = true`, по умолчанию `false`).
-- [x] **[P1] Ленивая инициализация `spawn_turns_udp_proxy`** (`@4812c43`, `anet-common/src/wrtc/peer.rs`):
+- [x] **[P1] Ленивая инициализация `spawn_turns_udp_proxy`** (`@4812c43`, `@4ff7816`, `anet-common/src/wrtc/peer.rs`):
   - Добавлен параметр `[wrtc].turns_lazy_proxy = true` по умолчанию и отложенный запуск `DeferredTurnsProxySpec` (`materialize_tier_turns_proxies`): прокси для `turns:`/`stuns:` поднимаются только при переходе к соответствующему эшелону ICE.
-  - **Замечания ревью (`peer.rs:1557-1595, 1668-1725`, приоритет средний):**
-    1. **Оптимистичный `has_turn = true`:** `filter_tier` выставляет `has_turn = true` **до** реального запуска `spawn_turns_udp_proxy`. Если все отложенные TURNS-прокси в тире упадут при спавне (и UDP TURN в этом тире нет), `tier.has_turn` останется `true`, и `create_p2p_channel` может выбрать `RTCIceTransportPolicy::Relay` с **пустым** списком серверов. Пересчитывать `has_turn` после `materialize_tier_turns_proxies` (либо ставить по факту наличия UDP TURN или успешно поднятого прокси).
-    2. **Расхождение с исходным планом:** при `turns_proxy_priority = true` `Tier 2` по-прежнему идёт первым (прокси просто стартуют внутри цикла по тирам, а не заранее). При `turns_proxy_priority = false` оптимизация работает корректно (`Tier 1` не поднимает лишние TURNS-прокси).
+  - **Замечания ревью (`peer.rs`, приоритет средний):** *[Закрыто в `@4ff7816` + добавлены тесты]* — `filter_tier` больше не выставляет `has_turn = true` оптимистично для отложенных `turns:` (флаг ставится только при наличии UDP TURN или после успешного `materialize_tier_turns_proxies`, пустые тиры пропускаются до `RTCIceTransportPolicy::Relay`); поведение `turns_proxy_priority = true` (`Tier 2` первым) является ожидаемым и покрыто тестами `test_build_ice_server_tiers_lazy_proxy_has_turn_accuracy` / `test_materialize_tier_turns_proxies_sets_has_turn_on_spawn`.
 - [x] **[P1] Случайный джиттер сервисных таймеров WRTC** (`@4812c43`, `anet-common/src/wrtc/{peer.rs,xmpp.rs}`, `anet-server/src/servers/wrtc.rs`):
   - Вынесены `[wrtc]` `idle_room_rotation_jitter_percent = 30`, `colibri_ws_ping_interval_secs = 10`, `ws_ping_jitter_percent = 25`, `video_keepalive_jitter_percent = 25` (функция `jittered_duration`).
 - [ ] **[P2 / Стратегически] DTLS 1.3 + `X25519MLKEM768` в WebRTC**:
-  - `rtc-dtls` поддерживает только DTLS 1.2. Потребуется либо апстрим-поддержка в `webrtc-rs/rtc`, либо альтернативная DTLS-реализация (например, поверх BoringSSL).
-- [ ] **[P2 / Оценка `0.21.4` → `0.21.5`] Оценить новые возможности `rtc`/`webrtc 0.21.5`:** *(репозиторий уже на `0.21.5`, формулировка `0.21.4` устарела)*
-  - `UDPMux` / `TCPMux` (`webrtc` #942 / #919) и нативный TURN-over-TCP в релее (`webrtc` #907) против локального `turns_proxy.rs`.
-  - `H264Payloader::preserve_nalus` (`rtc` #370 / #379), SNAP/SPED (`rtc` #364 / #365).
+  - `rtc-dtls` (`0.21.5`) поддерживает только DTLS 1.2. Потребуется либо апстрим-поддержка в `webrtc-rs/rtc`, либо альтернативная DTLS-реализация (например, поверх BoringSSL).
+  - *(не выполнялось; **блокер в ч.3**: §3 п.1 «QUIC (`quinn 0.11.11` + `rustls 0.23.31`)» и единая миграция PQC-криптостека в §3 — общий workspace-провайдер `rustls` в `Cargo.toml`/`anet-common/Cargo.toml` всё ещё закреплён на `ring` без `aws-lc-rs`/`X25519MLKEM768`, а переключение криптопровайдера и согласование PQC в транспорте/ядре ANet выделены в §3)*.
+- [x] **[P2 / Оценка `0.21.5`] Оценка новых возможностей `rtc`/`webrtc 0.21.5`:**
+  - `UDPMux` / `TCPMux`: реализованы только в `webrtc 0.21.5` (`PeerConnectionDriver`), тогда как ANet работает напрямую через Sans-IO `rtc 0.21.5` (где есть лишь закомментированная заглушка `SetICETCPMux`) с мультисокетным UDP (`udp_ice_socket_count`).
+  - Нативный TURN-over-TCP/TLS (`webrtc` #907): в `webrtc 0.21.5` использует `rtc::turn::tls` поверх `rustls` без контроля TLS-отпечатка/ALPN, поэтому для обхода ТСПУ остаётся `turns_proxy.rs` поверх BoringSSL (`boring_tls.rs`).
+  - `H264Payloader::preserve_nalus`: не применяется (видеотранспорт ANet использует VP8).
+  - `SNAP` / `SPED` (`with_ice_sped`, `with_sctp_snap` в `rtc 0.21.5`): черновые IETF-расширения (`a=ice-options:sped`, `a=sctp-init`), не требуются JVB и добавляют не-браузерные SDP-маркеры — оставляем выключенными.
 
 ---
 
@@ -110,15 +106,15 @@
 
 Для быстрой передачи другой модели — точечные правки, которые стоит закрыть перед/вместе с Wave 2:
 
-- [ ] **[Bug / Высокий] `JitteredRtcpReportInterceptor` (`anet-common/src/wrtc/peer.rs:1475-1489`):**
-  - Устранить busy-loop в `poll_timeout`/`handle_timeout`, не передавать timestamp из будущего (`d.max(now)`) в `self.inner.handle_timeout(...)`, не перевзводить `self.next_due` при `self.inner.poll_timeout() == None`, расширить тест `test_jittered_rtcp_report_interceptor_bounds`.
-- [ ] **[Bug / Средний] `turns_lazy_proxy` и `has_turn` (`anet-common/src/wrtc/peer.rs:1557-1595, 1668-1725`):**
-  - Не выставлять `has_turn = true` оптимистично до успешного `spawn_turns_udp_proxy`; при `turns_proxy_priority = true` уточнить/задокументировать, что `Tier 2` всё равно стартует первым.
+- [x] **[Bug / Высокий] `JitteredRtcpReportInterceptor` (`anet-common/src/wrtc/peer.rs`):**
+  - Закрыто в `@4ff7816` + расширены тесты: добавлен `maybe_sync_timer()`, убрана подмена `now` в будущее и перевзвод при `None`, добавлен тест `test_jittered_rtcp_receiver_report_and_exact_timeout_sync`.
+- [x] **[Bug / Средний] `turns_lazy_proxy` и `has_turn` (`anet-common/src/wrtc/peer.rs`):**
+  - Закрыто в `@4ff7816` + добавлены тесты: `has_turn` выставляется только для UDP TURN или после успешного `materialize_tier_turns_proxies`, пустые тиры пропускаются; добавлены `test_build_ice_server_tiers_lazy_proxy_has_turn_accuracy` и `test_materialize_tier_turns_proxies_sets_has_turn_on_spawn`.
 - [x] **[Perf / Надёжность / Средний] Бюджет `h2_decoy_timeout_secs` (`anet-client-core/src/transport/websocket.rs:472-490`):**
   - Закрыто в `@4ff7816`: общий `tokio::time::timeout(decoy_timeout, async { ... })` на `send_req.ready()` + `send_request` + `resp_fut`.
 - [x] **[Correctness / Средний] `AhttpClientSlot::suppress_and_rebuild` (`anet-client-core/src/transport/ahttp.rs:205-211, 1122-1175` + `patches/reqwest-boring/src/connect.rs:1786`):**
   - Закрыто в `@4ff7816`: `slot_warmed[slot_idx].0` сбрасывается при пересборке `reqwest::Client`, в `patches/reqwest-boring/src/connect.rs:1786` используется `Ordering::Acquire`; общий `Arc<AtomicBool>` в пределах старого `Client` слота оставлен как компромисс (`reqwest` не даёт per-socket shutdown hook).
-- [ ] **[Hardening / Низкий] Нормализация Ed25519 PKCS#8 `v2 -> v1` (`anet-common/src/wrtc/peer.rs:1303-1325`):**
-  - Заменить поиск `.windows(...).position(...)` по всему буферу на строгую проверку заголовка/ASN.1-смещения.
+- [x] **[Hardening / Низкий] Нормализация Ed25519 PKCS#8 `v2 -> v1` (`anet-common/src/wrtc/peer.rs`):**
+  - Закрыто: поиск `.windows(...).position(...)` заменён на строгий ASN.1 DER-разбор (`parse_der_tlv` / `normalize_ed25519_pkcs8_to_v1`) с явной ошибкой и юнит-тестом `test_normalize_ed25519_pkcs8_strict_der`.
 - [ ] **[Процесс] Локальная проверка перед пушем:**
   - `4812c43` был запушен без компиляции (`[skip ci]` в `2f72069`, далее 4 фикс-коммита `a56155d..41428ab`). Для Wave 2 — прогонять `cargo test` локально или хотя бы не метить кодовые коммиты `[skip ci]`.

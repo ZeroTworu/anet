@@ -96,6 +96,7 @@ incremental = false
 opt-level = 3
 
 [patch.crates-io]
+rtc-dtls = { path = "patches/rtc-dtls" }
 rtc-turn = { path = "patches/rtc-turn" }
 reqwest-boring = { path = "patches/reqwest-boring" }
 h2 = { path = "patches/h2" }

@@ -8276,8 +8276,6 @@ dependencies = [
 [[package]]
 name = "rtc-dtls"
 version = "0.21.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4435dc4ec580ec5faa26bd987deb1fbf60d8f77a4eaed4c12de385751ea796e9"
 dependencies = [
  "bytecheck 0.8.3",
  "byteorder",

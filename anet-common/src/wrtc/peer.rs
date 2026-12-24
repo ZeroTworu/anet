@@ -1321,6 +1321,125 @@ fn format_x509_utc(unix_secs: i64) -> String {
     }
 }
 
+fn parse_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = input.split_first()?;
+    let (&len_byte, rest) = rest.split_first()?;
+    let (len, body_and_tail) = if len_byte & 0x80 == 0 {
+        (usize::from(len_byte), rest)
+    } else {
+        let num_bytes = usize::from(len_byte & 0x7f);
+        if num_bytes == 0 || num_bytes > std::mem::size_of::<usize>() || rest.len() < num_bytes {
+            return None;
+        }
+        let (len_bytes, tail) = rest.split_at(num_bytes);
+        if len_bytes[0] == 0 {
+            return None;
+        }
+        let mut len = 0usize;
+        for &b in len_bytes {
+            len = (len << 8) | usize::from(b);
+        }
+        if len < 0x80 {
+            return None;
+        }
+        (len, tail)
+    };
+    if body_and_tail.len() < len {
+        return None;
+    }
+    let (value, trailing) = body_and_tail.split_at(len);
+    Some((tag, value, trailing))
+}
+
+/// Строго валидирует ASN.1 DER-структуру PKCS#8 (v1 RFC 8410 или v2 RFC 5958 от `ring`)
+/// и возвращает каноничный 48-байтный PKCS#8 v1 для BoringSSL `d2i_PKCS8_PRIV_KEY_INFO`.
+fn normalize_ed25519_pkcs8_to_v1(pkcs8_bytes: &[u8]) -> AnyhowResult<Vec<u8>> {
+    const ED25519_ALG_ID_VALUE: &[u8] = &[0x06, 0x03, 0x2b, 0x65, 0x70];
+    const V1_HEADER: &[u8] = &[
+        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
+        0x20,
+    ];
+
+    let (outer_tag, seq_body, outer_tail) = parse_der_tlv(pkcs8_bytes)
+        .ok_or_else(|| anyhow!("Ed25519 PKCS#8 outer DER TLV is malformed"))?;
+    if outer_tag != 0x30 || !outer_tail.is_empty() {
+        bail!(
+            "Ed25519 PKCS#8 must be a single outer SEQUENCE (tag=0x{outer_tag:02x}, trailing={})",
+            outer_tail.len()
+        );
+    }
+
+    let (ver_tag, ver_val, after_ver) = parse_der_tlv(seq_body)
+        .ok_or_else(|| anyhow!("Ed25519 PKCS#8 version TLV is malformed"))?;
+    if ver_tag != 0x02 || ver_val.len() != 1 || (ver_val[0] != 0x00 && ver_val[0] != 0x01) {
+        bail!("Unsupported Ed25519 PKCS#8 version: tag=0x{ver_tag:02x}, val={ver_val:02x?}");
+    }
+    let version = ver_val[0];
+
+    let (alg_tag, alg_val, after_alg) = parse_der_tlv(after_ver)
+        .ok_or_else(|| anyhow!("Ed25519 PKCS#8 AlgorithmIdentifier TLV is malformed"))?;
+    if alg_tag != 0x30 || alg_val != ED25519_ALG_ID_VALUE {
+        bail!(
+            "Unexpected Ed25519 PKCS#8 AlgorithmIdentifier: tag=0x{alg_tag:02x}, val={alg_val:02x?}"
+        );
+    }
+
+    let (priv_tag, priv_val, mut tail) = parse_der_tlv(after_alg)
+        .ok_or_else(|| anyhow!("Ed25519 PKCS#8 privateKey TLV is malformed"))?;
+    if priv_tag != 0x04 {
+        bail!("Ed25519 PKCS#8 privateKey must be OCTET STRING, got tag=0x{priv_tag:02x}");
+    }
+    let (inner_tag, seed, inner_tail) = parse_der_tlv(priv_val)
+        .ok_or_else(|| anyhow!("Ed25519 PKCS#8 inner CurvePrivateKey TLV is malformed"))?;
+    if inner_tag != 0x04 || seed.len() != 32 || !inner_tail.is_empty() {
+        bail!(
+            "Unexpected Ed25519 PKCS#8 inner key OCTET STRING (tag=0x{inner_tag:02x}, len={}, trailing={})",
+            seed.len(),
+            inner_tail.len()
+        );
+    }
+
+    if version == 0x00 {
+        if !tail.is_empty() {
+            bail!(
+                "Ed25519 PKCS#8 v1 must not contain trailing fields ({} bytes)",
+                tail.len()
+            );
+        }
+    } else {
+        if let Some((tag, _, rest)) = parse_der_tlv(tail) {
+            if tag == 0xa0 {
+                tail = rest;
+            }
+        }
+        if !tail.is_empty() {
+            let (pub_tag, pub_val, after_pub) = parse_der_tlv(tail)
+                .ok_or_else(|| anyhow!("Ed25519 PKCS#8 v2 trailing TLV is malformed"))?;
+            if pub_tag != 0x81 && pub_tag != 0xa1 {
+                bail!("Unexpected Ed25519 PKCS#8 v2 trailing tag=0x{pub_tag:02x}");
+            }
+            if pub_tag == 0x81 && (pub_val.len() != 33 || pub_val[0] != 0x00) {
+                bail!(
+                    "Unexpected Ed25519 PKCS#8 v2 publicKey BIT STRING layout (len={})",
+                    pub_val.len()
+                );
+            }
+            tail = after_pub;
+        }
+        if !tail.is_empty() {
+            bail!(
+                "Ed25519 PKCS#8 v2 contains unexpected trailing bytes ({} bytes)",
+                tail.len()
+            );
+        }
+    }
+
+    let mut v1 = Vec::with_capacity(V1_HEADER.len() + 32);
+    v1.extend_from_slice(V1_HEADER);
+    v1.extend_from_slice(seed);
+    Ok(v1)
+}
+
 /// Генерирует Chrome-совместимый самоподписанный DTLS X.509 сертификат WebRTC:
 /// по умолчанию `ECDSA P-256` (`CN="WebRTC"`, без SAN, срок 30 дней, UTCTime, положительный serial).
 /// При `dtls_cert_key_type = "default"` возвращает `Ok(None)` (стандартная генерация `rtc`).
@@ -1360,26 +1479,10 @@ fn build_webrtc_dtls_certificate(wrtc_cfg: &WrtcConfig) -> AnyhowResult<Option<R
         .ok_or_else(|| anyhow!("DTLS signing key is non-exportable"))?;
     let pkcs8_bytes = pkcs8_der.as_ref();
     let normalized_ed25519: Option<Vec<u8>> = if matches!(sig_alg, CertSigAlg::Ed25519) {
-        // ring exports Ed25519 as PKCS#8 v2 (OneAsymmetricKey with trailing publicKey),
-        // while BoringSSL d2i_PKCS8_PRIV_KEY_INFO expects RFC 8410 PKCS#8 v1 (48 bytes).
-        const INNER_PREFIX: &[u8] = &[
-            0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
-        ];
-        const V1_HEADER: &[u8] = &[
-            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
-            0x04, 0x20,
-        ];
-        pkcs8_bytes
-            .windows(INNER_PREFIX.len())
-            .position(|w| w == INNER_PREFIX)
-            .and_then(|idx| {
-                let seed_start = idx + INNER_PREFIX.len();
-                let seed = pkcs8_bytes.get(seed_start..seed_start + 32)?;
-                let mut v1 = Vec::with_capacity(V1_HEADER.len() + 32);
-                v1.extend_from_slice(V1_HEADER);
-                v1.extend_from_slice(seed);
-                Some(v1)
-            })
+        Some(normalize_ed25519_pkcs8_to_v1(pkcs8_bytes).map_err(|e| {
+            warn!("[WRTC DTLS] Ed25519 PKCS#8 normalization failed: {e}");
+            e
+        })?)
     } else {
         None
     };
@@ -4872,6 +4975,248 @@ mod tests {
         if interceptor.inner.poll_timeout().is_none() {
             assert!(interceptor.poll_timeout().is_none());
         }
+    }
+
+    #[test]
+    fn test_normalize_ed25519_pkcs8_strict_der() {
+        let seed = [0x42u8; 32];
+        let mut v1 = vec![
+            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+            0x04, 0x20,
+        ];
+        v1.extend_from_slice(&seed);
+        assert_eq!(normalize_ed25519_pkcs8_to_v1(&v1).unwrap(), v1);
+
+        // ring-style PKCS#8 v2 OneAsymmetricKey with [1] BIT STRING publicKey.
+        let mut v2 = vec![
+            0x30, 0x51, 0x02, 0x01, 0x01, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+            0x04, 0x20,
+        ];
+        v2.extend_from_slice(&seed);
+        v2.extend_from_slice(&[0x81, 0x21, 0x00]);
+        v2.extend_from_slice(&[0x99u8; 32]);
+        assert_eq!(normalize_ed25519_pkcs8_to_v1(&v2).unwrap(), v1);
+
+        // Must reject shifted pattern inside arbitrary bytes (no .windows().position() false positive).
+        let mut shifted = vec![0x30, 0x2f, 0x02, 0x01, 0x00, 0xff];
+        shifted.extend_from_slice(&[
+            0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+        ]);
+        shifted.extend_from_slice(&seed);
+        assert!(normalize_ed25519_pkcs8_to_v1(&shifted).is_err());
+
+        // Must reject trailing garbage on v1 or v2.
+        let mut v1_trailing = v1.clone();
+        v1_trailing[1] += 1;
+        v1_trailing.push(0x00);
+        assert!(normalize_ed25519_pkcs8_to_v1(&v1_trailing).is_err());
+    }
+
+    #[test]
+    fn test_jittered_rtcp_receiver_report_and_exact_timeout_sync() {
+        struct MockReportInner {
+            min_interval: Duration,
+            next_due: Option<Instant>,
+            observed_timeout_nows: Vec<Instant>,
+            rearm_after_timeout: bool,
+        }
+
+        impl SansioProtocol<TaggedPacket, TaggedPacket, ()> for MockReportInner {
+            type Rout = TaggedPacket;
+            type Wout = TaggedPacket;
+            type Eout = ();
+            type Error = RtcError;
+            type Time = Instant;
+
+            fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
+                if self.next_due.is_none() {
+                    self.next_due = Some(msg.now + self.min_interval);
+                }
+                Ok(())
+            }
+            fn poll_read(&mut self) -> Option<Self::Rout> {
+                None
+            }
+            fn handle_write(&mut self, _msg: TaggedPacket) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn poll_write(&mut self) -> Option<Self::Wout> {
+                None
+            }
+            fn handle_timeout(&mut self, now: Instant) -> Result<(), Self::Error> {
+                self.observed_timeout_nows.push(now);
+                self.next_due = if self.rearm_after_timeout {
+                    Some(now + self.min_interval)
+                } else {
+                    None
+                };
+                Ok(())
+            }
+            fn poll_timeout(&mut self) -> Option<Instant> {
+                self.next_due
+            }
+        }
+
+        impl Interceptor for MockReportInner {
+            fn bind_local_stream(&mut self, _info: &StreamInfo) {}
+            fn unbind_local_stream(&mut self, _info: &StreamInfo) {
+                self.next_due = None;
+            }
+            fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
+            fn unbind_remote_stream(&mut self, _info: &StreamInfo) {
+                self.next_due = None;
+            }
+        }
+
+        let base = Duration::from_secs(1);
+        let min_inner = JitteredRtcpReportInterceptor::<()>::min_interval_for(base, 50);
+        assert_eq!(min_inner, Duration::from_millis(500));
+        assert_eq!(
+            JitteredRtcpReportInterceptor::<()>::min_interval_for(base, 99),
+            Duration::from_millis(50)
+        );
+
+        let inner = MockReportInner {
+            min_interval: min_inner,
+            next_due: None,
+            observed_timeout_nows: Vec::new(),
+            rearm_after_timeout: false,
+        };
+        let mut mock_jitter = JitteredRtcpReportInterceptor::new(inner, base, min_inner, 50);
+        let stream_info = StreamInfo {
+            ssrc: 0x55667788,
+            clock_rate: 90_000,
+            ..Default::default()
+        };
+        mock_jitter.bind_remote_stream(&stream_info);
+        let t0 = Instant::now();
+        let pkt = TaggedPacket {
+            now: t0,
+            transport: Default::default(),
+            message: rtc::interceptor::AttributedPacket::new(rtc::interceptor::Packet::Rtp(
+                RtpPacket {
+                    header: RtpHeader {
+                        version: 2,
+                        payload_type: 96,
+                        sequence_number: 1,
+                        timestamp: 1000,
+                        ssrc: 0x55667788,
+                        ..Default::default()
+                    },
+                    payload: Bytes::from_static(&[0x90, 0x80, 0x80, 0x01]),
+                },
+            )),
+        };
+        mock_jitter.handle_read(pkt).unwrap();
+        let due = mock_jitter.poll_timeout().expect("timer must be armed");
+        assert!(due >= t0 + Duration::from_millis(500));
+
+        // When fired at `due`, inner must receive exact `due` (never future-shifted) and clear `next_due`.
+        mock_jitter.handle_timeout(due).unwrap();
+        assert_eq!(mock_jitter.inner.observed_timeout_nows, vec![due]);
+        assert!(mock_jitter.poll_timeout().is_none());
+
+        // ReceiverReport integration smoke check.
+        let mut rr = JitteredRtcpReportInterceptor::new(
+            ReceiverReportBuilder::new().with_interval(min_inner).build(),
+            base,
+            min_inner,
+            50,
+        );
+        rr.bind_remote_stream(&stream_info);
+        rr.handle_read(TaggedPacket {
+            now: t0,
+            transport: Default::default(),
+            message: rtc::interceptor::AttributedPacket::new(rtc::interceptor::Packet::Rtp(
+                RtpPacket {
+                    header: RtpHeader {
+                        version: 2,
+                        payload_type: 96,
+                        sequence_number: 2,
+                        timestamp: 2000,
+                        ssrc: 0x55667788,
+                        ..Default::default()
+                    },
+                    payload: Bytes::from_static(&[0x90, 0x80, 0x80, 0x01]),
+                },
+            )),
+        })
+        .unwrap();
+        let _ = rr.poll_read();
+        let rr_due = rr.poll_timeout().expect("ReceiverReport timer must arm");
+        rr.handle_timeout(rr_due).unwrap();
+        assert!(rr.poll_write().is_some());
+    }
+
+    #[test]
+    fn test_build_ice_server_tiers_lazy_proxy_has_turn_accuracy() {
+        let mut wrtc_cfg = WrtcConfig::default();
+        wrtc_cfg.turns_lazy_proxy = true;
+        wrtc_cfg.turns_proxy_priority = false;
+        let tls_cfg = get_default_tls_config();
+
+        let stun = XmppIceServer {
+            urls: vec!["stun:198.51.100.1:3478".to_string()],
+            username: String::new(),
+            credential: String::new(),
+            host: "198.51.100.1".to_string(),
+            port: 3478,
+            is_turn: false,
+            is_tcp_or_tls: false,
+            resolved_ips: vec!["198.51.100.1".parse().unwrap()],
+        };
+        let turns = XmppIceServer {
+            urls: vec!["turns:turn.example:443?transport=tcp".to_string()],
+            username: "u".to_string(),
+            credential: "p".to_string(),
+            host: "turn.example".to_string(),
+            port: 443,
+            is_turn: true,
+            is_tcp_or_tls: true,
+            resolved_ips: vec!["198.51.100.2".parse().unwrap()],
+        };
+
+        let (tiers, proxies) =
+            build_ice_server_tiers(&[stun, turns.clone()], &wrtc_cfg, true, false, &tls_cfg);
+        assert!(proxies.is_empty(), "lazy mode must not spawn proxies eagerly");
+        assert_eq!(tiers[0].label, "Tier 1: UDP STUN + UDP TURN");
+        assert!(!tiers[0].has_turn);
+        assert_eq!(tiers[1].label, "Tier 2: STUN + TURN + TURNS");
+        assert!(!tiers[1].has_turn, "deferred TURNS must not set has_turn before spawn");
+        assert_eq!(tiers[1].deferred_turns.len(), 1);
+
+        // Priority mode puts Tier 2 first, still deferring spawn until tier iteration.
+        let (prio_tiers, prio_proxies) =
+            build_ice_server_tiers(&[turns], &wrtc_cfg, true, true, &tls_cfg);
+        assert!(prio_proxies.is_empty());
+        assert_eq!(prio_tiers[0].label, "Tier 2: STUN + TURN + TURNS (priority)");
+        assert!(!prio_tiers[0].has_turn);
+        assert!(prio_tiers[0].servers.is_empty());
+        assert_eq!(prio_tiers[0].deferred_turns.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_materialize_tier_turns_proxies_sets_has_turn_on_spawn() {
+        let mut wrtc_cfg = WrtcConfig::default();
+        wrtc_cfg.turns_lazy_proxy = true;
+        let tls_cfg = get_default_tls_config();
+        let turns = XmppIceServer {
+            urls: vec!["turns:turn.example:443?transport=tcp".to_string()],
+            username: "u".to_string(),
+            credential: "p".to_string(),
+            host: "turn.example".to_string(),
+            port: 443,
+            is_turn: true,
+            is_tcp_or_tls: true,
+            resolved_ips: vec!["127.0.0.1".parse().unwrap()],
+        };
+        let (mut tiers, mut proxies) =
+            build_ice_server_tiers(&[turns], &wrtc_cfg, true, true, &tls_cfg);
+        assert!(!tiers[0].has_turn);
+        materialize_tier_turns_proxies(&mut tiers[0], &mut proxies, &tls_cfg, false);
+        assert!(tiers[0].has_turn);
+        assert_eq!(tiers[0].servers.len(), 1);
+        assert_eq!(proxies.len(), 1);
     }
 
     #[test]
