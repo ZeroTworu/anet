@@ -313,6 +313,7 @@ pub fn sample_server(id: Uuid, name: &str) -> servers::Model {
         ahttp_url: None,
         wrtc_url: None,
         wrtc_mode: None,
+        doh_url: None,
         ssh_user: None,
         created_at: now,
         updated_at: now,
