@@ -1332,9 +1332,13 @@ pub struct DohConfig {
     pub max_prio_queue_len: usize,
     pub arq_enabled: bool,
     pub dup_count: usize,
+    pub dup_single_chunk_data: bool,
+    pub dup_pure_tcp_acks: bool,
+    pub coalesce_pure_tcp_acks: bool,
     pub dup_hs: bool,
     pub hold_ms: u64,
     pub duplex_buffer_bytes: usize,
+    pub tunnel_writer_queue_capacity: usize,
 
     // --- HTTP/2 клиент и пул ---
     pub http_tx_pool_max_idle: usize,
@@ -1355,6 +1359,8 @@ pub struct DohConfig {
     pub udp_rx_buf_size: usize,
     pub return_udp_socket_on_timeout: bool,
     pub staggered_backup_delay_ms: u64,
+    pub cooldown_fallback_delay_ms: u64,
+    pub adaptive_timeout_rtt_mult_x100: u64,
     pub probe_attempt_timeout_ms: u64,
     pub probe_retries_per_step: usize,
 
@@ -1364,10 +1370,17 @@ pub struct DohConfig {
     pub hs_recv_poll_interval_ms: u64,
     pub hs_max_payload_margin: usize,
 
-    // --- Uplink диспатчер и адаптивный ARQ (SRTT / RTTVAR) ---
+    // --- Uplink диспатчер, AIMD congestion control и адаптивный ARQ (SRTT / RTTVAR) ---
     pub uplink_attempt_timeout_ms: u64,
     pub tx_concurrency: usize,
     pub prio_concurrency: usize,
+    pub retransmit_concurrency: usize,
+    pub retransmit_dup_count: usize,
+    pub max_total_inflight_queries: usize,
+    pub aimd_min_inflight: usize,
+    pub aimd_initial_inflight: usize,
+    pub aimd_backoff_permille: u64,
+    pub aimd_recovery_interval_ms: u64,
     pub uplink_batch_max_packets: usize,
     pub uplink_arq_rto_initial_ms: u64,
     pub uplink_arq_rto_min_ms: u64,
@@ -1388,9 +1401,11 @@ pub struct DohConfig {
     // --- Адаптивный Downlink Poller (PingManager) ---
     pub poll_max_concurrency: usize,
     pub poll_idle_concurrency: usize,
+    pub poll_uplink_wake_workers: usize,
     pub poll_attempt_timeout_ms: u64,
     pub poll_idle_min_interval_ms: u64,
     pub poll_idle_max_interval_ms: u64,
+    pub poll_burst_empty_interval_ms: u64,
     pub poll_active_window_ms: u64,
     pub poll_error_backoff_min_ms: u64,
     pub poll_error_backoff_max_ms: u64,
@@ -1405,9 +1420,14 @@ impl Default for DohConfig {
             max_prio_queue_len: anet_common::consts::DOH_DEFAULT_MAX_PRIO_QUEUE_LEN,
             arq_enabled: anet_common::consts::DOH_DEFAULT_ARQ_ENABLED,
             dup_count: anet_common::consts::DOH_DEFAULT_DUP_COUNT,
+            dup_single_chunk_data: anet_common::consts::DOH_DEFAULT_DUP_SINGLE_CHUNK_DATA,
+            dup_pure_tcp_acks: anet_common::consts::DOH_DEFAULT_DUP_PURE_TCP_ACKS,
+            coalesce_pure_tcp_acks: anet_common::consts::DOH_DEFAULT_COALESCE_PURE_TCP_ACKS,
             dup_hs: anet_common::consts::DOH_DEFAULT_DUP_HS,
             hold_ms: anet_common::consts::DOH_DEFAULT_HOLD_MS,
             duplex_buffer_bytes: anet_common::consts::DOH_DEFAULT_DUPLEX_BUFFER_BYTES,
+            tunnel_writer_queue_capacity:
+                anet_common::consts::DOH_DEFAULT_TUNNEL_WRITER_QUEUE_CAPACITY,
 
             http_tx_pool_max_idle: anet_common::consts::DOH_DEFAULT_HTTP_TX_POOL_MAX_IDLE,
             http_rx_pool_max_idle: anet_common::consts::DOH_DEFAULT_HTTP_RX_POOL_MAX_IDLE,
@@ -1430,6 +1450,10 @@ impl Default for DohConfig {
             return_udp_socket_on_timeout:
                 anet_common::consts::DOH_DEFAULT_RETURN_UDP_SOCKET_ON_TIMEOUT,
             staggered_backup_delay_ms: anet_common::consts::DOH_DEFAULT_STAGGERED_BACKUP_DELAY_MS,
+            cooldown_fallback_delay_ms:
+                anet_common::consts::DOH_DEFAULT_COOLDOWN_FALLBACK_DELAY_MS,
+            adaptive_timeout_rtt_mult_x100:
+                anet_common::consts::DOH_DEFAULT_ADAPTIVE_TIMEOUT_RTT_MULT_X100,
             probe_attempt_timeout_ms: anet_common::consts::DOH_DEFAULT_PROBE_ATTEMPT_TIMEOUT_MS,
             probe_retries_per_step: anet_common::consts::DOH_DEFAULT_PROBE_RETRIES_PER_STEP,
 
@@ -1442,6 +1466,14 @@ impl Default for DohConfig {
             uplink_attempt_timeout_ms: anet_common::consts::DOH_DEFAULT_UPLINK_ATTEMPT_TIMEOUT_MS,
             tx_concurrency: anet_common::consts::DOH_DEFAULT_TX_CONCURRENCY,
             prio_concurrency: anet_common::consts::DOH_DEFAULT_PRIO_CONCURRENCY,
+            retransmit_concurrency: anet_common::consts::DOH_DEFAULT_RETRANSMIT_CONCURRENCY,
+            retransmit_dup_count: anet_common::consts::DOH_DEFAULT_RETRANSMIT_DUP_COUNT,
+            max_total_inflight_queries:
+                anet_common::consts::DOH_DEFAULT_MAX_TOTAL_INFLIGHT_QUERIES,
+            aimd_min_inflight: anet_common::consts::DOH_DEFAULT_AIMD_MIN_INFLIGHT,
+            aimd_initial_inflight: anet_common::consts::DOH_DEFAULT_AIMD_INITIAL_INFLIGHT,
+            aimd_backoff_permille: anet_common::consts::DOH_DEFAULT_AIMD_BACKOFF_PERMILLE,
+            aimd_recovery_interval_ms: anet_common::consts::DOH_DEFAULT_AIMD_RECOVERY_INTERVAL_MS,
             uplink_batch_max_packets: anet_common::consts::DOH_DEFAULT_UPLINK_BATCH_MAX_PACKETS,
             uplink_arq_rto_initial_ms: anet_common::consts::DOH_DEFAULT_UPLINK_ARQ_RTO_INITIAL_MS,
             uplink_arq_rto_min_ms: anet_common::consts::DOH_DEFAULT_UPLINK_ARQ_RTO_MIN_MS,
@@ -1462,9 +1494,12 @@ impl Default for DohConfig {
 
             poll_max_concurrency: anet_common::consts::DOH_DEFAULT_POLL_MAX_CONCURRENCY,
             poll_idle_concurrency: anet_common::consts::DOH_DEFAULT_POLL_IDLE_CONCURRENCY,
+            poll_uplink_wake_workers: anet_common::consts::DOH_DEFAULT_POLL_UPLINK_WAKE_WORKERS,
             poll_attempt_timeout_ms: anet_common::consts::DOH_DEFAULT_POLL_ATTEMPT_TIMEOUT_MS,
             poll_idle_min_interval_ms: anet_common::consts::DOH_DEFAULT_POLL_IDLE_MIN_INTERVAL_MS,
             poll_idle_max_interval_ms: anet_common::consts::DOH_DEFAULT_POLL_IDLE_MAX_INTERVAL_MS,
+            poll_burst_empty_interval_ms:
+                anet_common::consts::DOH_DEFAULT_POLL_BURST_EMPTY_INTERVAL_MS,
             poll_active_window_ms: anet_common::consts::DOH_DEFAULT_POLL_ACTIVE_WINDOW_MS,
             poll_error_backoff_min_ms: anet_common::consts::DOH_DEFAULT_POLL_ERROR_BACKOFF_MIN_MS,
             poll_error_backoff_max_ms: anet_common::consts::DOH_DEFAULT_POLL_ERROR_BACKOFF_MAX_MS,
@@ -1495,6 +1530,11 @@ impl DohConfig {
         (idle_c, max_c)
     }
 
+    pub fn effective_poll_uplink_wake_workers(&self) -> usize {
+        let (idle_c, max_c) = self.effective_poll_concurrency();
+        self.poll_uplink_wake_workers.clamp(idle_c, max_c)
+    }
+
     pub fn effective_poll_idle_bounds_ms(&self) -> (u64, u64) {
         let min_ms = self.poll_idle_min_interval_ms.max(5);
         let max_ms = self.poll_idle_max_interval_ms.max(min_ms);
@@ -1513,6 +1553,13 @@ impl DohConfig {
         let init_rto = self.uplink_arq_rto_initial_ms.clamp(min_rto, max_rto);
         let min_fast = self.uplink_nack_fast_delay_ms.clamp(20, max_rto);
         (init_rto, min_rto, max_rto, min_fast)
+    }
+
+    pub fn effective_aimd_bounds(&self) -> (usize, usize, usize) {
+        let max_total = self.max_total_inflight_queries.max(8);
+        let min_w = self.aimd_min_inflight.clamp(2, max_total);
+        let init_w = self.aimd_initial_inflight.clamp(min_w, max_total);
+        (max_total, min_w, init_w)
     }
 }
 
@@ -2303,13 +2350,25 @@ dsn = "vnc://10.0.0.4:5900"
             )
         );
         assert!(default_cfg.doh.return_udp_socket_on_timeout);
+        assert!(!default_cfg.doh.dup_single_chunk_data);
+        assert!(!default_cfg.doh.dup_pure_tcp_acks);
+        assert!(default_cfg.doh.coalesce_pure_tcp_acks);
+        assert_eq!(default_cfg.doh.effective_aimd_bounds(), (36, 8, 20));
+        assert_eq!(default_cfg.doh.effective_poll_uplink_wake_workers(), 2);
 
         let custom_cfg: CoreConfig = toml::from_str(
             r#"
             [doh]
             tcp_max_mss = 240
+            dup_single_chunk_data = true
+            dup_pure_tcp_acks = true
+            coalesce_pure_tcp_acks = false
+            max_total_inflight_queries = 48
+            aimd_min_inflight = 10
+            aimd_initial_inflight = 24
             poll_max_concurrency = 8
             poll_idle_concurrency = 2
+            poll_uplink_wake_workers = 4
             poll_idle_min_interval_ms = 25
             poll_idle_max_interval_ms = 400
             poll_active_window_ms = 2000
@@ -2326,7 +2385,12 @@ dsn = "vnc://10.0.0.4:5900"
         )
         .unwrap();
         assert_eq!(custom_cfg.doh.tcp_max_mss, 240);
+        assert!(custom_cfg.doh.dup_single_chunk_data);
+        assert!(custom_cfg.doh.dup_pure_tcp_acks);
+        assert!(!custom_cfg.doh.coalesce_pure_tcp_acks);
+        assert_eq!(custom_cfg.doh.effective_aimd_bounds(), (48, 10, 24));
         assert_eq!(custom_cfg.doh.effective_poll_concurrency(), (2, 8));
+        assert_eq!(custom_cfg.doh.effective_poll_uplink_wake_workers(), 4);
         assert_eq!(custom_cfg.doh.effective_poll_idle_bounds_ms(), (25, 400));
         assert_eq!(
             custom_cfg.doh.effective_uplink_rto_bounds_ms(),

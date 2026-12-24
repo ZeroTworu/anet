@@ -104,6 +104,10 @@ domain = "t1.anet-vpn.com"
 # Безопасный потолок задаётся `poll_hold_max_ms`, чтобы рекурсивные резолверы не делали UDP-ретраев.
 poll_hold_timeout_ms = 150
 poll_hold_max_ms = 250
+# Максимум одновременно ожидающих idle poll-запросов на одну сессию (предотвращает холостой spin burst-поллеров)
+max_waiting_polls = 2
+# Максимум параллельно обрабатываемых входящих DNS-дейтаграмм (ограничение против flood-шторма)
+max_concurrent_datagrams = 2048
 
 # Таймаут захвата rx_state мьютекса на обработку входящего DNS-запроса (мс)
 rx_lock_timeout_ms = 200
@@ -122,10 +126,10 @@ max_bulk_queue_len = 1024
 max_prio_queue_len = 256
 
 # Адаптивный Downlink ARQ/SACK (Jacobson/Karels EWMA SRTT/RTTVAR, мс)
-downlink_arq_rto_initial_ms = 500
+downlink_arq_rto_initial_ms = 550
 downlink_arq_rto_min_ms = 450
 downlink_arq_rto_max_ms = 2500
-downlink_sack_fast_rto_min_ms = 140
+downlink_sack_fast_rto_min_ms = 160
 downlink_max_inflight = 512
 downlink_max_retries = 7
 

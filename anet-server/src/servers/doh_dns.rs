@@ -17,11 +17,11 @@ use log::{debug, info, warn};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, Mutex, Notify};
+use tokio::sync::{mpsc, Mutex, Notify, Semaphore};
 
 #[derive(Clone)]
 struct InflightDownlinkFrame {
@@ -32,6 +32,7 @@ struct InflightDownlinkFrame {
 
 struct DohRxState {
     pending_frags: VecDeque<Bytes>,
+    pending_frags_created_at: Option<Instant>,
     prio_queue: VecDeque<(Bytes, Instant)>,
     bulk_queue: VecDeque<(Bytes, Instant)>,
     next_frag_id: u16,
@@ -61,6 +62,7 @@ impl DohRxState {
             as u64;
         Self {
             pending_frags: VecDeque::new(),
+            pending_frags_created_at: None,
             prio_queue: VecDeque::new(),
             bulk_queue: VecDeque::new(),
             next_frag_id: 1,
@@ -173,8 +175,29 @@ fn hash_qname(qname: &str) -> u64 {
     hasher.finish()
 }
 
+static LAST_TUN_DROP_LOG_MS: AtomicU64 = AtomicU64::new(0);
+
+fn warn_tun_tx_full(session_id: u32) {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let prev = LAST_TUN_DROP_LOG_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev) >= 5_000
+        && LAST_TUN_DROP_LOG_MS
+            .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        warn!(
+            "[DoH-DNS] TUN inbound channel full, dropping uplink packet for session {:08x}",
+            session_id
+        );
+    }
+}
+
 struct DohClientSession {
     rx_state: Mutex<DohRxState>,
+    uplink_reassembler: std::sync::Mutex<DohReassemblyQueue>,
     cipher: Arc<AstpLiteCipher>,
     waiting_polls: AtomicUsize,
     data_notify: Arc<Notify>,
@@ -200,6 +223,10 @@ fn create_doh_session(
     let cipher = Arc::new(AstpLiteCipher::new(client_info.cipher.raw_key()));
     let session = Arc::new(DohClientSession {
         rx_state: Mutex::new(DohRxState::new(doh_cfg)),
+        uplink_reassembler: std::sync::Mutex::new(DohReassemblyQueue::with_gap_timeout(
+            doh_cfg.effective_uplink_reassembly_ttl(),
+            doh_cfg.effective_uplink_gap_skip_timeout(),
+        )),
         cipher,
         waiting_polls: AtomicUsize::new(0),
         data_notify: Arc::new(Notify::new()),
@@ -525,18 +552,27 @@ async fn pop_downlink_payload(
         }
     }
 
+    if !state.pending_frags.is_empty()
+        && state
+            .pending_frags_created_at
+            .is_some_and(|t| Instant::now().duration_since(t) > codel_max)
+    {
+        state.pending_frags.clear();
+        state.pending_frags_created_at = None;
+    }
+
     if state.pending_frags.is_empty()
         && state.prio_queue.is_empty()
         && state.bulk_queue.is_empty()
         && !wait_timeout.is_zero()
     {
-        // Only allow 1 idle poll query at a time to sleep on data_notify; mutex is dropped
-        // before awaiting so other polls carrying ACKs or new uplink data never contend on rx_state.
+        // Allow up to `max_waiting_polls` idle poll queries to sleep on data_notify without holding rx_state
+        // so other polls carrying ACKs or new uplink data never contend on rx_state and burst pollers avoid hot spin.
         let prev_waiting = session.waiting_polls.fetch_add(1, Ordering::AcqRel);
         let _wait_guard = WaitingPollGuard {
             counter: &session.waiting_polls,
         };
-        if prev_waiting == 0 {
+        if prev_waiting < doh_cfg.max_waiting_polls.max(1) {
             let notified = session.data_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
@@ -552,6 +588,15 @@ async fn pop_downlink_payload(
                 .await
                 .ok()?;
         }
+    }
+
+    if !state.pending_frags.is_empty()
+        && state
+            .pending_frags_created_at
+            .is_some_and(|t| Instant::now().duration_since(t) > codel_max)
+    {
+        state.pending_frags.clear();
+        state.pending_frags_created_at = None;
     }
 
     // Evict oldest inflight frame if window is full so new traffic never deadlocks
@@ -575,6 +620,9 @@ async fn pop_downlink_payload(
     if let Some(front_frag) = state.pending_frags.front() {
         if front_frag.len() <= max_raw_bytes {
             packet_buf = state.pending_frags.pop_front().unwrap().to_vec();
+            if state.pending_frags.is_empty() {
+                state.pending_frags_created_at = None;
+            }
         } else {
             return None;
         }
@@ -597,6 +645,7 @@ async fn pop_downlink_payload(
             let pkt_id = state.next_frag_id;
             state.next_frag_id = state.next_frag_id.wrapping_add(1);
             let total_frags = ((first_pkt.len() + frag_data_len - 1) / frag_data_len).min(16);
+            let now_frag = Instant::now();
             for idx in 0..total_frags {
                 let start = idx * frag_data_len;
                 let end = (start + frag_data_len).min(first_pkt.len());
@@ -609,6 +658,9 @@ async fn pop_downlink_payload(
                 if idx == 0 {
                     packet_buf = fbuf;
                 } else {
+                    if state.pending_frags_created_at.is_none() {
+                        state.pending_frags_created_at = Some(now_frag);
+                    }
                     state.pending_frags.push_back(Bytes::from(fbuf));
                 }
             }
@@ -804,22 +856,17 @@ pub async fn run_doh_dns_server(
     };
 
     let active_sessions: Arc<DashMap<u32, Arc<DohClientSession>>> = Arc::new(DashMap::new());
-    let reassembler: Arc<Mutex<DohReassemblyQueue>> = Arc::new(Mutex::new(
-        DohReassemblyQueue::with_gap_timeout(
-            doh_cfg.effective_uplink_reassembly_ttl(),
-            doh_cfg.effective_uplink_gap_skip_timeout(),
-        ),
-    ));
     let handshake_reassembler: Arc<Mutex<DohReassemblyQueue>> = Arc::new(Mutex::new(
         DohReassemblyQueue::new(doh_cfg.effective_handshake_reassembly_ttl()),
     ));
     let temp_handshake_responses: Arc<DashMap<u32, (String, Instant)>> = Arc::new(DashMap::new());
     let phase_handshake_responses: Arc<DashMap<(u32, u32), (String, Instant)>> =
         Arc::new(DashMap::new());
+    let max_datagrams = doh_cfg.max_concurrent_datagrams.max(64);
+    let datagram_sem = Arc::new(Semaphore::new(max_datagrams));
 
     // Background garbage collector for incomplete packets, handshake state, and expired sessions
     {
-        let reassembler = reassembler.clone();
         let handshake_reassembler = handshake_reassembler.clone();
         let temp_responses = temp_handshake_responses.clone();
         let phase_responses = phase_handshake_responses.clone();
@@ -830,17 +877,22 @@ pub async fn run_doh_dns_server(
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(gc_interval).await;
-                reassembler.lock().await.cleanup();
                 handshake_reassembler.lock().await.cleanup();
                 temp_responses.retain(|_, (_, created)| created.elapsed() < hs_cache_ttl);
                 phase_responses.retain(|_, (_, created)| created.elapsed() < hs_cache_ttl);
                 active_sessions_gc
                     .retain(|sid, _| gc_registry.get_by_prefix(&sid.to_be_bytes()).is_some());
+                for entry in active_sessions_gc.iter() {
+                    if let Ok(mut reasm) = entry.value().uplink_reassembler.lock() {
+                        reasm.cleanup();
+                    }
+                }
             }
         });
     }
 
     let mut buf = [0u8; 4096];
+    let mut last_overload_log: Option<Instant> = None;
 
     loop {
         let (len, remote_addr) = match socket.recv_from(&mut buf).await {
@@ -851,6 +903,21 @@ pub async fn run_doh_dns_server(
             }
         };
 
+        let Ok(datagram_permit) = datagram_sem.clone().try_acquire_owned() else {
+            let now = Instant::now();
+            if last_overload_log
+                .map(|t| now.duration_since(t) >= Duration::from_secs(5))
+                .unwrap_or(true)
+            {
+                warn!(
+                    "[DoH-DNS] Datagram concurrency limit ({}) reached, dropping incoming DNS query",
+                    max_datagrams
+                );
+                last_overload_log = Some(now);
+            }
+            continue;
+        };
+
         let raw_query = buf[..len].to_vec();
         let socket = socket.clone();
         let doh_cfg = doh_cfg.clone();
@@ -859,12 +926,12 @@ pub async fn run_doh_dns_server(
         let auth_handler = auth_handler.clone();
         let domain_zone = domain_zone.clone();
         let active_sessions = active_sessions.clone();
-        let reassembler = reassembler.clone();
         let handshake_reassembler = handshake_reassembler.clone();
         let temp_handshake_responses = temp_handshake_responses.clone();
         let phase_handshake_responses = phase_handshake_responses.clone();
 
         tokio::spawn(async move {
+            let _permit = datagram_permit;
             if let Err(e) = handle_dns_datagram(
                 raw_query,
                 remote_addr,
@@ -875,7 +942,6 @@ pub async fn run_doh_dns_server(
                 tun_tx,
                 auth_handler,
                 active_sessions,
-                reassembler,
                 handshake_reassembler,
                 temp_handshake_responses,
                 phase_handshake_responses,
@@ -899,7 +965,6 @@ async fn handle_dns_datagram(
     tun_tx: mpsc::Sender<Bytes>,
     auth_handler: ServerAuthHandler,
     active_sessions: Arc<DashMap<u32, Arc<DohClientSession>>>,
-    reassembler: Arc<Mutex<DohReassemblyQueue>>,
     handshake_reassembler: Arc<Mutex<DohReassemblyQueue>>,
     temp_handshake_responses: Arc<DashMap<u32, (String, Instant)>>,
     phase_handshake_responses: Arc<DashMap<(u32, u32), (String, Instant)>>,
@@ -1041,7 +1106,10 @@ async fn handle_dns_datagram(
                     // When no downlink data is pending, return current Uplink ARQ cumulative ACK + NACKs
                     // so poll responses double as a continuous ACK channel for the client's UplinkArqState!
                     let (ul_cum_ack, ul_nacks) = {
-                        let mut reasm = reassembler.lock().await;
+                        let mut reasm = session
+                            .uplink_reassembler
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
                         reasm.get_session_feedback(session_id)
                     };
                     let mut ack_txt = format!("OK:{:x}", ul_cum_ack);
@@ -1229,7 +1297,10 @@ async fn handle_dns_datagram(
             .clone();
 
         let (assembled_opt, (ul_cum_ack, ul_nacks)) = {
-            let mut reasm = reassembler.lock().await;
+            let mut reasm = session
+                .uplink_reassembler
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let res = reasm.feed(&chunk_raw)?;
             let fb = reasm.get_session_feedback(hdr.session_id);
             (res, fb)
@@ -1259,6 +1330,8 @@ async fn handle_dns_datagram(
                         clamp_tcp_mss(&mut single_pkt, clamped_mss);
                         if tun_tx.try_send(Bytes::from(single_pkt)).is_ok() {
                             registry.record_rx(&client_info, pkt_len, "doh");
+                        } else {
+                            warn_tun_tx_full(session_id);
                         }
                         pos += pkt_len;
                     } else {
@@ -1270,6 +1343,8 @@ async fn handle_dns_datagram(
                 clamp_tcp_mss(&mut decrypted, clamped_mss);
                 if tun_tx.try_send(Bytes::from(decrypted)).is_ok() {
                     registry.record_rx(&client_info, packet_len, "doh");
+                } else {
+                    warn_tun_tx_full(session_id);
                 }
             }
         }

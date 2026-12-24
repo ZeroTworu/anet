@@ -588,6 +588,8 @@ pub struct DohServerConfig {
     pub domain: String,
     pub poll_hold_timeout_ms: u64,
     pub poll_hold_max_ms: u64,
+    pub max_waiting_polls: usize,
+    pub max_concurrent_datagrams: usize,
     pub rx_lock_timeout_ms: u64,
     pub tcp_max_mss: u16,
     pub max_single_downlink_pkt: usize,
@@ -622,6 +624,9 @@ impl Default for DohServerConfig {
             domain: anet_common::consts::DOH_DEFAULT_ZONE.to_string(),
             poll_hold_timeout_ms: anet_common::consts::DOH_DEFAULT_SERVER_POLL_HOLD_TIMEOUT_MS,
             poll_hold_max_ms: anet_common::consts::DOH_DEFAULT_SERVER_POLL_HOLD_MAX_MS,
+            max_waiting_polls: anet_common::consts::DOH_DEFAULT_SERVER_MAX_WAITING_POLLS,
+            max_concurrent_datagrams:
+                anet_common::consts::DOH_DEFAULT_SERVER_MAX_CONCURRENT_DATAGRAMS,
             rx_lock_timeout_ms: anet_common::consts::DOH_DEFAULT_SERVER_RX_LOCK_TIMEOUT_MS,
             tcp_max_mss: anet_common::consts::DOH_DEFAULT_TCP_MAX_MSS,
             max_single_downlink_pkt: anet_common::consts::DOH_DEFAULT_MAX_SINGLE_DOWNLINK_PKT,
@@ -852,12 +857,22 @@ mod tests {
             default_cfg.doh_transport.downlink_arq_rto_min_ms,
             anet_common::consts::DOH_DEFAULT_DOWNLINK_ARQ_RTO_MIN_MS
         );
+        assert_eq!(
+            default_cfg.doh_transport.max_waiting_polls,
+            anet_common::consts::DOH_DEFAULT_SERVER_MAX_WAITING_POLLS
+        );
+        assert_eq!(
+            default_cfg.doh_transport.max_concurrent_datagrams,
+            anet_common::consts::DOH_DEFAULT_SERVER_MAX_CONCURRENT_DATAGRAMS
+        );
 
         let custom_toml = r#"
             [doh_transport]
             domain = "dns.example.org"
             poll_hold_timeout_ms = 1200
             poll_hold_max_ms = 300
+            max_waiting_polls = 3
+            max_concurrent_datagrams = 4096
             tcp_max_mss = 240
             downlink_arq_rto_initial_ms = 600
             downlink_arq_rto_min_ms = 500
@@ -872,6 +887,8 @@ mod tests {
             custom_cfg.doh_transport.effective_poll_hold_timeout(),
             Duration::from_millis(300)
         );
+        assert_eq!(custom_cfg.doh_transport.max_waiting_polls, 3);
+        assert_eq!(custom_cfg.doh_transport.max_concurrent_datagrams, 4096);
         assert_eq!(custom_cfg.doh_transport.tcp_max_mss, 240);
         assert_eq!(
             custom_cfg.doh_transport.effective_downlink_rto_bounds_ms(),

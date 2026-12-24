@@ -10,7 +10,8 @@ use anet_common::dns_proto::{
 };
 use anet_common::doh_chunking::{
     calculate_max_chunk_payload, max_chunk_payload_for_fqdn_limit, split_into_chunks,
-    MAX_DNS_FQDN_LEN, RAW_TXT_FRAME_MAGIC,
+    uplink_seq_backward_dist, uplink_seq_is_ahead, DOH_UPLINK_SEQ_MOD, MAX_DNS_FQDN_LEN,
+    RAW_TXT_FRAME_MAGIC,
 };
 use anet_common::handshake_fragmentation::FragmentConfig;
 use anet_common::http_help::BrowserProfile;
@@ -26,8 +27,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncWriteExt, WriteHalf};
-use tokio::sync::{Mutex, Notify, Semaphore};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{mpsc, Mutex, Notify, Semaphore};
 
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -178,48 +179,88 @@ fn inspect_outbound_tunnel_packet(pkt: &[u8]) -> TunnelPacketAction {
     TunnelPacketAction::Forward
 }
 
-/// Returns true if the IP packet is latency-sensitive (ICMP ping/probe, DNS port 53, or small TCP SYN/ACK/control).
-fn is_priority_packet(pkt: &[u8]) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TcpFlowKey {
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    src_port: u16,
+    dst_port: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PacketPriorityClass {
+    /// Latency-critical control traffic (ICMP probes/echo, DNS queries, TCP SYN/FIN/RST, small TCP payload).
+    Critical,
+    /// IPv4 header-only pure TCP ACK (zero payload); prioritized for RTT, coalesced per-flow, 1x QPS by default.
+    PureTcpAck(TcpFlowKey),
+    /// Normal data payload traffic subject to AIMD pacing and CoDel sojourn pruning.
+    Bulk,
+}
+
+/// Classifies an outbound IP packet for fast-lane prioritization, pure TCP ACK coalescing, and duplication policy.
+fn classify_outbound_packet(pkt: &[u8]) -> PacketPriorityClass {
     if pkt.len() < 20 {
-        return true;
+        return PacketPriorityClass::Critical;
     }
     let version = pkt[0] >> 4;
     if version == 4 {
         let ihl = ((pkt[0] & 0x0F) as usize) * 4;
+        if ihl < 20 || pkt.len() < ihl {
+            return PacketPriorityClass::Critical;
+        }
+        let frag_off = u16::from_be_bytes([pkt[6], pkt[7]]) & 0x1FFF;
         let proto = pkt[9];
         // ICMPv4 (in-tunnel RTT probe and user `ping`)
         if proto == 1 {
-            return true;
+            return PacketPriorityClass::Critical;
         }
         // UDP DNS (port 53)
-        if proto == 17 && pkt.len() >= ihl + 4 {
+        if proto == 17 && frag_off == 0 && pkt.len() >= ihl + 4 {
             let src_port = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
             let dst_port = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
             if src_port == 53 || dst_port == 53 {
-                return true;
+                return PacketPriorityClass::Critical;
             }
         }
-        // Small TCP control packets (SYN, ACK, FIN, RST)
-        if proto == 6 && pkt.len() <= 100 {
-            return true;
+        // TCP classification
+        if proto == 6 && frag_off == 0 && pkt.len() >= ihl + 20 {
+            let doff = ((pkt[ihl + 12] >> 4) as usize) * 4;
+            let flags = pkt[ihl + 13];
+            let has_syn_fin_rst = (flags & 0x07) != 0;
+            if has_syn_fin_rst {
+                return PacketPriorityClass::Critical;
+            }
+            // Pure header-only ACK (zero TCP payload, handles options such as TSopt/SACK)
+            if doff >= 20 && pkt.len() == ihl + doff && (flags & 0x10) != 0 {
+                let flow = TcpFlowKey {
+                    src_ip: [pkt[12], pkt[13], pkt[14], pkt[15]],
+                    dst_ip: [pkt[16], pkt[17], pkt[18], pkt[19]],
+                    src_port: u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]),
+                    dst_port: u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]),
+                };
+                return PacketPriorityClass::PureTcpAck(flow);
+            }
+            if pkt.len() <= 100 {
+                return PacketPriorityClass::Critical;
+            }
         }
     } else if version == 6 && pkt.len() >= 40 {
         let next_hdr = pkt[6];
         if next_hdr == 58 {
-            return true;
+            return PacketPriorityClass::Critical;
         }
         if next_hdr == 17 && pkt.len() >= 44 {
             let src_port = u16::from_be_bytes([pkt[40], pkt[41]]);
             let dst_port = u16::from_be_bytes([pkt[42], pkt[43]]);
             if src_port == 53 || dst_port == 53 {
-                return true;
+                return PacketPriorityClass::Critical;
             }
         }
         if next_hdr == 6 && pkt.len() <= 120 {
-            return true;
+            return PacketPriorityClass::Critical;
         }
     }
-    false
+    PacketPriorityClass::Bulk
 }
 
 /// Clamps TCP MSS option on IPv4/IPv6 SYN / SYN-ACK packets so TCP segments fit cleanly inside DoH chunks/responses.
@@ -334,15 +375,23 @@ fn clamp_tcp_mss(pkt: &mut [u8], max_mss: u16) {
     pkt[tcp_start + 17] = csum_bytes[1];
 }
 
+struct QueuedUplinkPacket {
+    pkt: Bytes,
+    enqueued_at: Instant,
+    needs_dup: bool,
+    pure_ack_flow: Option<TcpFlowKey>,
+}
+
 struct UplinkQueueInner {
-    prio: VecDeque<(Bytes, Instant)>,
-    bulk: VecDeque<(Bytes, Instant)>,
+    prio: VecDeque<QueuedUplinkPacket>,
+    bulk: VecDeque<QueuedUplinkPacket>,
     closed: bool,
 }
 
 struct DohUplinkQueue {
     inner: std::sync::Mutex<UplinkQueueInner>,
-    notify: Notify,
+    prio_notify: Notify,
+    bulk_notify: Notify,
     cfg: DohConfig,
 }
 
@@ -354,7 +403,8 @@ impl DohUplinkQueue {
                 bulk: VecDeque::new(),
                 closed: false,
             }),
-            notify: Notify::new(),
+            prio_notify: Notify::new(),
+            bulk_notify: Notify::new(),
             cfg,
         }
     }
@@ -364,21 +414,57 @@ impl DohUplinkQueue {
         clamp_tcp_mss(&mut vec, self.cfg.tcp_max_mss.max(64));
         let pkt = Bytes::from(vec);
         let now = Instant::now();
-        let is_prio = is_priority_packet(&pkt);
+        let class = classify_outbound_packet(&pkt);
         let max_prio = self.cfg.max_prio_queue_len.max(16);
         let max_bulk = self.cfg.max_bulk_queue_len.max(32);
         let codel_max = self.cfg.effective_codel_max_sojourn();
+        let dup_pure_acks = self.cfg.dup_pure_tcp_acks;
+        let coalesce_pure_acks = self.cfg.coalesce_pure_tcp_acks;
 
-        {
-            let mut guard = self.inner.lock().unwrap();
-            if is_prio {
+        let wake_prio = match class {
+            PacketPriorityClass::Critical => {
+                let mut guard = self.inner.lock().unwrap();
                 if guard.prio.len() >= max_prio {
                     guard.prio.pop_front();
                 }
-                guard.prio.push_back((pkt, now));
-            } else {
-                while let Some((_, ts)) = guard.bulk.front() {
-                    if now.duration_since(*ts) > codel_max {
+                guard.prio.push_back(QueuedUplinkPacket {
+                    pkt,
+                    enqueued_at: now,
+                    needs_dup: true,
+                    pure_ack_flow: None,
+                });
+                true
+            }
+            PacketPriorityClass::PureTcpAck(flow) => {
+                let mut guard = self.inner.lock().unwrap();
+                let mut superseded = false;
+                if coalesce_pure_acks {
+                    for existing in guard.prio.iter_mut().rev() {
+                        if existing.pure_ack_flow == Some(flow) {
+                            existing.pkt = pkt.clone();
+                            existing.enqueued_at = now;
+                            superseded = true;
+                            break;
+                        }
+                    }
+                }
+                if !superseded {
+                    if guard.prio.len() >= max_prio {
+                        guard.prio.pop_front();
+                    }
+                    guard.prio.push_back(QueuedUplinkPacket {
+                        pkt,
+                        enqueued_at: now,
+                        needs_dup: dup_pure_acks,
+                        pure_ack_flow: Some(flow),
+                    });
+                }
+                true
+            }
+            PacketPriorityClass::Bulk => {
+                let mut guard = self.inner.lock().unwrap();
+                while let Some(front) = guard.bulk.front() {
+                    if now.duration_since(front.enqueued_at) > codel_max {
                         guard.bulk.pop_front();
                     } else {
                         break;
@@ -387,97 +473,120 @@ impl DohUplinkQueue {
                 if guard.bulk.len() >= max_bulk {
                     guard.bulk.pop_front();
                 }
-                guard.bulk.push_back((pkt, now));
+                guard.bulk.push_back(QueuedUplinkPacket {
+                    pkt,
+                    enqueued_at: now,
+                    needs_dup: false,
+                    pure_ack_flow: None,
+                });
+                false
             }
+        };
+
+        if wake_prio {
+            self.prio_notify.notify_one();
+        } else {
+            self.bulk_notify.notify_one();
         }
-        self.notify.notify_one();
     }
 
     fn close(&self) {
         self.inner.lock().unwrap().closed = true;
-        self.notify.notify_waiters();
+        self.prio_notify.notify_waiters();
+        self.bulk_notify.notify_waiters();
     }
 
-    /// Pops either a single packet or a coalesced `0x00` batch of small packets (fitting in 1 chunk `<= max_payload`).
-    /// Returns `Some((payload_bytes, is_priority))` or `None` when closed and empty.
-    async fn pop_batch(&self, max_payload: usize) -> Option<(Vec<u8>, bool)> {
+    fn pack_coalesced(
+        queue: &mut VecDeque<QueuedUplinkPacket>,
+        first: QueuedUplinkPacket,
+        max_payload: usize,
+        batch_max: usize,
+    ) -> (Vec<u8>, bool) {
+        let mut needs_dup = first.needs_dup;
+        if batch_max > 1 && 1 + 2 + first.pkt.len() + 22 <= max_payload {
+            let mut packets: Vec<Bytes> = Vec::with_capacity(batch_max.min(8));
+            let mut total_raw = first.pkt.len();
+            packets.push(first.pkt);
+
+            while packets.len() < batch_max {
+                let Some(next_item) = queue.pop_front() else {
+                    break;
+                };
+                let needed = if packets.len() == 1 {
+                    1 + 2 + total_raw + 2 + next_item.pkt.len()
+                } else {
+                    total_raw + 2 + next_item.pkt.len()
+                };
+                if needed <= max_payload {
+                    total_raw = needed;
+                    needs_dup = needs_dup || next_item.needs_dup;
+                    packets.push(next_item.pkt);
+                } else {
+                    queue.push_front(next_item);
+                    break;
+                }
+            }
+
+            if packets.len() == 1 {
+                (packets[0].to_vec(), needs_dup)
+            } else {
+                let mut buf = Vec::with_capacity(total_raw);
+                buf.push(0x00);
+                for p in &packets {
+                    buf.extend_from_slice(&(p.len() as u16).to_be_bytes());
+                    buf.extend_from_slice(p);
+                }
+                (buf, needs_dup)
+            }
+        } else {
+            (first.pkt.to_vec(), needs_dup)
+        }
+    }
+
+    /// Pops only priority packets (Critical / PureTcpAck) so bulk throttling never head-of-line blocks control traffic.
+    async fn pop_prio_batch(&self, max_payload: usize) -> Option<(Vec<u8>, bool)> {
+        let batch_max = self.cfg.uplink_batch_max_packets.max(1);
+        loop {
+            let notified = self.prio_notify.notified();
+            {
+                let mut guard = self.inner.lock().unwrap();
+                if let Some(first) = guard.prio.pop_front() {
+                    return Some(Self::pack_coalesced(
+                        &mut guard.prio,
+                        first,
+                        max_payload,
+                        batch_max,
+                    ));
+                }
+                if guard.closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    /// Pops only bulk packets with CoDel sojourn expiry and coalescing.
+    async fn pop_bulk_batch(&self, max_payload: usize) -> Option<Vec<u8>> {
         let codel_max = self.cfg.effective_codel_max_sojourn();
         let batch_max = self.cfg.uplink_batch_max_packets.max(1);
         loop {
-            let notified = self.notify.notified();
+            let notified = self.bulk_notify.notified();
             {
                 let mut guard = self.inner.lock().unwrap();
                 let now = Instant::now();
-
-                while let Some((_, ts)) = guard.bulk.front() {
-                    if now.duration_since(*ts) > codel_max {
+                while let Some(front) = guard.bulk.front() {
+                    if now.duration_since(front.enqueued_at) > codel_max {
                         guard.bulk.pop_front();
                     } else {
                         break;
                     }
                 }
-
-                let first_opt = if let Some((pkt, _)) = guard.prio.pop_front() {
-                    Some((pkt, true))
-                } else {
-                    guard.bulk.pop_front().map(|(pkt, _)| (pkt, false))
-                };
-
-                if let Some((first_pkt, mut is_prio)) = first_opt {
-                    // If the first packet is small enough that another packet might fit inside a single chunk (`max_payload`),
-                    // greedily coalesce waiting packets so multiple small packets (ACKs, pings, DNS) use just 1 DNS query!
-                    if batch_max > 1 && 1 + 2 + first_pkt.len() + 22 <= max_payload {
-                        let mut packets: Vec<Bytes> = Vec::with_capacity(batch_max.min(8));
-                        let mut total_raw = first_pkt.len();
-                        packets.push(first_pkt);
-
-                        while packets.len() < batch_max {
-                            let next_opt = if let Some((p, _)) = guard.prio.pop_front() {
-                                Some((p, true))
-                            } else {
-                                guard.bulk.pop_front().map(|(p, _)| (p, false))
-                            };
-
-                            let Some((next_pkt, next_prio)) = next_opt else {
-                                break;
-                            };
-
-                            let needed = if packets.len() == 1 {
-                                1 + 2 + total_raw + 2 + next_pkt.len()
-                            } else {
-                                total_raw + 2 + next_pkt.len()
-                            };
-
-                            if needed <= max_payload {
-                                total_raw = needed;
-                                is_prio = is_prio || next_prio;
-                                packets.push(next_pkt);
-                            } else {
-                                if next_prio {
-                                    guard.prio.push_front((next_pkt, now));
-                                } else {
-                                    guard.bulk.push_front((next_pkt, now));
-                                }
-                                break;
-                            }
-                        }
-
-                        if packets.len() == 1 {
-                            return Some((packets[0].to_vec(), is_prio));
-                        } else {
-                            let mut buf = Vec::with_capacity(total_raw);
-                            buf.push(0x00);
-                            for p in &packets {
-                                buf.extend_from_slice(&(p.len() as u16).to_be_bytes());
-                                buf.extend_from_slice(p);
-                            }
-                            return Some((buf, is_prio));
-                        }
-                    } else {
-                        return Some((first_pkt.to_vec(), is_prio));
-                    }
+                if let Some(first) = guard.bulk.pop_front() {
+                    let (buf, _) =
+                        Self::pack_coalesced(&mut guard.bulk, first, max_payload, batch_max);
+                    return Some(buf);
                 }
-
                 if guard.closed {
                     return None;
                 }
@@ -673,10 +782,13 @@ impl DohDownlinkState {
 struct DohPollPacer {
     last_activity_ms: AtomicU64,
     consecutive_empty: AtomicU32,
-    burst_notify: Notify,
+    low_burst_notify: Notify,
+    all_burst_notify: Notify,
     active_window_ms: u64,
     idle_min_ms: u64,
     idle_max_ms: u64,
+    burst_empty_ms: u64,
+    uplink_wake_workers: usize,
 }
 
 impl DohPollPacer {
@@ -685,24 +797,29 @@ impl DohPollPacer {
         Self {
             last_activity_ms: AtomicU64::new(now_epoch_ms()),
             consecutive_empty: AtomicU32::new(0),
-            burst_notify: Notify::new(),
+            low_burst_notify: Notify::new(),
+            all_burst_notify: Notify::new(),
             active_window_ms: cfg.poll_active_window_ms.max(100),
             idle_min_ms,
             idle_max_ms,
+            burst_empty_ms: cfg.poll_burst_empty_interval_ms.max(idle_min_ms),
+            uplink_wake_workers: cfg.effective_poll_uplink_wake_workers(),
         }
     }
 
     fn mark_uplink_activity(&self) {
         self.last_activity_ms.store(now_epoch_ms(), Ordering::Release);
         self.consecutive_empty.store(0, Ordering::Release);
-        self.burst_notify.notify_waiters();
+        // Only wake the lower-index poll workers during upload activity to avoid 250-QPS empty poll floods.
+        self.low_burst_notify.notify_waiters();
     }
 
     fn mark_downlink_activity(&self, more_data_pending: bool) {
         self.last_activity_ms.store(now_epoch_ms(), Ordering::Release);
         self.consecutive_empty.store(0, Ordering::Release);
         if more_data_pending {
-            self.burst_notify.notify_waiters();
+            self.low_burst_notify.notify_waiters();
+            self.all_burst_notify.notify_waiters();
         }
     }
 
@@ -711,7 +828,10 @@ impl DohPollPacer {
         now_epoch_ms().saturating_sub(last) <= self.active_window_ms
     }
 
-    fn on_empty_poll(&self) -> Duration {
+    fn on_empty_poll(&self, is_burst_worker: bool) -> Duration {
+        if is_burst_worker {
+            return Duration::from_millis(self.burst_empty_ms);
+        }
         if self.is_within_active_window() {
             Duration::from_millis(self.idle_min_ms)
         } else {
@@ -739,6 +859,7 @@ struct InflightUplinkPacket {
 struct UplinkArqState {
     enabled: bool,
     cum_ack: u32,
+    latest_seq: u32,
     inflight: std::collections::BTreeMap<u32, InflightUplinkPacket>,
     retransmit_chunks: VecDeque<Vec<u8>>,
     srtt_ms: f64,
@@ -766,6 +887,7 @@ impl UplinkArqState {
         Self {
             enabled,
             cum_ack: 0,
+            latest_seq: 0,
             inflight: std::collections::BTreeMap::new(),
             retransmit_chunks: VecDeque::new(),
             srtt_ms: init_rto_ms as f64,
@@ -808,11 +930,19 @@ impl UplinkArqState {
     }
 
     fn record_sent_packet(&mut self, seq: u32, chunks: &[Vec<u8>]) {
-        if !self.enabled || chunks.is_empty() || chunks.len() > 16 {
+        if !self.enabled || chunks.is_empty() || chunks.len() > 16 || seq == 0 {
             return;
         }
+        if self.latest_seq == 0 || uplink_seq_is_ahead(seq, self.latest_seq) {
+            self.latest_seq = seq;
+        }
         while self.inflight.len() >= self.max_inflight_pkts {
-            if let Some(&oldest) = self.inflight.keys().next() {
+            let oldest_opt = self
+                .inflight
+                .keys()
+                .copied()
+                .max_by_key(|&k| uplink_seq_backward_dist(k, self.latest_seq));
+            if let Some(oldest) = oldest_opt {
                 self.inflight.remove(&oldest);
             } else {
                 break;
@@ -846,7 +976,7 @@ impl UplinkArqState {
         let Ok(cum_ack) = u32::from_str_radix(parts[0], 16) else {
             return;
         };
-        if cum_ack > self.cum_ack {
+        if cum_ack > 0 && (self.cum_ack == 0 || uplink_seq_is_ahead(cum_ack, self.cum_ack)) {
             self.cum_ack = cum_ack;
         }
         let c_ack = self.cum_ack;
@@ -854,13 +984,16 @@ impl UplinkArqState {
         let mut rtt_samples = Vec::new();
         if c_ack > 0 {
             for (&seq, entry) in self.inflight.iter() {
-                if seq <= c_ack && entry.retries.iter().all(|&r| r == 0) {
+                if (seq == c_ack || uplink_seq_is_ahead(c_ack, seq))
+                    && entry.retries.iter().all(|&r| r == 0)
+                {
                     if let Some(sent_at) = entry.last_sent.iter().copied().max() {
                         rtt_samples.push(now.duration_since(sent_at).as_millis() as f64);
                     }
                 }
             }
-            self.inflight.retain(|&seq, _| seq > c_ack);
+            self.inflight
+                .retain(|&seq, _| uplink_seq_is_ahead(seq, c_ack));
         }
         for sample in rtt_samples {
             self.observe_rtt_sample(sample);
@@ -984,7 +1117,7 @@ async fn process_downlink_dns_body(
     tcp_max_mss: u16,
     dl_state: &Mutex<DohDownlinkState>,
     ul_arq: &std::sync::Mutex<UplinkArqState>,
-    tunnel_write: &Mutex<WriteHalf<tokio::io::DuplexStream>>,
+    tun_dl_tx: &mpsc::Sender<BytesMut>,
     pacer: &DohPollPacer,
 ) -> Result<bool> {
     let Some(txt_data) = parse_dns_txt_response(body) else {
@@ -1075,11 +1208,10 @@ async fn process_downlink_dns_body(
     };
 
     if !ready_to_write.is_empty() {
-        let mut guard = tunnel_write.lock().await;
-        guard
-            .write_all(&ready_to_write)
+        tun_dl_tx
+            .send(ready_to_write)
             .await
-            .context("Tunnel stream closed")?;
+            .map_err(|_| anyhow::anyhow!("Tunnel writer stream closed"))?;
     }
 
     Ok(true)
@@ -1116,6 +1248,16 @@ struct PooledUdpSocket {
     created_at: Instant,
 }
 
+struct AimdBulkSlotGuard {
+    pool: Arc<ResolverPool>,
+}
+
+impl Drop for AimdBulkSlotGuard {
+    fn drop(&mut self) {
+        self.pool.release_bulk_aimd_slot();
+    }
+}
+
 struct ResolverPool {
     urls: Vec<String>,
     dns_targets: Vec<Option<std::net::SocketAddr>>,
@@ -1126,9 +1268,18 @@ struct ResolverPool {
     cooldown_until_ms: Vec<AtomicU64>,
     consec_failures: Vec<AtomicU32>,
     ema_rtt_ms: Vec<AtomicU64>,
+    loss_ewma_permille: Vec<AtomicU64>,
     total_sent: Vec<AtomicU64>,
     total_failed: Vec<AtomicU64>,
     cursor: AtomicUsize,
+    global_query_sem: Arc<Semaphore>,
+    aimd_min: usize,
+    aimd_max: usize,
+    aimd_limit: AtomicUsize,
+    bulk_inflight: AtomicUsize,
+    aimd_notify: Notify,
+    last_aimd_inc_ms: AtomicU64,
+    last_aimd_dec_ms: AtomicU64,
 }
 
 impl ResolverPool {
@@ -1155,12 +1306,17 @@ impl ResolverPool {
                 AtomicU64::new(seed)
             })
             .collect();
+        let loss_ewma_permille = (0..n).map(|_| AtomicU64::new(0)).collect();
         let total_sent = (0..n).map(|_| AtomicU64::new(0)).collect();
         let total_failed = (0..n).map(|_| AtomicU64::new(0)).collect();
         let pool_cap = cfg.max_pooled_udp_sockets_per_resolver.max(1);
         let udp_pools = (0..n)
             .map(|_| std::sync::Mutex::new(VecDeque::with_capacity(pool_cap)))
             .collect();
+        let (max_total, aimd_min, aimd_init) = cfg.effective_aimd_bounds();
+        let aimd_max = cfg.tx_concurrency.clamp(aimd_min, max_total);
+        let aimd_limit_val = aimd_init.clamp(aimd_min, aimd_max);
+        let now_ms = now_epoch_ms();
         Self {
             urls,
             dns_targets,
@@ -1171,10 +1327,95 @@ impl ResolverPool {
             cooldown_until_ms,
             consec_failures,
             ema_rtt_ms,
+            loss_ewma_permille,
             total_sent,
             total_failed,
             cursor: AtomicUsize::new(0),
+            global_query_sem: Arc::new(Semaphore::new(max_total)),
+            aimd_min,
+            aimd_max,
+            aimd_limit: AtomicUsize::new(aimd_limit_val),
+            bulk_inflight: AtomicUsize::new(0),
+            aimd_notify: Notify::new(),
+            last_aimd_inc_ms: AtomicU64::new(now_ms),
+            last_aimd_dec_ms: AtomicU64::new(now_ms),
         }
+    }
+
+    async fn acquire_bulk_aimd_slot(
+        self: &Arc<Self>,
+        shutdown_flag: &AtomicBool,
+        shutdown_notify: &Notify,
+    ) -> Option<AimdBulkSlotGuard> {
+        loop {
+            if shutdown_flag.load(Ordering::Acquire) {
+                return None;
+            }
+            let limit = self.aimd_limit.load(Ordering::Acquire);
+            let cur = self.bulk_inflight.load(Ordering::Acquire);
+            if cur < limit {
+                if self
+                    .bulk_inflight
+                    .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    return Some(AimdBulkSlotGuard { pool: self.clone() });
+                }
+                continue;
+            }
+            let notified = self.aimd_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.bulk_inflight.load(Ordering::Acquire) < self.aimd_limit.load(Ordering::Acquire) {
+                continue;
+            }
+            if shutdown_flag.load(Ordering::Acquire) {
+                return None;
+            }
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = shutdown_notify.notified() => return None,
+            }
+        }
+    }
+
+    fn release_bulk_aimd_slot(&self) {
+        self.bulk_inflight.fetch_sub(1, Ordering::AcqRel);
+        self.aimd_notify.notify_waiters();
+    }
+
+    fn healthy_median_rtt_ms(&self) -> u64 {
+        let now = now_epoch_ms();
+        let min_rtt = self.cfg.resolver_rtt_min_ms.max(1);
+        let max_rtt = self.cfg.resolver_rtt_max_ms.max(min_rtt);
+        let mut rtts: Vec<u64> = (0..self.ema_rtt_ms.len())
+            .filter(|&i| now >= self.cooldown_until_ms[i].load(Ordering::Relaxed))
+            .map(|i| self.ema_rtt_ms[i].load(Ordering::Relaxed).clamp(min_rtt, max_rtt))
+            .collect();
+        if rtts.is_empty() {
+            rtts = self
+                .ema_rtt_ms
+                .iter()
+                .map(|a| a.load(Ordering::Relaxed).clamp(min_rtt, max_rtt))
+                .collect();
+        }
+        if rtts.is_empty() {
+            return self.cfg.resolver_seed_rtt_ms;
+        }
+        rtts.sort_unstable();
+        rtts[rtts.len() / 2]
+    }
+
+    fn adaptive_timeout(&self, base: Duration) -> Duration {
+        let mult = self.cfg.adaptive_timeout_rtt_mult_x100;
+        if mult == 0 {
+            return base;
+        }
+        let base_ms = (base.as_millis() as u64).max(50);
+        let rtt_ms = self.healthy_median_rtt_ms();
+        let scaled_ms = rtt_ms.saturating_mul(mult) / 100;
+        let max_ms = self.cfg.uplink_arq_rto_max_ms.max(base_ms);
+        Duration::from_millis(scaled_ms.clamp(base_ms, max_ms))
     }
 
     fn checkout_udp_socket(
@@ -1219,15 +1460,13 @@ impl ResolverPool {
         }
     }
 
-    /// Computes a composite Least-Loss / Least-Latency score (`ema_rtt_ms * (1 + 8 * loss_rate)`).
+    /// Computes a composite Least-Loss / Least-Latency score (`ema_rtt_ms * (1 + 8 * recent_loss_ewma)`).
     fn resolver_score(&self, idx: usize) -> u64 {
-        let sent = self.total_sent[idx].load(Ordering::Relaxed).max(1);
-        let failed = self.total_failed[idx].load(Ordering::Relaxed).min(sent);
         let min_rtt = self.cfg.resolver_rtt_min_ms.max(1);
         let max_rtt = self.cfg.resolver_rtt_max_ms.max(min_rtt);
         let rtt = self.ema_rtt_ms[idx].load(Ordering::Relaxed).clamp(min_rtt, max_rtt);
-        let loss_permille = (failed * 1000) / sent;
-        (rtt * (1000 + loss_permille * 8)) / 1000
+        let recent_loss = self.loss_ewma_permille[idx].load(Ordering::Relaxed).min(1000);
+        (rtt * (1000 + recent_loss * 8)) / 1000
     }
 
     /// Selects the next healthy resolver using BalancingLeastLoss with round-robin tie-breaking.
@@ -1300,21 +1539,68 @@ impl ResolverPool {
 
     fn mark_failed(&self, idx: usize) {
         self.total_failed[idx].fetch_add(1, Ordering::Relaxed);
+        let prev_loss = self.loss_ewma_permille[idx].load(Ordering::Relaxed);
+        let next_loss = ((prev_loss * 15) + 1000) / 16;
+        self.loss_ewma_permille[idx].store(next_loss, Ordering::Relaxed);
+
+        let now = now_epoch_ms();
         let streak = self.consec_failures[idx].fetch_add(1, Ordering::Relaxed) + 1;
         if streak >= self.cfg.resolver_cooldown_fail_threshold.max(1) {
-            let until = now_epoch_ms() + self.cfg.resolver_cooldown_ms;
+            let until = now + self.cfg.resolver_cooldown_ms;
             self.cooldown_until_ms[idx].store(until, Ordering::Relaxed);
+        }
+
+        // AIMD multiplicative decrease (at most once per recovery interval)
+        let interval = self.cfg.aimd_recovery_interval_ms.max(50);
+        let last_dec = self.last_aimd_dec_ms.load(Ordering::Acquire);
+        if now.saturating_sub(last_dec) >= interval
+            && self
+                .last_aimd_dec_ms
+                .compare_exchange(last_dec, now, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            let backoff = self.cfg.aimd_backoff_permille.clamp(250, 950);
+            let cur = self.aimd_limit.load(Ordering::Acquire);
+            let next = ((cur as u64 * backoff) / 1000).max(self.aimd_min as u64) as usize;
+            if next < cur {
+                self.aimd_limit.store(next, Ordering::Release);
+                self.aimd_notify.notify_waiters();
+            }
         }
     }
 
     fn mark_success(&self, idx: usize, rtt_ms: u64) {
         self.consec_failures[idx].store(0, Ordering::Relaxed);
         self.cooldown_until_ms[idx].store(0, Ordering::Relaxed);
+        let prev_loss = self.loss_ewma_permille[idx].load(Ordering::Relaxed);
+        self.loss_ewma_permille[idx].store((prev_loss * 15) / 16, Ordering::Relaxed);
+
         let min_rtt = self.cfg.resolver_rtt_min_ms.max(1);
         let max_rtt = self.cfg.resolver_rtt_max_ms.max(min_rtt);
         let prev = self.ema_rtt_ms[idx].load(Ordering::Relaxed);
         let updated = ((prev * 7) + rtt_ms.clamp(min_rtt, max_rtt)) / 8;
         self.ema_rtt_ms[idx].store(updated, Ordering::Relaxed);
+
+        // AIMD additive increase (+1 per recovery interval when window is active)
+        let cur_limit = self.aimd_limit.load(Ordering::Acquire);
+        if cur_limit < self.aimd_max {
+            let bulk_in = self.bulk_inflight.load(Ordering::Relaxed);
+            if bulk_in * 4 >= cur_limit * 3 {
+                let now = now_epoch_ms();
+                let interval = self.cfg.aimd_recovery_interval_ms.max(50);
+                let last_inc = self.last_aimd_inc_ms.load(Ordering::Acquire);
+                if now.saturating_sub(last_inc) >= interval
+                    && self
+                        .last_aimd_inc_ms
+                        .compare_exchange(last_inc, now, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    let next = (cur_limit + 1).min(self.aimd_max);
+                    self.aimd_limit.store(next, Ordering::Release);
+                    self.aimd_notify.notify_waiters();
+                }
+            }
+        }
     }
 
     /// Sends a single attempt to a specific resolver index (supporting both `doh://`/`https://` and `dns://`)
@@ -1327,6 +1613,22 @@ impl ResolverPool {
         query_bytes: &[u8],
         attempt_timeout: Duration,
     ) -> Result<Bytes> {
+        let _global_permit = self
+            .global_query_sem
+            .acquire()
+            .await
+            .context("ResolverPool query semaphore closed")?;
+
+        // If all resolvers were in cooldown and fallback selected one still cooling down, pause briefly to avoid storming
+        let cd_until = self.cooldown_until_ms[idx].load(Ordering::Relaxed);
+        if cd_until > 0 && self.cfg.cooldown_fallback_delay_ms > 0 {
+            let now = now_epoch_ms();
+            if cd_until > now {
+                let wait_ms = (cd_until - now).min(self.cfg.cooldown_fallback_delay_ms);
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            }
+        }
+
         self.total_sent[idx].fetch_add(1, Ordering::Relaxed);
         let started = Instant::now();
 
@@ -1596,16 +1898,20 @@ impl ResolverPool {
         attempt_timeout: Duration,
         dup_count: usize,
         initial_salt: bool,
+        allow_staggered_backup: bool,
         cipher: &Arc<AstpLiteCipher>,
         session_id: u32,
         dl_state: &Arc<Mutex<DohDownlinkState>>,
         ul_arq: &Arc<std::sync::Mutex<UplinkArqState>>,
-        tunnel_write: &Arc<Mutex<WriteHalf<tokio::io::DuplexStream>>>,
+        tun_dl_tx: &mpsc::Sender<BytesMut>,
         pacer: &Arc<DohPollPacer>,
     ) -> Result<()> {
-        // Always plan for at least 2 candidate resolvers so if dup_count == 1 and the primary takes > staggered_backup_delay_ms,
-        // we can fire a staggered speculative backup copy without waiting for a full timeout!
-        let candidate_count = dup_count.max(2);
+        let eff_timeout = self.adaptive_timeout(attempt_timeout);
+        let candidate_count = if allow_staggered_backup {
+            dup_count.max(2)
+        } else {
+            dup_count.max(1)
+        };
         let targets = self.select_distinct_healthy(candidate_count);
         let immediate_count = dup_count.clamp(1, targets.len().max(1));
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<()>>(targets.len().max(1));
@@ -1624,13 +1930,13 @@ impl ResolverPool {
             let cip = cipher.clone();
             let dl = dl_state.clone();
             let ul = ul_arq.clone();
-            let tw = tunnel_write.clone();
+            let dl_tx = tun_dl_tx.clone();
             let pc = pacer.clone();
             let tx_c = tx.clone();
 
             tokio::spawn(async move {
                 match pool
-                    .send_once_to_resolver(&c, res_idx, &url_c, &q, attempt_timeout)
+                    .send_once_to_resolver(&c, res_idx, &url_c, &q, eff_timeout)
                     .await
                 {
                     Ok(body) => {
@@ -1641,7 +1947,7 @@ impl ResolverPool {
                             tcp_max_mss,
                             &dl,
                             &ul,
-                            &tw,
+                            &dl_tx,
                             &pc,
                         )
                         .await;
@@ -1654,10 +1960,9 @@ impl ResolverPool {
             });
         }
 
-        // If dup_count == 1 and we have a second candidate resolver, wait up to staggered_backup_delay_ms for the primary
-        // before launching a speculative backup copy on the second resolver.
+        // Only use staggered speculative backup for priority traffic / retransmits so bulk RTT jitter doesn't 2x QPS
         let staggered_ms = self.cfg.staggered_backup_delay_ms.max(10);
-        if immediate_count == 1 && targets.len() >= 2 {
+        if allow_staggered_backup && immediate_count == 1 && targets.len() >= 2 {
             tokio::select! {
                 first_res = rx.recv() => {
                     if let Some(Ok(())) = first_res {
@@ -1667,7 +1972,6 @@ impl ResolverPool {
                 _ = tokio::time::sleep(Duration::from_millis(staggered_ms)) => {}
             }
 
-            // Launch staggered backup copy on second resolver
             let (backup_idx, ref backup_url) = targets[1];
             let salt = rand::random::<u16>() | 1;
             let q = build_salted_data_query(chunk, domain_zone, salt);
@@ -1677,13 +1981,13 @@ impl ResolverPool {
             let cip = cipher.clone();
             let dl = dl_state.clone();
             let ul = ul_arq.clone();
-            let tw = tunnel_write.clone();
+            let dl_tx = tun_dl_tx.clone();
             let pc = pacer.clone();
             let tx_c = tx.clone();
 
             tokio::spawn(async move {
                 match pool
-                    .send_once_to_resolver(&c, backup_idx, &url_c, &q, attempt_timeout)
+                    .send_once_to_resolver(&c, backup_idx, &url_c, &q, eff_timeout)
                     .await
                 {
                     Ok(body) => {
@@ -1694,7 +1998,7 @@ impl ResolverPool {
                             tcp_max_mss,
                             &dl,
                             &ul,
-                            &tw,
+                            &dl_tx,
                             &pc,
                         )
                         .await;
@@ -1716,14 +2020,14 @@ impl ResolverPool {
             }
         }
 
-        // All initial hedged copies failed: retry sequentially across healthy resolvers with fresh salt
-        let max_attempts = self.urls.len().clamp(2, 3);
+        // All initial attempts failed: retry sequentially across healthy resolvers with fresh salt
+        let max_attempts = self.urls.len().clamp(1, 2);
         for _ in 0..max_attempts {
             let (res_idx, resolver_url) = self.next_healthy();
             let salt = rand::random::<u16>() | 1;
             let q = build_salted_data_query(chunk, domain_zone, salt);
             match self
-                .send_once_to_resolver(client, res_idx, resolver_url, &q, attempt_timeout)
+                .send_once_to_resolver(client, res_idx, resolver_url, &q, eff_timeout)
                 .await
             {
                 Ok(body) => {
@@ -1734,7 +2038,7 @@ impl ResolverPool {
                         tcp_max_mss,
                         dl_state,
                         ul_arq,
-                        tunnel_write,
+                        tun_dl_tx,
                         pacer,
                     )
                     .await;
@@ -2328,7 +2632,7 @@ impl ClientTransport for DohTransport {
                 resolvers.push("dns://77.88.8.1:53".to_string());
             } else {
                 resolvers.push("doh://77.88.8.7/dns-query".to_string());
-                resolvers.push("doh://dns.adguard-dns.com/dns-query".to_string());
+                resolvers.push("doh://common.dot.dns.yandex.net/dns-query".to_string());
             }
         } else if is_dns_dsn {
             resolvers = resolvers
@@ -2504,19 +2808,34 @@ impl ClientTransport for DohTransport {
         );
 
         let cipher = Arc::new(AstpLiteCipher::new(&shared_key));
-        let sequence = Arc::new(AtomicU32::new(1));
+        let sequence = Arc::new(AtomicU32::new(0));
         let health_pause = Arc::new(AtomicBool::new(false));
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let shutdown_notify = Arc::new(Notify::new());
 
         let (client_stream, internal_router) =
             tokio::io::duplex(doh_cfg.duplex_buffer_bytes.max(16 * 1024));
-        let (mut tunnel_read, tunnel_write) = tokio::io::split(internal_router);
-        let tunnel_write_mutex = Arc::new(Mutex::new(tunnel_write));
+        let (mut tunnel_read, mut tunnel_write) = tokio::io::split(internal_router);
+        let (tun_dl_tx, mut tun_dl_rx) =
+            mpsc::channel::<BytesMut>(doh_cfg.tunnel_writer_queue_capacity.max(32));
         let uplink_queue = Arc::new(DohUplinkQueue::new(doh_cfg.clone()));
 
+        {
+            let writer_shutdown_flag = shutdown_flag.clone();
+            let writer_shutdown_notify = shutdown_notify.clone();
+            tokio::spawn(async move {
+                while let Some(buf) = tun_dl_rx.recv().await {
+                    if tunnel_write.write_all(&buf).await.is_err() {
+                        break;
+                    }
+                }
+                writer_shutdown_flag.store(true, Ordering::Release);
+                writer_shutdown_notify.notify_waiters();
+            });
+        }
+
         let queue_writer = uplink_queue.clone();
-        let reader_tunnel_write = tunnel_write_mutex.clone();
+        let reader_tun_dl_tx = tun_dl_tx.clone();
         let reader_shutdown_flag = shutdown_flag.clone();
         let reader_shutdown_notify = shutdown_notify.clone();
         let tunnel_reader_task = tokio::spawn(async move {
@@ -2529,10 +2848,8 @@ impl ClientTransport for DohTransport {
                     TunnelPacketAction::SyntheticReply(reply_pkt) => {
                         let mut frame_buf = BytesMut::with_capacity(4 + reply_pkt.len());
                         frame_packet_into(&mut frame_buf, &reply_pkt);
-                        let mut guard = reader_tunnel_write.lock().await;
-                        if guard.write_all(&frame_buf).await.is_err() {
-                            break;
-                        }
+                        // Non-blocking try_send so synthetic QUIC/AAAA bursts never stall TUN reads
+                        let _ = reader_tun_dl_tx.try_send(frame_buf);
                     }
                 }
             }
@@ -2556,8 +2873,80 @@ impl ClientTransport for DohTransport {
         let uplink_attempt_timeout =
             Duration::from_millis(doh_cfg.uplink_attempt_timeout_ms.max(50));
         let uplink_rto_tick = Duration::from_millis(doh_cfg.uplink_rto_tick_ms.max(10));
+        let dup_single_chunk_data = doh_cfg.dup_single_chunk_data;
+        let retrans_dup_count = doh_cfg.retransmit_dup_count.clamp(1, 3);
 
-        // 1. Uplink Loop: Prioritizes ICMP/DNS/ACKs, coalesces small packets, records ARQ state, and processes piggybacked replies
+        // 1. Uplink ARQ Retransmission Worker (strictly bounded by `retransmit_concurrency`)
+        if arq_enabled {
+            let rto_client = tx_http_client.clone();
+            let rto_cipher = cipher.clone();
+            let rto_zone = domain_zone.clone();
+            let rto_pool = resolver_pool.clone();
+            let rto_dl = downlink_state.clone();
+            let rto_ul = uplink_arq.clone();
+            let rto_dl_tx = tun_dl_tx.clone();
+            let rto_pacer = poll_pacer.clone();
+            let rto_sem = Arc::new(Semaphore::new(doh_cfg.retransmit_concurrency.max(1)));
+            let rto_shutdown_flag = shutdown_flag.clone();
+            let rto_shutdown_notify = shutdown_notify.clone();
+
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = tokio::time::sleep(uplink_rto_tick) => {}
+                        _ = rto_shutdown_notify.notified() => break,
+                    }
+                    if rto_shutdown_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let retransmits = rto_ul.lock().unwrap().collect_rto_retransmits();
+                    for chunk in retransmits {
+                        let permit = tokio::select! {
+                            res = rto_sem.clone().acquire_owned() => match res {
+                                Ok(p) => p,
+                                Err(_) => break,
+                            },
+                            _ = rto_shutdown_notify.notified() => break,
+                        };
+                        if rto_shutdown_flag.load(Ordering::Acquire) {
+                            break;
+                        }
+                        rto_pacer.mark_uplink_activity();
+                        let c = rto_client.clone();
+                        let p = rto_pool.clone();
+                        let z = rto_zone.clone();
+                        let cip = rto_cipher.clone();
+                        let dl = rto_dl.clone();
+                        let ul = rto_ul.clone();
+                        let dl_tx = rto_dl_tx.clone();
+                        let pc = rto_pacer.clone();
+
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let _ = p
+                                .send_data_chunk_hedged(
+                                    &c,
+                                    &chunk,
+                                    &z,
+                                    uplink_attempt_timeout,
+                                    retrans_dup_count,
+                                    true, // always salt retransmissions to bypass cached SERVFAIL
+                                    true, // allow staggered backup on retransmissions
+                                    &cip,
+                                    session_id,
+                                    &dl,
+                                    &ul,
+                                    &dl_tx,
+                                    &pc,
+                                )
+                                .await;
+                        });
+                    }
+                }
+            });
+        }
+
+        // 2a. Priority Fast-Lane Dispatcher (ICMP, DNS, SYN/FIN/RST, pure TCP ACKs — never HOL-blocked by bulk)
         {
             let http_client = tx_http_client.clone();
             let cipher = cipher.clone();
@@ -2567,123 +2956,49 @@ impl ClientTransport for DohTransport {
             let uplink_q = uplink_queue.clone();
             let dl_state = downlink_state.clone();
             let ul_arq = uplink_arq.clone();
-            let tunnel_write = tunnel_write_mutex.clone();
+            let dl_tx = tun_dl_tx.clone();
             let pacer = poll_pacer.clone();
-            let tx_sem = Arc::new(Semaphore::new(doh_cfg.tx_concurrency.max(1)));
             let prio_sem = Arc::new(Semaphore::new(doh_cfg.prio_concurrency.max(1)));
             let tx_shutdown_flag = shutdown_flag.clone();
             let tx_shutdown_notify = shutdown_notify.clone();
 
-            // Background Uplink ARQ / NACK retransmission worker
-            if arq_enabled {
-                let rto_client = http_client.clone();
-                let rto_cipher = cipher.clone();
-                let rto_zone = domain_zone.clone();
-                let rto_pool = pool.clone();
-                let rto_dl = dl_state.clone();
-                let rto_ul = ul_arq.clone();
-                let rto_tw = tunnel_write.clone();
-                let rto_pacer = pacer.clone();
-                let rto_sem = prio_sem.clone();
-                let rto_shutdown_flag = shutdown_flag.clone();
-                let rto_shutdown_notify = shutdown_notify.clone();
-
-                tokio::spawn(async move {
-                    loop {
-                        tokio::select! {
-                            _ = tokio::time::sleep(uplink_rto_tick) => {}
-                            _ = rto_shutdown_notify.notified() => break,
-                        }
-                        if rto_shutdown_flag.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let retransmits = rto_ul.lock().unwrap().collect_rto_retransmits();
-                        for chunk in retransmits {
-                            rto_pacer.mark_uplink_activity();
-                            let c = rto_client.clone();
-                            let p = rto_pool.clone();
-                            let z = rto_zone.clone();
-                            let cip = rto_cipher.clone();
-                            let dl = rto_dl.clone();
-                            let ul = rto_ul.clone();
-                            let tw = rto_tw.clone();
-                            let pc = rto_pacer.clone();
-                            let sem = rto_sem.clone();
-
-                            tokio::spawn(async move {
-                                let _permit = sem.try_acquire_owned().ok();
-                                let _ = p
-                                    .send_data_chunk_hedged(
-                                        &c,
-                                        &chunk,
-                                        &z,
-                                        uplink_attempt_timeout,
-                                        dup_count.max(2),
-                                        true, // always salt retransmissions so cached SERVFAIL is bypassed
-                                        &cip,
-                                        session_id,
-                                        &dl,
-                                        &ul,
-                                        &tw,
-                                        &pc,
-                                    )
-                                    .await;
-                            });
-                        }
-                    }
-                });
-            }
-
             tokio::spawn(async move {
-                info!("[DoH TX] Uplink dispatcher loop active (dup={})", dup_count);
-                while let Some((mut packet_buf, is_prio)) = uplink_q.pop_batch(max_payload).await {
+                while let Some((mut packet_buf, needs_dup)) =
+                    uplink_q.pop_prio_batch(max_payload).await
+                {
                     if tx_shutdown_flag.load(Ordering::Acquire) {
                         break;
                     }
                     let raw_seq = sequence.fetch_add(1, Ordering::Relaxed);
-                    let seq = ((raw_seq - 1) % 32766) + 1;
+                    let seq = (raw_seq % DOH_UPLINK_SEQ_MOD) + 1;
                     cipher.apply_keystream(seq, session_id, &mut packet_buf);
 
                     let chunks = split_into_chunks(session_id, seq, &packet_buf, max_payload);
-                    let total_chunks = chunks.len();
                     ul_arq.lock().unwrap().record_sent_packet(seq, &chunks);
-
-                    // Wake dormant poll workers immediately when sending an uplink packet
-                    // so a poll query catches the server's reply with minimal latency.
                     pacer.mark_uplink_activity();
 
-                    let pkt_dup = if is_prio || total_chunks == 1 {
-                        dup_count
-                    } else {
-                        1
-                    };
+                    let pkt_dup = if needs_dup { dup_count } else { 1 };
+                    let allow_staggered = needs_dup;
 
                     for chunk in chunks {
+                        let permit = tokio::select! {
+                            res = prio_sem.clone().acquire_owned() => match res {
+                                Ok(p) => p,
+                                Err(_) => break,
+                            },
+                            _ = tx_shutdown_notify.notified() => break,
+                        };
+                        if tx_shutdown_flag.load(Ordering::Acquire) {
+                            break;
+                        }
                         let client = http_client.clone();
                         let pool_clone = pool.clone();
                         let zone_c = domain_zone.clone();
                         let cipher_c = cipher.clone();
                         let dl_state_c = dl_state.clone();
                         let ul_arq_c = ul_arq.clone();
-                        let tunnel_write_c = tunnel_write.clone();
+                        let dl_tx_c = dl_tx.clone();
                         let pacer_c = pacer.clone();
-
-                        // Priority packets (ICMP probes, pings, DNS, TCP SYN/ACK) can grab from `prio_sem` immediately
-                        // without waiting behind bulk traffic permits.
-                        let permit = if is_prio {
-                            match prio_sem.clone().try_acquire_owned() {
-                                Ok(p) => p,
-                                Err(_) => match tx_sem.clone().acquire_owned().await {
-                                    Ok(p) => p,
-                                    Err(_) => break,
-                                },
-                            }
-                        } else {
-                            match tx_sem.clone().acquire_owned().await {
-                                Ok(p) => p,
-                                Err(_) => break,
-                            }
-                        };
 
                         tokio::spawn(async move {
                             let _permit = permit;
@@ -2695,17 +3010,116 @@ impl ClientTransport for DohTransport {
                                     uplink_attempt_timeout,
                                     pkt_dup,
                                     false,
+                                    allow_staggered,
                                     &cipher_c,
                                     session_id,
                                     &dl_state_c,
                                     &ul_arq_c,
-                                    &tunnel_write_c,
+                                    &dl_tx_c,
+                                    &pacer_c,
+                                )
+                                .await
+                            {
+                                debug!("[DoH TX-Prio] Uplink chunk failed: {}", e);
+                            }
+                        });
+                    }
+                }
+            });
+        }
+
+        // 2b. Bulk Dispatcher (AIMD-paced + bounded by tx_concurrency)
+        {
+            let http_client = tx_http_client.clone();
+            let cipher = cipher.clone();
+            let sequence = sequence.clone();
+            let domain_zone = domain_zone.clone();
+            let pool = resolver_pool.clone();
+            let uplink_q = uplink_queue.clone();
+            let dl_state = downlink_state.clone();
+            let ul_arq = uplink_arq.clone();
+            let dl_tx = tun_dl_tx.clone();
+            let pacer = poll_pacer.clone();
+            let tx_sem = Arc::new(Semaphore::new(doh_cfg.tx_concurrency.max(1)));
+            let tx_shutdown_flag = shutdown_flag.clone();
+            let tx_shutdown_notify = shutdown_notify.clone();
+
+            tokio::spawn(async move {
+                info!(
+                    "[DoH TX] Uplink dispatchers active (dup={}, aimd={}/{}, total_cap={})",
+                    dup_count,
+                    pool.aimd_limit.load(Ordering::Relaxed),
+                    pool.aimd_max,
+                    doh_cfg.max_total_inflight_queries
+                );
+                while let Some(mut packet_buf) = uplink_q.pop_bulk_batch(max_payload).await {
+                    if tx_shutdown_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let raw_seq = sequence.fetch_add(1, Ordering::Relaxed);
+                    let seq = (raw_seq % DOH_UPLINK_SEQ_MOD) + 1;
+                    cipher.apply_keystream(seq, session_id, &mut packet_buf);
+
+                    let chunks = split_into_chunks(session_id, seq, &packet_buf, max_payload);
+                    let total_chunks = chunks.len();
+                    ul_arq.lock().unwrap().record_sent_packet(seq, &chunks);
+                    pacer.mark_uplink_activity();
+
+                    let pkt_dup = if total_chunks == 1 && dup_single_chunk_data {
+                        dup_count
+                    } else {
+                        1
+                    };
+
+                    for chunk in chunks {
+                        let Some(aimd_slot) = pool
+                            .acquire_bulk_aimd_slot(&tx_shutdown_flag, &tx_shutdown_notify)
+                            .await
+                        else {
+                            break;
+                        };
+                        let permit = tokio::select! {
+                            res = tx_sem.clone().acquire_owned() => match res {
+                                Ok(p) => p,
+                                Err(_) => break,
+                            },
+                            _ = tx_shutdown_notify.notified() => break,
+                        };
+                        if tx_shutdown_flag.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let client = http_client.clone();
+                        let pool_clone = pool.clone();
+                        let zone_c = domain_zone.clone();
+                        let cipher_c = cipher.clone();
+                        let dl_state_c = dl_state.clone();
+                        let ul_arq_c = ul_arq.clone();
+                        let dl_tx_c = dl_tx.clone();
+                        let pacer_c = pacer.clone();
+
+                        tokio::spawn(async move {
+                            let _aimd_slot = aimd_slot;
+                            let _permit = permit;
+                            if let Err(e) = pool_clone
+                                .send_data_chunk_hedged(
+                                    &client,
+                                    &chunk,
+                                    &zone_c,
+                                    uplink_attempt_timeout,
+                                    pkt_dup,
+                                    false,
+                                    false,
+                                    &cipher_c,
+                                    session_id,
+                                    &dl_state_c,
+                                    &ul_arq_c,
+                                    &dl_tx_c,
                                     &pacer_c,
                                 )
                                 .await
                             {
                                 debug!(
-                                    "[DoH TX] Uplink chunk failed across all resolvers: {}",
+                                    "[DoH TX] Bulk uplink chunk failed across resolvers: {}",
                                     e
                                 );
                             }
@@ -2719,7 +3133,7 @@ impl ClientTransport for DohTransport {
             });
         }
 
-        // 2. Downlink Poller: Adaptive PingManager with configurable idle/burst concurrency & exponential idle backoff
+        // 3. Downlink Poller: Adaptive PingManager with separate uplink vs downlink wake tiers & burst backoff
         {
             let (poll_idle_concurrency, poll_max_concurrency) =
                 doh_cfg.effective_poll_concurrency();
@@ -2732,7 +3146,7 @@ impl ClientTransport for DohTransport {
                 let cipher = cipher.clone();
                 let domain_zone = domain_zone.clone();
                 let pool = resolver_pool.clone();
-                let tunnel_write = tunnel_write_mutex.clone();
+                let dl_tx = tun_dl_tx.clone();
                 let dl_state = downlink_state.clone();
                 let ul_arq = uplink_arq.clone();
                 let dl_fb = dl_feedback.clone();
@@ -2742,25 +3156,37 @@ impl ClientTransport for DohTransport {
 
                 tokio::spawn(async move {
                     debug!(
-                        "[DoH RX-{}] Adaptive poll worker initialized (idle_workers={}, max_workers={})",
-                        worker_id, poll_idle_concurrency, poll_max_concurrency
+                        "[DoH RX-{}] Adaptive poll worker initialized (idle_workers={}, max_workers={}, uplink_wake={})",
+                        worker_id, poll_idle_concurrency, poll_max_concurrency, pacer.uplink_wake_workers
                     );
                     let mut err_backoff_ms = err_min_ms;
+                    let is_burst_worker = worker_id >= poll_idle_concurrency;
+                    let is_high_burst_worker = worker_id >= pacer.uplink_wake_workers;
 
                     loop {
                         if rx_shutdown_flag.load(Ordering::Acquire) {
                             break;
                         }
 
-                        // Burst workers sleep with zero QPS once active_window expires until uplink/downlink wakes them.
-                        if worker_id >= poll_idle_concurrency && !pacer.is_within_active_window() {
-                            let wake = pacer.burst_notify.notified();
-                            tokio::pin!(wake);
-                            wake.as_mut().enable();
-                            if !pacer.is_within_active_window() {
-                                tokio::select! {
-                                    _ = &mut wake => continue,
-                                    _ = rx_shutdown_notify.notified() => break,
+                        if (is_burst_worker && !pacer.is_within_active_window())
+                            || is_high_burst_worker
+                        {
+                            let wake = if is_high_burst_worker {
+                                pacer.all_burst_notify.notified()
+                            } else {
+                                pacer.low_burst_notify.notified()
+                            };
+                            if is_high_burst_worker || !pacer.is_within_active_window() {
+                                tokio::pin!(wake);
+                                wake.as_mut().enable();
+                                if is_high_burst_worker || !pacer.is_within_active_window() {
+                                    tokio::select! {
+                                        _ = &mut wake => {}
+                                        _ = rx_shutdown_notify.notified() => break,
+                                    }
+                                    if rx_shutdown_flag.load(Ordering::Acquire) {
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -2769,6 +3195,7 @@ impl ClientTransport for DohTransport {
                         let dl_ack_seq = (fb >> 16) as u32;
                         let dl_sack_mask = (fb & 0xFFFF) as u16;
                         let nonce_hex = format!("{:08x}", rand::random::<u32>());
+                        let eff_poll_timeout = pool.adaptive_timeout(poll_attempt_timeout);
 
                         let query_res = tokio::select! {
                             res = pool.send_poll_reliable(
@@ -2786,7 +3213,7 @@ impl ClientTransport for DohTransport {
                                     );
                                     build_doh_query(&qname, rand::random::<u16>())
                                 },
-                                poll_attempt_timeout,
+                                eff_poll_timeout,
                             ) => res,
                             _ = rx_shutdown_notify.notified() => break,
                         };
@@ -2801,7 +3228,7 @@ impl ClientTransport for DohTransport {
                                     tcp_max_mss,
                                     &dl_state,
                                     &ul_arq,
-                                    &tunnel_write,
+                                    &dl_tx,
                                     &pacer,
                                 )
                                 .await
@@ -2810,23 +3237,26 @@ impl ClientTransport for DohTransport {
                                         // Received data or MORE_DATA_PENDING: immediately poll again
                                     }
                                     Ok(false) => {
-                                        if worker_id >= poll_idle_concurrency
-                                            && !pacer.is_within_active_window()
+                                        if is_high_burst_worker
+                                            || (is_burst_worker && !pacer.is_within_active_window())
                                         {
-                                            let wake = pacer.burst_notify.notified();
+                                            let wake = if is_high_burst_worker {
+                                                pacer.all_burst_notify.notified()
+                                            } else {
+                                                pacer.low_burst_notify.notified()
+                                            };
                                             tokio::pin!(wake);
                                             wake.as_mut().enable();
-                                            if !pacer.is_within_active_window() {
-                                                tokio::select! {
-                                                    _ = &mut wake => {}
-                                                    _ = rx_shutdown_notify.notified() => break,
-                                                }
+                                            tokio::select! {
+                                                _ = &mut wake => {}
+                                                _ = rx_shutdown_notify.notified() => break,
                                             }
                                         } else {
-                                            let delay = pacer.on_empty_poll();
+                                            let delay = pacer.on_empty_poll(is_burst_worker);
                                             tokio::select! {
                                                 _ = tokio::time::sleep(delay) => {}
-                                                _ = pacer.burst_notify.notified() => {}
+                                                _ = pacer.low_burst_notify.notified() => {}
+                                                _ = pacer.all_burst_notify.notified() => {}
                                                 _ = rx_shutdown_notify.notified() => break,
                                             }
                                         }
@@ -2984,6 +3414,82 @@ mod tests {
 
         let pacer = DohPollPacer::new(&cfg);
         assert!(pacer.is_within_active_window());
-        assert_eq!(pacer.on_empty_poll(), Duration::from_millis(cfg.poll_idle_min_interval_ms));
+        assert_eq!(
+            pacer.on_empty_poll(false),
+            Duration::from_millis(cfg.poll_idle_min_interval_ms)
+        );
+        assert_eq!(
+            pacer.on_empty_poll(true),
+            Duration::from_millis(cfg.poll_burst_empty_interval_ms)
+        );
+    }
+
+    #[test]
+    fn test_uplink_arq_15bit_rollover_and_pure_ack_coalescing() {
+        let cfg = DohConfig::default();
+        let mut arq = UplinkArqState::new(true, &cfg);
+
+        arq.record_sent_packet(32765, &[vec![1]]);
+        arq.record_sent_packet(32766, &[vec![2]]);
+        arq.record_sent_packet(1, &[vec![3]]);
+        arq.record_sent_packet(2, &[vec![4]]);
+        arq.record_sent_packet(3, &[vec![5]]);
+
+        // ACK past 32766 wrap boundary to cum_ack=2
+        arq.process_ack_txt("OK:2");
+        assert_eq!(arq.cum_ack, 2);
+        assert!(!arq.inflight.contains_key(&32765));
+        assert!(!arq.inflight.contains_key(&32766));
+        assert!(!arq.inflight.contains_key(&1));
+        assert!(!arq.inflight.contains_key(&2));
+        assert!(arq.inflight.contains_key(&3));
+
+        // Build a synthetic IPv4 pure TCP ACK (40B) + TSopt pure ACK (52B)
+        let mut ack40 = vec![0u8; 40];
+        ack40[0] = 0x45;
+        ack40[2..4].copy_from_slice(&40u16.to_be_bytes());
+        ack40[9] = 6;
+        ack40[12..16].copy_from_slice(&[172, 112, 224, 5]);
+        ack40[16..20].copy_from_slice(&[1, 1, 1, 1]);
+        ack40[20..22].copy_from_slice(&50000u16.to_be_bytes());
+        ack40[22..24].copy_from_slice(&443u16.to_be_bytes());
+        ack40[32] = 0x50; // doff=5 (20B)
+        ack40[33] = 0x10; // ACK only
+
+        let mut ack52 = vec![0u8; 52];
+        ack52[0..40].copy_from_slice(&ack40);
+        ack52[2..4].copy_from_slice(&52u16.to_be_bytes());
+        ack52[32] = 0x80; // doff=8 (32B with TSopt)
+        ack52[28..32].copy_from_slice(&999u32.to_be_bytes());
+
+        assert!(matches!(
+            classify_outbound_packet(&ack40),
+            PacketPriorityClass::PureTcpAck(_)
+        ));
+        assert!(matches!(
+            classify_outbound_packet(&ack52),
+            PacketPriorityClass::PureTcpAck(_)
+        ));
+
+        let q = DohUplinkQueue::new(cfg.clone());
+        q.push(Bytes::from(ack40));
+        q.push(Bytes::from(ack52.clone()));
+        // Superseded into a single latest pure ACK for the same TCP flow
+        assert_eq!(q.inner.lock().unwrap().prio.len(), 1);
+        assert_eq!(q.inner.lock().unwrap().prio[0].pkt.len(), 52);
+
+        // AIMD and EWMA loss score behavior
+        let profile = BrowserProfile::with_tls_config(Default::default());
+        let pool = ResolverPool::new(
+            vec!["dns://77.88.8.7:53".to_string(), "dns://77.88.8.8:53".to_string()],
+            vec![None, None],
+            vec![ResolverCaps::default(), ResolverCaps::default()],
+            Some(&[40, 40]),
+            profile,
+            cfg.clone(),
+        );
+        pool.mark_failed(0);
+        pool.mark_failed(0);
+        assert!(pool.resolver_score(0) > pool.resolver_score(1));
     }
 }

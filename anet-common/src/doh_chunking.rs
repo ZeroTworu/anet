@@ -185,6 +185,58 @@ pub fn split_into_chunks(session_id: u32, sequence: u32, payload: &[u8], max_pay
     chunks
 }
 
+/// Modulus for 15-bit DoH uplink data sequences (`1..=32766`).
+pub const DOH_UPLINK_SEQ_MOD: u32 = 32766;
+pub const DOH_UPLINK_SEQ_HALF: u32 = DOH_UPLINK_SEQ_MOD / 2;
+
+#[inline]
+pub fn uplink_seq_next(seq: u32) -> u32 {
+    if seq == 0 || seq >= DOH_UPLINK_SEQ_MOD {
+        1
+    } else {
+        seq + 1
+    }
+}
+
+#[inline]
+pub fn uplink_seq_forward_dist(from: u32, to: u32) -> u32 {
+    if from == 0 {
+        return to;
+    }
+    if to >= from {
+        to - from
+    } else {
+        DOH_UPLINK_SEQ_MOD - from + to
+    }
+}
+
+#[inline]
+pub fn uplink_seq_backward_dist(old: u32, cur: u32) -> u32 {
+    if old == 0 || cur == 0 {
+        return 0;
+    }
+    if cur >= old {
+        cur - old
+    } else {
+        DOH_UPLINK_SEQ_MOD - old + cur
+    }
+}
+
+#[inline]
+pub fn uplink_seq_is_ahead(candidate: u32, reference: u32) -> bool {
+    if candidate == 0 {
+        return false;
+    }
+    if reference == 0 {
+        return true;
+    }
+    if candidate == reference {
+        return false;
+    }
+    let dist = uplink_seq_forward_dist(reference, candidate);
+    dist > 0 && dist < DOH_UPLINK_SEQ_HALF
+}
+
 struct PartialPacket {
     total_chunks: u8,
     received_count: u8,
@@ -192,7 +244,8 @@ struct PartialPacket {
     created_at: Instant,
 }
 
-/// Reassembly queue for multi-chunk DNS packets with selective repeat tracking and deduplication.
+/// Reassembly queue for multi-chunk DNS packets with selective repeat tracking, deduplication,
+/// and wrap-safe 15-bit uplink sequence progression (`1..=32766`).
 pub struct DohReassemblyQueue {
     packets: HashMap<(u32, u32), PartialPacket>,
     completed: HashMap<(u32, u32), Instant>,
@@ -201,16 +254,27 @@ pub struct DohReassemblyQueue {
     highest_seen: HashMap<u32, u32>,
     timeout: Duration,
     gap_skip_timeout: Duration,
+    wrapping: bool,
 }
 
 impl DohReassemblyQueue {
+    /// Non-wrapping queue (suitable for handshake sequences starting at `0`).
     pub fn new(timeout: Duration) -> Self {
-        Self::with_gap_timeout(
+        Self {
+            packets: HashMap::new(),
+            completed: HashMap::new(),
+            gap_seen_at: HashMap::new(),
+            highest_contiguous: HashMap::new(),
+            highest_seen: HashMap::new(),
             timeout,
-            Duration::from_millis(crate::consts::DOH_DEFAULT_UPLINK_GAP_SKIP_TIMEOUT_MS),
-        )
+            gap_skip_timeout: Duration::from_millis(
+                crate::consts::DOH_DEFAULT_UPLINK_GAP_SKIP_TIMEOUT_MS,
+            ),
+            wrapping: false,
+        }
     }
 
+    /// Wrap-aware uplink data queue (`1..=32766`) with configurable gap skip timeout.
     pub fn with_gap_timeout(timeout: Duration, gap_skip_timeout: Duration) -> Self {
         Self {
             packets: HashMap::new(),
@@ -220,7 +284,46 @@ impl DohReassemblyQueue {
             highest_seen: HashMap::new(),
             timeout,
             gap_skip_timeout: gap_skip_timeout.max(Duration::from_millis(100)),
+            wrapping: true,
         }
+    }
+
+    #[inline]
+    fn seq_is_ahead(&self, candidate: u32, reference: u32) -> bool {
+        if self.wrapping {
+            uplink_seq_is_ahead(candidate, reference)
+        } else {
+            candidate > reference
+        }
+    }
+
+    #[inline]
+    fn seq_next(&self, seq: u32) -> u32 {
+        if self.wrapping {
+            uplink_seq_next(seq)
+        } else {
+            seq.wrapping_add(1)
+        }
+    }
+
+    #[inline]
+    fn prune_stale_window_entries(&mut self, session_id: u32, high_seq: u32) {
+        if !self.wrapping || high_seq == 0 {
+            return;
+        }
+        // Keep a generous +/- window around high_seq so rapid rollovers (< TTL)
+        // never collide with stale `completed` keys from the previous wrap epoch.
+        let keep_seq = |seq: u32| -> bool {
+            seq > 0
+                && (uplink_seq_backward_dist(seq, high_seq) <= 4096
+                    || uplink_seq_forward_dist(high_seq, seq) <= 2048)
+        };
+        self.completed
+            .retain(|&(sid, seq), _| sid != session_id || keep_seq(seq));
+        self.packets
+            .retain(|&(sid, seq), _| sid != session_id || keep_seq(seq));
+        self.gap_seen_at
+            .retain(|&(sid, seq), _| sid != session_id || keep_seq(seq));
     }
 
     pub fn is_completed(&self, session_id: u32, sequence: u32) -> bool {
@@ -230,15 +333,29 @@ impl DohReassemblyQueue {
     fn advance_contiguous(&mut self, session_id: u32) {
         let now = Instant::now();
         let high_seen = self.highest_seen.get(&session_id).copied().unwrap_or(0);
+        let wrapping = self.wrapping;
+        if wrapping && high_seen == 0 {
+            return;
+        }
         let cur = self.highest_contiguous.entry(session_id).or_insert(0);
-        loop {
-            let next = cur.wrapping_add(1);
+        let max_steps = if wrapping { DOH_UPLINK_SEQ_MOD } else { 4096 };
+        for _ in 0..max_steps {
+            let next = if wrapping {
+                uplink_seq_next(*cur)
+            } else {
+                cur.wrapping_add(1)
+            };
             if self.completed.contains_key(&(session_id, next)) {
                 self.gap_seen_at.remove(&(session_id, next));
                 *cur = next;
                 continue;
             }
-            if next > high_seen {
+            let next_past_high = if wrapping {
+                *cur == high_seen || uplink_seq_is_ahead(next, high_seen)
+            } else {
+                next > high_seen
+            };
+            if next_past_high {
                 break;
             }
             // Wait up to `gap_skip_timeout` for client NACK/RTO retransmission
@@ -269,9 +386,13 @@ impl DohReassemblyQueue {
         let (header, hdr_len) = DohChunkHeader::decode_with_len(chunk_raw)?;
         let key = (header.session_id, header.sequence);
 
-        let high_entry = self.highest_seen.entry(header.session_id).or_insert(0);
-        if header.sequence > *high_entry {
-            *high_entry = header.sequence;
+        let cur_high = self.highest_seen.get(&header.session_id).copied().unwrap_or(0);
+        if self.seq_is_ahead(header.sequence, cur_high) {
+            self.highest_seen.insert(header.session_id, header.sequence);
+            // Periodically prune ancient sequence entries from previous epochs as high_seq moves forward
+            if self.wrapping && (header.sequence & 0xFF) == 0 {
+                self.prune_stale_window_entries(header.session_id, header.sequence);
+            }
         }
 
         // Ignore duplicate chunks for packets that were already reassembled recently
@@ -321,9 +442,15 @@ impl DohReassemblyQueue {
         let high_seen = self.highest_seen.get(&session_id).copied().unwrap_or(cum_ack);
         let mut nacks = Vec::new();
 
-        if high_seen > cum_ack {
-            let max_scan = high_seen.min(cum_ack.saturating_add(32));
-            for seq in (cum_ack + 1)..=max_scan {
+        if self.seq_is_ahead(high_seen, cum_ack) {
+            let scan_steps = if self.wrapping {
+                uplink_seq_forward_dist(cum_ack, high_seen).min(32)
+            } else {
+                high_seen.saturating_sub(cum_ack).min(32)
+            };
+            let mut seq = cum_ack;
+            for _ in 0..scan_steps {
+                seq = self.seq_next(seq);
                 if self.completed.contains_key(&(session_id, seq)) {
                     continue;
                 }
@@ -408,4 +535,53 @@ mod tests {
         assert!(queue.feed(&chunks[1]).unwrap().is_none());
         assert!(queue.feed(&chunks[0]).unwrap().is_none());
     }
+
+    #[test]
+    fn test_15bit_uplink_sequence_rollover() {
+        assert!(uplink_seq_is_ahead(1, DOH_UPLINK_SEQ_MOD));
+        assert!(uplink_seq_is_ahead(10, 32760));
+        assert!(!uplink_seq_is_ahead(32760, 10));
+        assert!(!uplink_seq_is_ahead(DOH_UPLINK_SEQ_MOD, 1));
+
+        let sid = 0xCAFEBABE;
+        let mut q = DohReassemblyQueue::with_gap_timeout(
+            Duration::from_secs(10),
+            Duration::from_millis(500),
+        );
+
+        // Simulate fast packets jumping across sequence 32765 -> 32766 -> 1 -> 2
+        for s in 1..=32764 {
+            if s % 4000 == 0 || s == 1 {
+                let c = split_into_chunks(sid, s, b"warmup", 100);
+                let _ = q.feed(&c[0]).unwrap();
+            }
+        }
+        // Jump cum_ack by skipping ahead to 32765 via direct sequence near boundary
+        let mut q2 = DohReassemblyQueue::with_gap_timeout(
+            Duration::from_secs(10),
+            Duration::from_millis(500),
+        );
+        // Set baseline near 32765
+        let c_32765 = split_into_chunks(sid, 32765, b"p32765", 100);
+        assert!(q2.feed(&c_32765[0]).unwrap().is_some());
+        q2.highest_contiguous.insert(sid, 32765);
+
+        // Lose 32766 temporarily, receive 1 and 2
+        let c_1 = split_into_chunks(sid, 1, b"p1", 100);
+        let c_2 = split_into_chunks(sid, 2, b"p2", 100);
+        assert!(q2.feed(&c_1[0]).unwrap().is_some());
+        assert!(q2.feed(&c_2[0]).unwrap().is_some());
+
+        let (cum_ack, nacks) = q2.get_session_feedback(sid);
+        assert_eq!(cum_ack, 32765);
+        assert_eq!(nacks, vec![(32766, 0)]);
+
+        // Now deliver missing 32766: cum_ack must roll smoothly past 32766 -> 2!
+        let c_32766 = split_into_chunks(sid, 32766, b"p32766", 100);
+        assert!(q2.feed(&c_32766[0]).unwrap().is_some());
+        let (cum_ack2, nacks2) = q2.get_session_feedback(sid);
+        assert_eq!(cum_ack2, 2);
+        assert!(nacks2.is_empty());
+    }
 }
+

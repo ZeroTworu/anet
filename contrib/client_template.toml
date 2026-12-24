@@ -669,9 +669,17 @@ max_bulk_queue_len = 1024
 max_prio_queue_len = 256
 arq_enabled = true
 dup_count = 2
+# Дублирование одночанковых bulk-пакетов (false снижает QPS-шторм при speedtest вдвое)
+dup_single_chunk_data = false
+# Дублирование чистых TCP ACK-пакетов (false исключает лишние запросы, ACK заменяется последним на поток)
+dup_pure_tcp_acks = false
+# Склейка/вытеснение устаревших чистых TCP ACK в рамках одного потока (true убирает ACK-шторм при загрузке)
+coalesce_pure_tcp_acks = true
 dup_hs = true
 hold_ms = 25
-duplex_buffer_bytes = 65536
+duplex_buffer_bytes = 262144
+# Ёмкость очереди асинхронной записи downlink в виртуальный TUN (защита от блокировки декодера)
+tunnel_writer_queue_capacity = 512
 
 # --- Пул HTTP/2 клиентов для `doh://` резолверов ---
 http_tx_pool_max_idle = 32
@@ -682,7 +690,7 @@ http_request_timeout_ms = 2200
 
 # --- Пул резолверов, балансировка Least-Loss и переиспользуемые UDP-сокеты (`dns://`) ---
 resolver_cooldown_ms = 1500
-resolver_cooldown_fail_threshold = 2
+resolver_cooldown_fail_threshold = 3
 resolver_score_band_ms = 25
 resolver_seed_rtt_ms = 120
 resolver_rtt_min_ms = 5
@@ -692,7 +700,11 @@ udp_socket_max_age_secs = 90
 udp_rx_buf_size = 4096
 # Возвращать UDP-сокет обратно в пул при таймауте ответа (исключает утечку эфемерных портов при потерях)
 return_udp_socket_on_timeout = true
-staggered_backup_delay_ms = 165
+staggered_backup_delay_ms = 220
+# Пауза перед принудительным использованием резолвера, если все резолверы временно в cooldown (мс)
+cooldown_fallback_delay_ms = 40
+# Множитель адаптивного таймаута относительно медианного RTT здоровых резолверов (в сотых долях: 250 = 2.5x)
+adaptive_timeout_rtt_mult_x100 = 250
 probe_attempt_timeout_ms = 750
 probe_retries_per_step = 2
 
@@ -702,20 +714,30 @@ hs_recv_attempt_timeout_ms = 900
 hs_recv_poll_interval_ms = 50
 hs_max_payload_margin = 24
 
-# --- Uplink диспатчер и адаптивный ARQ (SRTT / RTTVAR) ---
-uplink_attempt_timeout_ms = 550
-tx_concurrency = 28
+# --- Uplink диспатчер, AIMD congestion control и адаптивный ARQ (SRTT / RTTVAR) ---
+uplink_attempt_timeout_ms = 650
+tx_concurrency = 24
 prio_concurrency = 8
+# Жёсткий лимит параллельных ARQ-ретрансмитов и число дубликатов на ретрансмит (защита от шторма повторов)
+retransmit_concurrency = 6
+retransmit_dup_count = 1
+# Глобальный потолок одновременно активных DNS-запросов (uplink + retransmit + poll)
+max_total_inflight_queries = 36
+# Параметры AIMD-окна для bulk-трафика (снижает окно при потерях и плавно расширяет при чистых ACK)
+aimd_min_inflight = 8
+aimd_initial_inflight = 20
+aimd_backoff_permille = 700
+aimd_recovery_interval_ms = 250
 uplink_batch_max_packets = 6
-uplink_arq_rto_initial_ms = 500
+uplink_arq_rto_initial_ms = 550
 uplink_arq_rto_min_ms = 450
 uplink_arq_rto_max_ms = 2500
-uplink_nack_fast_delay_ms = 140
+uplink_nack_fast_delay_ms = 160
 uplink_rto_tick_ms = 60
 uplink_max_inflight_pkts = 256
 uplink_max_chunk_retries = 6
 uplink_max_retransmit_queue = 128
-uplink_retransmit_batch_limit = 16
+uplink_retransmit_batch_limit = 8
 
 # --- Downlink Reorder и сборка фрагментов ---
 reorder_gap_timeout_ms = 2400
@@ -725,12 +747,14 @@ dl_seen_seq_window = 1024
 
 # --- Адаптивный Downlink Poller (PingManager) ---
 # В покое активны `poll_idle_concurrency` воркеров с экспоненциальным backoff (`poll_idle_min_interval_ms..poll_idle_max_interval_ms`),
-# а при uplink-отправке или получении downlink-пакетов мгновенно просыпаются все `poll_max_concurrency` на `poll_active_window_ms`.
+# при uplink-активности просыпаются `poll_uplink_wake_workers`, а при `MORE_DATA_PENDING` — все `poll_max_concurrency`.
 poll_max_concurrency = 6
 poll_idle_concurrency = 1
-poll_attempt_timeout_ms = 650
+poll_uplink_wake_workers = 2
+poll_attempt_timeout_ms = 750
 poll_idle_min_interval_ms = 20
 poll_idle_max_interval_ms = 250
+poll_burst_empty_interval_ms = 90
 poll_active_window_ms = 1500
 poll_error_backoff_min_ms = 50
 poll_error_backoff_max_ms = 1500
