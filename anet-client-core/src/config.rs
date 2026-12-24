@@ -1000,8 +1000,10 @@ pub struct AhttpConfig {
     pub http2_adaptive_window: bool,
     pub http2_initial_stream_window_size: Option<u32>,
     pub http2_initial_connection_window_size: Option<u32>,
+    pub http2_header_table_size: Option<u32>,
     pub http2_max_frame_size: Option<u32>,
     pub http2_max_header_list_size: Option<u32>,
+    pub http2_max_concurrent_streams: Option<u32>,
     pub http2_keep_alive_interval_secs: Option<u64>,
     pub http2_keep_alive_timeout_secs: Option<u64>,
     pub http2_keep_alive_while_idle: bool,
@@ -1060,8 +1062,10 @@ impl Default for AhttpConfig {
             http2_adaptive_window: false,
             http2_initial_stream_window_size: None,
             http2_initial_connection_window_size: None,
+            http2_header_table_size: None,
             http2_max_frame_size: None,
             http2_max_header_list_size: None,
+            http2_max_concurrent_streams: None,
             http2_keep_alive_interval_secs: Some(20),
             http2_keep_alive_timeout_secs: Some(10),
             http2_keep_alive_while_idle: false,
@@ -2028,5 +2032,25 @@ dsn = "vnc://10.0.0.4:5900"
             Some((2, 6))
         );
     }
-}
 
+    #[test]
+    fn ahttp_http2_settings_toml_fields() {
+        let def = super::AhttpConfig::default();
+        assert_eq!(def.http2_header_table_size, None);
+        assert_eq!(def.http2_max_frame_size, None);
+        assert_eq!(def.http2_max_concurrent_streams, None);
+
+        let cfg: super::CoreConfig = toml::from_str(
+            r#"
+                [ahttp]
+                http2_header_table_size = 65536
+                http2_max_frame_size = 0
+                http2_max_concurrent_streams = 100
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.ahttp.http2_header_table_size, Some(65536));
+        assert_eq!(cfg.ahttp.http2_max_frame_size, Some(0));
+        assert_eq!(cfg.ahttp.http2_max_concurrent_streams, Some(100));
+    }
+}

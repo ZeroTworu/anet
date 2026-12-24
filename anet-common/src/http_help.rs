@@ -31,6 +31,13 @@ pub struct BrowserProfile {
     pub h2_initial_stream_window_size: u32,
     pub h2_initial_connection_window_size: u32,
     pub h2_max_header_list_size: u32,
+    pub h2_header_table_size: Option<u32>,
+    pub h2_max_frame_size: Option<u32>,
+    pub h2_max_concurrent_streams: Option<u32>,
+    pub h2_pseudo_order: h2::ext::PseudoHeaderOrder,
+    pub h2_headers_order: Option<h2::ext::HeaderOrder>,
+    pub h2_decoy_headers_order: Option<h2::ext::HeaderOrder>,
+    pub h2_ws_headers_order: Option<h2::ext::HeaderOrder>,
     pub tls_config: TlsClientConfig,
     /// Общее сессионное хранилище Cookie (`Set-Cookie` из HTTP-запросов автоматически передаются в WebSocket Upgrade).
     pub cookie_jar: Arc<reqwest::cookie::Jar>,
@@ -330,6 +337,203 @@ fn default_h2_windows(family: TlsFingerprint) -> (u32, u32, u32) {
     }
 }
 
+fn default_h2_settings(
+    family: TlsFingerprint,
+) -> (
+    Option<u32>,
+    Option<u32>,
+    Option<u32>,
+    h2::ext::PseudoHeaderOrder,
+) {
+    match family {
+        TlsFingerprint::Firefox => (
+            Some(65_536),
+            Some(16_384),
+            None,
+            h2::ext::PseudoHeaderOrder::Mpas,
+        ),
+        TlsFingerprint::Safari => (
+            None,
+            None,
+            Some(100),
+            h2::ext::PseudoHeaderOrder::Mspa,
+        ),
+        _ => (
+            Some(65_536),
+            None,
+            None,
+            h2::ext::PseudoHeaderOrder::Masp,
+        ),
+    }
+}
+
+fn header_order_from_strs(names: &[&str]) -> Option<h2::ext::HeaderOrder> {
+    let parsed: Vec<HeaderName> = names
+        .iter()
+        .filter_map(|s| HeaderName::from_str(s.trim()).ok())
+        .collect();
+    if parsed.is_empty() {
+        None
+    } else {
+        Some(h2::ext::HeaderOrder::new(parsed))
+    }
+}
+
+fn header_order_from_strings(names: &[String]) -> Option<h2::ext::HeaderOrder> {
+    let parsed: Vec<HeaderName> = names
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| HeaderName::from_str(s).ok())
+        .collect();
+    if parsed.is_empty() {
+        None
+    } else {
+        Some(h2::ext::HeaderOrder::new(parsed))
+    }
+}
+
+fn default_h2_headers_order(family: TlsFingerprint) -> Option<h2::ext::HeaderOrder> {
+    match family {
+        TlsFingerprint::Firefox => header_order_from_strs(&[
+            "user-agent",
+            "accept",
+            "accept-language",
+            "accept-encoding",
+            "content-type",
+            "content-length",
+            "origin",
+            "sec-fetch-dest",
+            "sec-fetch-mode",
+            "sec-fetch-site",
+            "referer",
+            "cookie",
+            "priority",
+        ]),
+        TlsFingerprint::Safari => header_order_from_strs(&[
+            "accept",
+            "content-type",
+            "origin",
+            "cookie",
+            "content-length",
+            "accept-encoding",
+            "user-agent",
+            "referer",
+            "accept-language",
+            "sec-fetch-dest",
+            "sec-fetch-mode",
+            "sec-fetch-site",
+        ]),
+        _ => header_order_from_strs(&[
+            "content-length",
+            "sec-ch-ua-platform",
+            "user-agent",
+            "sec-ch-ua",
+            "content-type",
+            "sec-ch-ua-mobile",
+            "accept",
+            "origin",
+            "sec-fetch-site",
+            "sec-fetch-mode",
+            "sec-fetch-dest",
+            "referer",
+            "accept-encoding",
+            "accept-language",
+            "cookie",
+            "priority",
+        ]),
+    }
+}
+
+fn default_h2_decoy_headers_order(family: TlsFingerprint) -> Option<h2::ext::HeaderOrder> {
+    match family {
+        TlsFingerprint::Firefox => header_order_from_strs(&[
+            "user-agent",
+            "accept",
+            "accept-language",
+            "accept-encoding",
+            "upgrade-insecure-requests",
+            "sec-fetch-dest",
+            "sec-fetch-mode",
+            "sec-fetch-site",
+            "sec-fetch-user",
+            "cookie",
+        ]),
+        TlsFingerprint::Safari => header_order_from_strs(&[
+            "accept",
+            "sec-fetch-site",
+            "accept-encoding",
+            "sec-fetch-mode",
+            "user-agent",
+            "accept-language",
+            "sec-fetch-dest",
+            "upgrade-insecure-requests",
+            "cookie",
+        ]),
+        _ => header_order_from_strs(&[
+            "sec-ch-ua",
+            "sec-ch-ua-mobile",
+            "sec-ch-ua-platform",
+            "upgrade-insecure-requests",
+            "user-agent",
+            "accept",
+            "sec-fetch-site",
+            "sec-fetch-mode",
+            "sec-fetch-user",
+            "sec-fetch-dest",
+            "accept-encoding",
+            "accept-language",
+            "cookie",
+        ]),
+    }
+}
+
+fn default_h2_ws_headers_order(family: TlsFingerprint) -> Option<h2::ext::HeaderOrder> {
+    match family {
+        TlsFingerprint::Firefox => header_order_from_strs(&[
+            "user-agent",
+            "accept-language",
+            "accept-encoding",
+            "sec-websocket-version",
+            "origin",
+            "sec-websocket-extensions",
+            "cookie",
+            "pragma",
+            "cache-control",
+            "sec-fetch-dest",
+            "sec-fetch-mode",
+            "sec-fetch-site",
+        ]),
+        TlsFingerprint::Safari => header_order_from_strs(&[
+            "origin",
+            "sec-websocket-version",
+            "user-agent",
+            "accept-language",
+            "accept-encoding",
+            "cookie",
+            "sec-websocket-extensions",
+        ]),
+        _ => header_order_from_strs(&[
+            "pragma",
+            "cache-control",
+            "user-agent",
+            "sec-ch-ua",
+            "sec-ch-ua-mobile",
+            "sec-ch-ua-platform",
+            "origin",
+            "sec-websocket-version",
+            "accept-encoding",
+            "accept-language",
+            "sec-fetch-dest",
+            "sec-fetch-mode",
+            "sec-fetch-site",
+            "cookie",
+            "sec-websocket-extensions",
+        ]),
+    }
+}
+
 impl BrowserProfile {
     /// Возвращает случайный профиль браузера, синхронизированный с текущей глобальной конфигурацией TLS (`[stealth]`).
     pub fn random() -> Self {
@@ -403,6 +607,15 @@ impl BrowserProfile {
         let mut ws_headers_order = default_ws_headers_order(template.family);
         let (mut h2_stream_win, mut h2_conn_win, mut h2_max_headers) =
             default_h2_windows(template.family);
+        let (
+            mut h2_header_table_size,
+            mut h2_max_frame_size,
+            mut h2_max_concurrent_streams,
+            mut h2_pseudo_order,
+        ) = default_h2_settings(template.family);
+        let mut h2_headers_order = default_h2_headers_order(template.family);
+        let mut h2_decoy_headers_order = default_h2_decoy_headers_order(template.family);
+        let mut h2_ws_headers_order = default_h2_ws_headers_order(template.family);
         let mut send_pragma_no_cache = false;
         let mut priority_header = match template.family {
             TlsFingerprint::Safari => None,
@@ -496,6 +709,33 @@ impl BrowserProfile {
             if let Some(m) = ov.h2_max_header_list_size {
                 h2_max_headers = m;
             }
+            if let Some(sz) = ov.h2_header_table_size {
+                h2_header_table_size = if sz == 0 { None } else { Some(sz) };
+            }
+            if let Some(mf) = ov.h2_max_frame_size {
+                h2_max_frame_size = if mf == 0 {
+                    None
+                } else {
+                    Some(mf.clamp(16_384, 16_777_215))
+                };
+            }
+            if let Some(mcs) = ov.h2_max_concurrent_streams {
+                h2_max_concurrent_streams = if mcs == 0 { None } else { Some(mcs) };
+            }
+            if let Some(ref spec) = ov.h2_pseudo_headers_order {
+                if let Some(parsed) = h2::ext::PseudoHeaderOrder::from_spec(spec) {
+                    h2_pseudo_order = parsed;
+                } else {
+                    log::warn!("[HTTP/2] Ignoring invalid h2_pseudo_headers_order '{spec}'");
+                }
+            }
+            if !ov.h2_headers_order.is_empty() {
+                if let Some(custom_order) = header_order_from_strings(&ov.h2_headers_order) {
+                    h2_headers_order = Some(custom_order.clone());
+                    h2_decoy_headers_order = Some(custom_order.clone());
+                    h2_ws_headers_order = Some(custom_order);
+                }
+            }
             if let Some(pragma) = ov.send_pragma_no_cache {
                 send_pragma_no_cache = pragma;
             }
@@ -531,6 +771,13 @@ impl BrowserProfile {
             h2_initial_stream_window_size: h2_stream_win,
             h2_initial_connection_window_size: h2_conn_win,
             h2_max_header_list_size: h2_max_headers,
+            h2_header_table_size,
+            h2_max_frame_size,
+            h2_max_concurrent_streams,
+            h2_pseudo_order,
+            h2_headers_order,
+            h2_decoy_headers_order,
+            h2_ws_headers_order,
             tls_config,
             cookie_jar: Arc::new(reqwest::cookie::Jar::default()),
         }
@@ -562,7 +809,12 @@ impl BrowserProfile {
             .cookie_provider(cookie_jar)
             .http2_initial_stream_window_size(self.h2_initial_stream_window_size)
             .http2_initial_connection_window_size(self.h2_initial_connection_window_size)
+            .http2_header_table_size(self.h2_header_table_size)
+            .http2_max_frame_size(self.h2_max_frame_size)
+            .http2_max_concurrent_streams(self.h2_max_concurrent_streams)
             .http2_max_header_list_size(self.h2_max_header_list_size)
+            .http2_pseudo_header_order(self.h2_pseudo_order)
+            .http2_headers_order(self.h2_headers_order.clone())
             .connect_timeout(std::time::Duration::from_secs(15))
             .tcp_nodelay(true);
         if self.tls_config.tls_frag.enabled {
@@ -873,6 +1125,11 @@ impl BrowserProfile {
             }
         }
 
+        req.extensions_mut().insert(self.h2_pseudo_order);
+        if let Some(ref order) = self.h2_ws_headers_order {
+            req.extensions_mut().insert(order.clone());
+        }
+
         Ok(req)
     }
     /// Строит реалистичный браузерный HTTP/2 `GET /` (decoy / HTTP NOP) к тому же origin,
@@ -938,6 +1195,10 @@ impl BrowserProfile {
                 headers.insert(http::header::COOKIE, cookie_val);
             }
         }
+        req.extensions_mut().insert(self.h2_pseudo_order);
+        if let Some(ref order) = self.h2_decoy_headers_order {
+            req.extensions_mut().insert(order.clone());
+        }
         Ok(req)
     }
 }
@@ -949,6 +1210,7 @@ struct ReqwestTlsCacheKey {
     verify_peer: bool,
     pin_sha256: Option<String>,
     ca_cert: Option<String>,
+    verify_mtc_certs: bool,
     profile_gen: u64,
 }
 
@@ -972,6 +1234,7 @@ fn get_or_build_reqwest_tls(
         verify_peer: cfg.verify_peer,
         pin_sha256: cfg.pin_sha256.clone(),
         ca_cert: cfg.ca_cert.clone(),
+        verify_mtc_certs: cfg.verify_mtc_certs,
         profile_gen: browser_profiles_generation(),
     };
     if let Ok(cache) = REQWEST_TLS_CACHE.read() {
@@ -1382,5 +1645,155 @@ mod tests {
 
         set_browser_profiles(Vec::new());
     }
-}
 
+    async fn capture_h2_wire_settings(
+        builder: reqwest::ClientBuilder,
+    ) -> Vec<(u16, u32)> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut preface = [0u8; 24];
+            sock.read_exact(&mut preface).await.unwrap();
+            assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+
+            let mut hdr = [0u8; 9];
+            sock.read_exact(&mut hdr).await.unwrap();
+            let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
+            let ftype = hdr[3];
+            assert_eq!(ftype, 0x04, "First HTTP/2 frame after preface must be SETTINGS");
+
+            let mut payload = vec![0u8; len];
+            sock.read_exact(&mut payload).await.unwrap();
+
+            let mut settings = Vec::new();
+            for chunk in payload.chunks_exact(6) {
+                let id = u16::from_be_bytes([chunk[0], chunk[1]]);
+                let val = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
+                settings.push((id, val));
+            }
+
+            // Отправляем пустой SETTINGS + ACK, чтобы reqwest корректно завершил handshake
+            let _ = sock
+                .write_all(&[
+                    0, 0, 0, 0x04, 0x00, 0, 0, 0, 0,
+                    0, 0, 0, 0x04, 0x01, 0, 0, 0, 0,
+                ])
+                .await;
+            settings
+        });
+
+        let client = builder.http2_prior_knowledge().build().unwrap();
+        let url = format!("http://{}/probe", addr);
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            client.get(url).send(),
+        )
+        .await;
+
+        srv.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_h2_settings_and_orders_per_browser_and_overrides() {
+        use crate::boring_tls::set_browser_profiles;
+        use crate::config::BrowserProfileConfig;
+
+        let (chrome, ff, safari, custom) = {
+            let _guard = crate::boring_tls::BROWSER_PROFILE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            set_browser_profiles(Vec::new());
+            let chrome = BrowserProfile::for_fingerprint(TlsFingerprint::Chrome);
+            let ff = BrowserProfile::for_fingerprint(TlsFingerprint::Firefox);
+            let safari = BrowserProfile::for_fingerprint(TlsFingerprint::Safari);
+
+            set_browser_profiles(vec![BrowserProfileConfig {
+                name: "Chrome".to_string(),
+                h2_header_table_size: Some(0),
+                h2_max_frame_size: Some(32_768),
+                h2_max_concurrent_streams: Some(256),
+                h2_pseudo_headers_order: Some("m,p,a,s".to_string()),
+                h2_headers_order: vec!["x-custom".to_string(), "user-agent".to_string()],
+                ..Default::default()
+            }]);
+            let custom = BrowserProfile::for_fingerprint(TlsFingerprint::Chrome);
+            set_browser_profiles(Vec::new());
+            (chrome, ff, safari, custom)
+        };
+
+        assert_eq!(chrome.h2_pseudo_order, h2::ext::PseudoHeaderOrder::Masp);
+        assert_eq!(ff.h2_pseudo_order, h2::ext::PseudoHeaderOrder::Mpas);
+        assert_eq!(safari.h2_pseudo_order, h2::ext::PseudoHeaderOrder::Mspa);
+        assert_eq!(custom.h2_pseudo_order, h2::ext::PseudoHeaderOrder::Mpas);
+        assert_eq!(custom.h2_header_table_size, None);
+        assert_eq!(custom.h2_max_frame_size, Some(32_768));
+        assert_eq!(custom.h2_max_concurrent_streams, Some(256));
+        assert_eq!(
+            custom.h2_headers_order.as_ref().unwrap().as_slice(),
+            &[
+                HeaderName::from_static("x-custom"),
+                HeaderName::from_static("user-agent"),
+            ]
+        );
+
+        let ws_req = ff.build_h2_ws_request("wss://cdn.example.com/ws", None).unwrap();
+        assert_eq!(
+            ws_req.extensions().get::<h2::ext::PseudoHeaderOrder>(),
+            Some(&h2::ext::PseudoHeaderOrder::Mpas)
+        );
+        assert!(ws_req.extensions().get::<h2::ext::HeaderOrder>().is_some());
+
+        let decoy_req = safari.build_h2_decoy_get_request("wss://cdn.example.com/ws").unwrap();
+        assert_eq!(
+            decoy_req.extensions().get::<h2::ext::PseudoHeaderOrder>(),
+            Some(&h2::ext::PseudoHeaderOrder::Mspa)
+        );
+        assert!(decoy_req.extensions().get::<h2::ext::HeaderOrder>().is_some());
+
+        let chrome_settings = capture_h2_wire_settings(
+            chrome
+                .build_reqwest_builder(Arc::clone(&chrome.cookie_jar))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            chrome_settings,
+            vec![(1, 65_536), (2, 0), (4, 6_291_456), (6, 262_144)]
+        );
+
+        let ff_settings = capture_h2_wire_settings(
+            ff.build_reqwest_builder(Arc::clone(&ff.cookie_jar))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            ff_settings,
+            vec![(1, 65_536), (2, 0), (4, 131_072), (5, 16_384), (6, 65_536)]
+        );
+
+        let safari_settings = capture_h2_wire_settings(
+            safari
+                .build_reqwest_builder(Arc::clone(&safari.cookie_jar))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            safari_settings,
+            vec![(2, 0), (3, 100), (4, 4_194_304), (6, 65_536)]
+        );
+
+        let custom_settings = capture_h2_wire_settings(
+            custom
+                .build_reqwest_builder(Arc::clone(&custom.cookie_jar))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            custom_settings,
+            vec![(2, 0), (3, 256), (4, 6_291_456), (5, 32_768), (6, 262_144)]
+        );
+    }
+}

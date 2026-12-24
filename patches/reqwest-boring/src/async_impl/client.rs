@@ -226,7 +226,15 @@ struct Config {
     #[cfg(feature = "http2")]
     http2_max_frame_size: Option<u32>,
     #[cfg(feature = "http2")]
+    http2_header_table_size: Option<u32>,
+    #[cfg(feature = "http2")]
     http2_max_header_list_size: Option<u32>,
+    #[cfg(feature = "http2")]
+    http2_max_concurrent_streams: Option<u32>,
+    #[cfg(feature = "http2")]
+    http2_pseudo_header_order: Option<h2::ext::PseudoHeaderOrder>,
+    #[cfg(feature = "http2")]
+    http2_headers_order: Option<h2::ext::HeaderOrder>,
     #[cfg(feature = "http2")]
     http2_keep_alive_interval: Option<Duration>,
     #[cfg(feature = "http2")]
@@ -354,7 +362,15 @@ impl ClientBuilder {
                 #[cfg(feature = "http2")]
                 http2_max_frame_size: None,
                 #[cfg(feature = "http2")]
+                http2_header_table_size: None,
+                #[cfg(feature = "http2")]
                 http2_max_header_list_size: None,
+                #[cfg(feature = "http2")]
+                http2_max_concurrent_streams: None,
+                #[cfg(feature = "http2")]
+                http2_pseudo_header_order: None,
+                #[cfg(feature = "http2")]
+                http2_headers_order: None,
                 #[cfg(feature = "http2")]
                 http2_keep_alive_interval: None,
                 #[cfg(feature = "http2")]
@@ -963,11 +979,15 @@ impl ClientBuilder {
             if config.http2_adaptive_window {
                 builder.http2_adaptive_window(true);
             }
-            if let Some(http2_max_frame_size) = config.http2_max_frame_size {
-                builder.http2_max_frame_size(http2_max_frame_size);
+            if let Some(http2_header_table_size) = config.http2_header_table_size {
+                builder.http2_header_table_size(http2_header_table_size);
             }
+            builder.http2_max_frame_size(config.http2_max_frame_size);
             if let Some(http2_max_header_list_size) = config.http2_max_header_list_size {
                 builder.http2_max_header_list_size(http2_max_header_list_size);
+            }
+            if let Some(http2_max_concurrent_streams) = config.http2_max_concurrent_streams {
+                builder.http2_max_concurrent_streams(http2_max_concurrent_streams);
             }
             if let Some(http2_keep_alive_interval) = config.http2_keep_alive_interval {
                 builder.http2_keep_alive_interval(http2_keep_alive_interval);
@@ -1110,6 +1130,10 @@ impl ClientBuilder {
                 proxies_maybe_http_custom_headers,
                 https_only: config.https_only,
                 redirect_policy_desc,
+                #[cfg(feature = "http2")]
+                http2_pseudo_header_order: config.http2_pseudo_header_order,
+                #[cfg(feature = "http2")]
+                http2_headers_order: config.http2_headers_order,
             }),
         })
     }
@@ -1644,8 +1668,42 @@ impl ClientBuilder {
     /// Default is currently 16KB, but can change.
     #[cfg(feature = "http2")]
     #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
+    pub fn http2_header_table_size(mut self, size: impl Into<Option<u32>>) -> ClientBuilder {
+        self.config.http2_header_table_size = size.into();
+        self
+    }
+
+    #[cfg(feature = "http2")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
     pub fn http2_max_header_list_size(mut self, max_header_size_bytes: u32) -> ClientBuilder {
         self.config.http2_max_header_list_size = Some(max_header_size_bytes);
+        self
+    }
+
+    #[cfg(feature = "http2")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
+    pub fn http2_max_concurrent_streams(mut self, max: impl Into<Option<u32>>) -> ClientBuilder {
+        self.config.http2_max_concurrent_streams = max.into();
+        self
+    }
+
+    #[cfg(feature = "http2")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
+    pub fn http2_pseudo_header_order(
+        mut self,
+        order: impl Into<Option<h2::ext::PseudoHeaderOrder>>,
+    ) -> ClientBuilder {
+        self.config.http2_pseudo_header_order = order.into();
+        self
+    }
+
+    #[cfg(feature = "http2")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
+    pub fn http2_headers_order(
+        mut self,
+        order: impl Into<Option<h2::ext::HeaderOrder>>,
+    ) -> ClientBuilder {
+        self.config.http2_headers_order = order.into();
         self
     }
 
@@ -2722,6 +2780,23 @@ impl Client {
             _ => {
                 let mut req = builder.body(body).expect("valid request parts");
                 *req.headers_mut() = headers.clone();
+                #[cfg(feature = "http2")]
+                {
+                    if let Some(order) = extensions
+                        .get::<h2::ext::PseudoHeaderOrder>()
+                        .copied()
+                        .or(self.inner.http2_pseudo_header_order)
+                    {
+                        req.extensions_mut().insert(order);
+                    }
+                    if let Some(order) = extensions
+                        .get::<h2::ext::HeaderOrder>()
+                        .cloned()
+                        .or_else(|| self.inner.http2_headers_order.clone())
+                    {
+                        req.extensions_mut().insert(order);
+                    }
+                }
                 let mut hyper = self.inner.hyper.clone();
                 ResponseFuture::Default(hyper.call(req))
             }
@@ -2894,8 +2969,25 @@ impl Config {
         }
 
         #[cfg(feature = "http2")]
-        if matches!(self.http_version_pref, HttpVersionPref::Http2) {
-            f.field("http2_prior_knowledge", &true);
+        {
+            if matches!(self.http_version_pref, HttpVersionPref::Http2) {
+                f.field("http2_prior_knowledge", &true);
+            }
+            if let Some(sz) = self.http2_header_table_size {
+                f.field("http2_header_table_size", &sz);
+            }
+            if let Some(sz) = self.http2_max_frame_size {
+                f.field("http2_max_frame_size", &sz);
+            }
+            if let Some(max) = self.http2_max_concurrent_streams {
+                f.field("http2_max_concurrent_streams", &max);
+            }
+            if let Some(ref order) = self.http2_pseudo_header_order {
+                f.field("http2_pseudo_header_order", order);
+            }
+            if let Some(ref order) = self.http2_headers_order {
+                f.field("http2_headers_order", order);
+            }
         }
 
         if let Some(ref d) = self.connect_timeout {
@@ -3038,6 +3130,10 @@ struct ClientRef {
     proxies_maybe_http_custom_headers: bool,
     https_only: bool,
     redirect_policy_desc: Option<String>,
+    #[cfg(feature = "http2")]
+    http2_pseudo_header_order: Option<h2::ext::PseudoHeaderOrder>,
+    #[cfg(feature = "http2")]
+    http2_headers_order: Option<h2::ext::HeaderOrder>,
 }
 
 impl ClientRef {
@@ -3072,6 +3168,16 @@ impl ClientRef {
 
         if let Some(ref d) = self.read_timeout {
             f.field("read_timeout", d);
+        }
+
+        #[cfg(feature = "http2")]
+        {
+            if let Some(ref order) = self.http2_pseudo_header_order {
+                f.field("http2_pseudo_header_order", order);
+            }
+            if let Some(ref order) = self.http2_headers_order {
+                f.field("http2_headers_order", order);
+            }
         }
     }
 }

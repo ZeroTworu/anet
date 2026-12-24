@@ -441,7 +441,20 @@ where
         .initial_window_size(profile.h2_initial_stream_window_size)
         .initial_connection_window_size(profile.h2_initial_connection_window_size)
         .max_header_list_size(profile.h2_max_header_list_size)
-        .enable_push(false);
+        .enable_push(false)
+        .pseudo_header_order(profile.h2_pseudo_order);
+    if let Some(tbl) = profile.h2_header_table_size {
+        h2_builder.header_table_size(tbl);
+    }
+    if let Some(mf) = profile.h2_max_frame_size {
+        h2_builder.max_frame_size(mf.clamp(16_384, 16_777_215));
+    }
+    if let Some(mcs) = profile.h2_max_concurrent_streams {
+        h2_builder.max_concurrent_streams(mcs);
+    }
+    if let Some(ref order) = profile.h2_headers_order {
+        h2_builder.header_order(order.clone());
+    }
 
     let (send_req, mut conn) = h2_builder
         .handshake::<_, Bytes>(tls_stream)

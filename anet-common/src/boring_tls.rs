@@ -409,6 +409,9 @@ pub struct TlsClientConfig {
     pub pin_sha256: Option<String>,
     /// Опциональный пользовательский корневой/серверный сертификат (путь к PEM-файлу или inline PEM).
     pub ca_cert: Option<String>,
+    /// Включить верификацию Merkle Tree Certificates (MTC, `X509_V_FLAG_USE_MTC_DRAFT_PLANTS_07`)
+    /// и проверку цепочек с постквантовыми подписями ML-DSA в BoringSSL `X509StoreBuilder`.
+    pub verify_mtc_certs: bool,
     /// Настройки L4-фрагментации TLS `ClientHello` (`tlshello`).
     pub tls_frag: TlsFragConfig,
 }
@@ -421,6 +424,7 @@ impl Default for TlsClientConfig {
             verify_peer: true,
             pin_sha256: None,
             ca_cert: None,
+            verify_mtc_certs: true,
             tls_frag: TlsFragConfig::default(),
         }
     }
@@ -879,6 +883,121 @@ fn apply_cert_compression(
     }
 }
 
+fn encode_asn1_oid_component(mut val: u64, out: &mut Vec<u8>) {
+    let mut tmp = [0u8; 10];
+    let mut len = 0usize;
+    loop {
+        tmp[len] = (val & 0x7f) as u8;
+        len += 1;
+        val >>= 7;
+        if val == 0 {
+            break;
+        }
+    }
+    for i in (0..len).rev() {
+        let mut b = tmp[i];
+        if i != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+    }
+}
+
+/// Разбирает Trust Anchor ID (relative OID вроде `"44947.1"` / `"32473.1"` или hex `"hex:81fd5901"` / `"0x..."`).
+pub fn parse_trust_anchor_id(spec: &str) -> anyhow::Result<Vec<u8>> {
+    let s = spec.trim();
+    anyhow::ensure!(!s.is_empty(), "Trust anchor ID cannot be empty");
+
+    if let Some(hex_raw) = s
+        .strip_prefix("hex:")
+        .or_else(|| s.strip_prefix("HEX:"))
+        .or_else(|| s.strip_prefix("0x"))
+        .or_else(|| s.strip_prefix("0X"))
+    {
+        let clean: String = hex_raw
+            .chars()
+            .filter(|c| !matches!(c, ':' | '-' | ' ' | '\t'))
+            .collect();
+        anyhow::ensure!(
+            !clean.is_empty() && clean.len() % 2 == 0,
+            "Invalid hex trust anchor ID '{spec}'"
+        );
+        let mut bytes = Vec::with_capacity(clean.len() / 2);
+        for chunk in clean.as_bytes().chunks_exact(2) {
+            let pair = std::str::from_utf8(chunk)?;
+            bytes.push(u8::from_str_radix(pair, 16)?);
+        }
+        anyhow::ensure!(
+            bytes.len() <= u8::MAX as usize,
+            "Trust anchor ID exceeds 255 bytes"
+        );
+        return Ok(bytes);
+    }
+
+    let mut out = Vec::new();
+    for part in s.split('.') {
+        let trimmed = part.trim();
+        anyhow::ensure!(!trimmed.is_empty(), "Invalid relative OID '{spec}'");
+        let comp: u64 = trimmed
+            .parse()
+            .map_err(|e| anyhow::anyhow!("Invalid relative OID component '{trimmed}': {e}"))?;
+        encode_asn1_oid_component(comp, &mut out);
+    }
+    anyhow::ensure!(
+        !out.is_empty() && out.len() <= u8::MAX as usize,
+        "Trust anchor ID '{spec}' has invalid length"
+    );
+    Ok(out)
+}
+
+fn apply_trust_anchors(
+    builder: &mut SslConnectorBuilder,
+    ov: Option<&crate::config::BrowserProfileConfig>,
+) {
+    let Some(ov) = ov else {
+        return;
+    };
+    let enabled = match ov.trust_anchors {
+        Some(v) => v,
+        None => !ov.trust_anchor_ids.is_empty(),
+    };
+    if !enabled {
+        return;
+    }
+
+    let mut parsed_ids = Vec::with_capacity(ov.trust_anchor_ids.len());
+    for raw_id in &ov.trust_anchor_ids {
+        let trimmed = raw_id.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match parse_trust_anchor_id(trimmed) {
+            Ok(bytes) => parsed_ids.push(bytes),
+            Err(e) => {
+                log::warn!("[TLS] Ignoring invalid trust_anchor_id '{trimmed}': {e}");
+            }
+        }
+    }
+
+    if parsed_ids.is_empty() {
+        if let Err(e) = builder.set_requested_trust_anchors_bytes(&[]) {
+            log::debug!("[TLS] Failed to enable empty TLSEXT_TYPE_trust_anchors (0xca34): {e}");
+        }
+        return;
+    }
+
+    match boring::ssl::TrustAnchorIdList::new(&parsed_ids) {
+        Ok(list) => {
+            if let Err(e) = builder.set_requested_trust_anchors(&list) {
+                log::debug!("[TLS] Failed to set requested trust anchors (0xca34): {e}");
+            }
+        }
+        Err(e) => {
+            log::warn!("[TLS] Failed to serialize TrustAnchorIdList: {e}");
+        }
+    }
+}
+
 fn set_curves_with_pqc_fallback(
     builder: &mut SslConnectorBuilder,
     curves: &str,
@@ -1015,6 +1134,7 @@ pub fn build_ssl_connector_base_with_config(
                 .filter(|s| !s.is_empty())
                 .unwrap_or(CHROME_SIGALGS);
             let _ = builder.set_sigalgs_list(sigalgs);
+            apply_trust_anchors(&mut builder, ov.as_ref());
         }
         TlsFingerprint::Firefox => {
             let ov = get_browser_profile_override(TlsFingerprint::Firefox);
@@ -1063,6 +1183,7 @@ pub fn build_ssl_connector_base_with_config(
                 .filter(|s| !s.is_empty())
                 .unwrap_or(FIREFOX_SIGALGS);
             let _ = builder.set_sigalgs_list(sigalgs);
+            apply_trust_anchors(&mut builder, ov.as_ref());
         }
         TlsFingerprint::Safari => {
             let ov = get_browser_profile_override(TlsFingerprint::Safari);
@@ -1111,6 +1232,7 @@ pub fn build_ssl_connector_base_with_config(
                 .filter(|s| !s.is_empty())
                 .unwrap_or(SAFARI_SIGALGS);
             let _ = builder.set_sigalgs_list(sigalgs);
+            apply_trust_anchors(&mut builder, ov.as_ref());
         }
         TlsFingerprint::Randomized => {
             let base_family = effective_base_family(cfg);
@@ -1175,12 +1297,45 @@ pub fn build_ssl_connector_base_with_config(
                 _ => SAFARI_SIGALGS,
             };
             let _ = builder.set_sigalgs_list(sigalgs);
+            apply_trust_anchors(&mut builder, ov.as_ref());
         }
     }
 
     configure_verification(&mut builder, cfg)?;
 
     Ok(builder)
+}
+
+/// Собирает BoringSSL `X509StoreBuilder` с системными корневыми сертификатами,
+/// пользовательскими CA и включённым (при `cfg.verify_mtc_certs`) флагом верификации
+/// Merkle Tree Certificates (`X509_V_FLAG_USE_MTC_DRAFT_PLANTS_07`).
+pub fn build_x509_store(cfg: &TlsClientConfig) -> anyhow::Result<X509StoreBuilder> {
+    let mut store = X509StoreBuilder::new()?;
+    let _ = store.set_default_paths();
+
+    if cfg.verify_mtc_certs {
+        use boring::x509::verify::X509VerifyFlags;
+        let mtc_flag =
+            X509VerifyFlags::from_bits_retain(boring_sys::X509_V_FLAG_USE_MTC_DRAFT_PLANTS_07 as _);
+        if let Err(e) = store.try_set_flags(mtc_flag) {
+            log::debug!("[TLS] Failed to enable MTC certificate verification flag: {e}");
+        }
+    }
+
+    for cert in SYSTEM_ROOT_CERTS.iter() {
+        let _ = store.add_cert(cert.clone());
+    }
+
+    if let Some(ref ca_str) = cfg.ca_cert {
+        if !ca_str.trim().is_empty() {
+            let custom_certs = parse_custom_certs(ca_str)?;
+            for cert in custom_certs {
+                let _ = store.add_cert(cert);
+            }
+        }
+    }
+
+    Ok(store)
 }
 
 fn configure_verification(
@@ -1197,22 +1352,7 @@ fn configure_verification(
         _ => None,
     };
 
-    let mut store = X509StoreBuilder::new()?;
-    let _ = store.set_default_paths();
-
-    for cert in SYSTEM_ROOT_CERTS.iter() {
-        let _ = store.add_cert(cert.clone());
-    }
-
-    if let Some(ref ca_str) = cfg.ca_cert {
-        if !ca_str.trim().is_empty() {
-            let custom_certs = parse_custom_certs(ca_str)?;
-            for cert in custom_certs {
-                let _ = store.add_cert(cert);
-            }
-        }
-    }
-
+    let store = build_x509_store(cfg)?;
     builder.set_cert_store_builder(store);
 
     builder.set_verify_callback(SslVerifyMode::PEER, move |preverify_ok, x509_ctx| {
@@ -1297,6 +1437,7 @@ struct TlsConnectorCacheKey {
     verify_peer: bool,
     pin_sha256: Option<String>,
     ca_cert: Option<String>,
+    verify_mtc_certs: bool,
     alpn_kind: u8,
     profile_gen: u64,
 }
@@ -1316,6 +1457,7 @@ impl TlsConnectorCacheKey {
             verify_peer: cfg.verify_peer,
             pin_sha256: cfg.pin_sha256.clone(),
             ca_cert: cfg.ca_cert.clone(),
+            verify_mtc_certs: cfg.verify_mtc_certs,
             alpn_kind,
             profile_gen: browser_profiles_generation(),
         }
@@ -1663,6 +1805,7 @@ mod tests {
         alpn_protocols: Vec<String>,
         supported_groups: Vec<u16>,
         sni: Option<String>,
+        trust_anchors_data: Option<Vec<u8>>,
     }
 
     fn is_grease_u16(val: u16) -> bool {
@@ -1708,6 +1851,7 @@ mod tests {
         let mut alpn_protocols = Vec::new();
         let mut supported_groups = Vec::new();
         let mut sni = None;
+        let mut trust_anchors_data = None;
 
         if body.len() >= pos + 2 {
             let ext_total_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
@@ -1760,6 +1904,10 @@ mod tests {
                             }
                         }
                     }
+                    // trust_anchors (0xca34)
+                    0xca34 => {
+                        trust_anchors_data = Some(ext_data.to_vec());
+                    }
                     _ => {}
                 }
 
@@ -1773,6 +1921,7 @@ mod tests {
             alpn_protocols,
             supported_groups,
             sni,
+            trust_anchors_data,
         })
     }
 
@@ -1859,6 +2008,7 @@ mod tests {
             verify_peer: false,
             pin_sha256: None,
             ca_cert: None,
+            verify_mtc_certs: true,
             tls_frag: TlsFragConfig::default(),
         };
         let ch_chrome = capture_client_hello(
@@ -1907,6 +2057,7 @@ mod tests {
             verify_peer: false,
             pin_sha256: None,
             ca_cert: None,
+            verify_mtc_certs: true,
             tls_frag: TlsFragConfig::default(),
         };
         let ch_ff = capture_client_hello(
@@ -1947,6 +2098,7 @@ mod tests {
             verify_peer: false,
             pin_sha256: None,
             ca_cert: None,
+            verify_mtc_certs: true,
             tls_frag: TlsFragConfig::default(),
         };
         let ch_safari = capture_client_hello(
@@ -1987,6 +2139,7 @@ mod tests {
                 verify_peer: false,
                 pin_sha256: None,
                 ca_cert: None,
+                verify_mtc_certs: true,
                 tls_frag: TlsFragConfig::default(),
             };
             let ch = capture_client_hello(
@@ -2055,6 +2208,7 @@ mod tests {
             verify_peer: true,
             pin_sha256: None,
             ca_cert: None,
+            verify_mtc_certs: true,
             tls_frag: TlsFragConfig::default(),
         };
         let tcp = TcpStream::connect(spoof_addr).await.unwrap();
@@ -2076,6 +2230,7 @@ mod tests {
             verify_peer: true,
             pin_sha256: Some(real_spki_hex.clone()),
             ca_cert: None,
+            verify_mtc_certs: true,
             tls_frag: TlsFragConfig::default(),
         };
         let tcp = TcpStream::connect(spoof_addr).await.unwrap();
@@ -2140,6 +2295,7 @@ mod tests {
             verify_peer: true,
             pin_sha256: None,
             ca_cert: Some(real_pem),
+            verify_mtc_certs: true,
             tls_frag: TlsFragConfig::default(),
         };
         let tcp = TcpStream::connect(real_addr).await.unwrap();
@@ -2189,6 +2345,7 @@ mod tests {
                 verify_peer: false,
                 pin_sha256: None,
                 ca_cert: None,
+                verify_mtc_certs: true,
                 tls_frag: TlsFragConfig::default(),
             };
             let ch = capture_client_hello(
@@ -2292,6 +2449,7 @@ mod tests {
             verify_peer: false,
             pin_sha256: None,
             ca_cert: None,
+            verify_mtc_certs: true,
             tls_frag: TlsFragConfig::default(),
         };
         let ff_cfg = TlsClientConfig {
@@ -2300,6 +2458,7 @@ mod tests {
             verify_peer: false,
             pin_sha256: None,
             ca_cert: None,
+            verify_mtc_certs: true,
             tls_frag: TlsFragConfig::default(),
         };
 
@@ -2425,6 +2584,7 @@ mod tests {
             verify_peer: true,
             pin_sha256: None,
             ca_cert: Some(pem),
+            verify_mtc_certs: true,
             tls_frag: TlsFragConfig {
                 enabled: true,
                 min_len: 10,
@@ -2453,6 +2613,7 @@ mod tests {
             verify_peer: false,
             pin_sha256: None,
             ca_cert: None,
+            verify_mtc_certs: true,
             tls_frag: TlsFragConfig::default(),
         };
         let ch_no_alpn = capture_client_hello(
@@ -2554,5 +2715,107 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_trust_anchors_extension_wire_format() {
+        let chrome_cfg = TlsClientConfig {
+            fingerprint: TlsFingerprint::Chrome,
+            random_seed: 31337,
+            verify_peer: false,
+            pin_sha256: None,
+            ca_cert: None,
+            verify_mtc_certs: true,
+            tls_frag: TlsFragConfig::default(),
+        };
+
+        let (ssl_default, ssl_empty_ta, ssl_with_ids) = {
+            let _guard = BROWSER_PROFILE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            set_browser_profiles(Vec::new());
+            let ssl_default = build_ssl_connector_with_config(&chrome_cfg)
+                .unwrap()
+                .build()
+                .configure()
+                .unwrap();
+
+            set_browser_profiles(vec![crate::config::BrowserProfileConfig {
+                name: "Chrome".to_string(),
+                trust_anchors: Some(true),
+                trust_anchor_ids: Vec::new(),
+                ..Default::default()
+            }]);
+            let ssl_empty_ta = build_ssl_connector_with_config(&chrome_cfg)
+                .unwrap()
+                .build()
+                .configure()
+                .unwrap();
+
+            set_browser_profiles(vec![crate::config::BrowserProfileConfig {
+                name: "Chrome".to_string(),
+                trust_anchors: Some(true),
+                trust_anchor_ids: vec!["32473.1".to_string(), "hex:82df1301".to_string()],
+                ..Default::default()
+            }]);
+            let ssl_with_ids = build_ssl_connector_with_config(&chrome_cfg)
+                .unwrap()
+                .build()
+                .configure()
+                .unwrap();
+
+            set_browser_profiles(Vec::new());
+            (ssl_default, ssl_empty_ta, ssl_with_ids)
+        };
+
+        let ch_default =
+            capture_client_hello_from_config(ssl_default, "ta-default.example.com").await;
+        assert!(
+            ch_default.trust_anchors_data.is_none(),
+            "Chrome default profile must NOT emit 0xca34 unless trust_anchors is enabled"
+        );
+
+        let ch_empty = capture_client_hello_from_config(ssl_empty_ta, "ta-empty.example.com").await;
+        assert!(
+            ch_empty.extensions.contains(&0xca34),
+            "trust_anchors=true must emit TLSEXT_TYPE_trust_anchors (0xca34)"
+        );
+        assert_eq!(ch_empty.trust_anchors_data.as_deref(), Some(&[0x00, 0x00][..]));
+
+        let ch_ids = capture_client_hello_from_config(ssl_with_ids, "ta-ids.example.com").await;
+        assert!(ch_ids.extensions.contains(&0xca34));
+        assert_eq!(
+            ch_ids.trust_anchors_data.as_deref(),
+            Some(&[0x00, 0x0a, 0x04, 0x81, 0xfd, 0x59, 0x01, 0x04, 0x82, 0xdf, 0x13, 0x01][..])
+        );
+    }
+
+    #[test]
+    fn test_mtc_and_mldsa_verifier_readiness() {
+        let mut cfg = TlsClientConfig::default();
+        assert!(cfg.verify_mtc_certs);
+
+        let mut store_enabled = build_x509_store(&cfg).unwrap();
+        let mtc_bit = boring_sys::X509_V_FLAG_USE_MTC_DRAFT_PLANTS_07 as u64;
+        assert_ne!(
+            (store_enabled.verify_param_mut().flags().bits() as u64) & mtc_bit,
+            0,
+            "verify_mtc_certs=true must set X509_V_FLAG_USE_MTC_DRAFT_PLANTS_07 on X509Store"
+        );
+
+        cfg.verify_mtc_certs = false;
+        let mut store_disabled = build_x509_store(&cfg).unwrap();
+        assert_eq!(
+            (store_disabled.verify_param_mut().flags().bits() as u64) & mtc_bit,
+            0,
+            "verify_mtc_certs=false must NOT set X509_V_FLAG_USE_MTC_DRAFT_PLANTS_07"
+        );
+
+        let (pub_key, priv_key) =
+            boring::mldsa::MlDsaPrivateKey::generate(boring::mldsa::Algorithm::MlDsa65).unwrap();
+        let msg = b"anet-mtc-mldsa-readiness";
+        let sig = priv_key.sign(msg).unwrap();
+        assert!(pub_key.verify(msg, &sig).is_ok());
+        assert!(pub_key.verify(b"tampered", &sig).is_err());
     }
 }

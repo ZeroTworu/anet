@@ -89,7 +89,7 @@ jobs:
 
       - name: "Run Workspace Unit Tests"
         run: |
-          cargo update -p rtc-turn -p reqwest-boring
+          cargo update -p rtc-turn -p reqwest-boring -p h2
           cargo test --package anet-common --package anet-filter-core --package anet-client-core --package anet-client-cli --package anet-server --package anet-auth --package anet-keygen --package anet-ebpf-common
 
   build-linux-server:
@@ -152,7 +152,7 @@ jobs:
           BORING_BSSL_RUST_CPPLIB_x86_64_unknown_linux_musl: c
           MUSL_RUSTFLAGS: "-C target-feature=+crt-static -C link-arg=-Wl,-u,fopen,-u,strtoull,-u,strtol,-u,strtoul,-u,abort,-u,free -C link-arg=-Wl,--defsym=fopen64=fopen -C link-arg=-Wl,--defsym=__isoc23_strtoull=strtoull -C link-arg=-Wl,--defsym=__isoc23_strtol=strtol -C link-arg=-Wl,--defsym=__isoc23_strtoul=strtoul -C link-arg=-Wl,--defsym=__cxa_pure_virtual=abort -C link-arg=-Wl,--defsym=_ZdlPv=free -C link-arg=-Wl,--defsym=_ZdlPvm=free -C link-arg=-Wl,--defsym=_ZSt24__throw_out_of_range_fmtPKcz=abort -C link-arg=-Wl,--defsym=_ZSt20__throw_length_errorPKc=abort -C link-arg=-Wl,--defsym=_ZSt17__throw_bad_allocv=abort -C link-arg=-Wl,--defsym=_ZSt28__throw_bad_array_new_lengthv=abort"
         run: |
-          cargo update -p rtc-turn -p reqwest-boring
+          cargo update -p rtc-turn -p reqwest-boring -p h2
           RUSTFLAGS="$MUSL_RUSTFLAGS" cargo build --release --package anet-server --target x86_64-unknown-linux-musl
           RUSTFLAGS="$MUSL_RUSTFLAGS" cargo build --release --package anet-auth --target x86_64-unknown-linux-musl
           RUSTFLAGS="$MUSL_RUSTFLAGS" cargo build --release --package anet-keygen --target x86_64-unknown-linux-musl
@@ -242,7 +242,7 @@ jobs:
           BORING_BSSL_RUST_CPPLIB_x86_64_unknown_linux_musl: c
           MUSL_RUSTFLAGS: "-C target-feature=+crt-static -C link-arg=-Wl,-u,fopen,-u,strtoull,-u,strtol,-u,strtoul,-u,abort,-u,free -C link-arg=-Wl,--defsym=fopen64=fopen -C link-arg=-Wl,--defsym=__isoc23_strtoull=strtoull -C link-arg=-Wl,--defsym=__isoc23_strtol=strtol -C link-arg=-Wl,--defsym=__isoc23_strtoul=strtoul -C link-arg=-Wl,--defsym=__cxa_pure_virtual=abort -C link-arg=-Wl,--defsym=_ZdlPv=free -C link-arg=-Wl,--defsym=_ZdlPvm=free -C link-arg=-Wl,--defsym=_ZSt24__throw_out_of_range_fmtPKcz=abort -C link-arg=-Wl,--defsym=_ZSt20__throw_length_errorPKc=abort -C link-arg=-Wl,--defsym=_ZSt17__throw_bad_allocv=abort -C link-arg=-Wl,--defsym=_ZSt28__throw_bad_array_new_lengthv=abort"
         run: |
-          cargo update -p rtc-turn -p reqwest-boring
+          cargo update -p rtc-turn -p reqwest-boring -p h2
           RUSTFLAGS="$MUSL_RUSTFLAGS" cargo build --release --package anet-client-cli --target x86_64-unknown-linux-musl
 
       # Сборка ARM64 (aarch64) в готовом musl cross-окружении.
@@ -252,7 +252,7 @@ jobs:
           BORING_BSSL_RUST_CPPLIB_aarch64_unknown_linux_musl: "c"
           CXXFLAGS_aarch64_unknown_linux_musl: "-fno-exceptions -fno-rtti -fno-sized-deallocation -DBORINGSSL_TEMPORARY_NO_CXX_RUNTIME"
         run: |
-          cargo update -p rtc-turn -p reqwest-boring
+          cargo update -p rtc-turn -p reqwest-boring -p h2
           cross build --release --package anet-client-cli --target aarch64-unknown-linux-musl
 
       # Загрузка артефакта AMD64
@@ -326,7 +326,7 @@ jobs:
 
       - name: "Build Client (CLI) (Windows)"
         run: |
-          cargo update -p rtc-turn -p reqwest-boring
+          cargo update -p rtc-turn -p reqwest-boring -p h2
           cargo build --release --package anet-client-cli --features per-app
 
       - uses: "actions/upload-artifact@v6"
@@ -394,7 +394,7 @@ jobs:
       # Сборка CLI (Intel + ARM)
       - name: "Build CLI (x86_64)"
         run: |
-          cargo update -p rtc-turn -p reqwest-boring
+          cargo update -p rtc-turn -p reqwest-boring -p h2
           cargo build --release --package anet-client-cli --target x86_64-apple-darwin
 
       - name: "Build CLI (aarch64)"
@@ -788,7 +788,7 @@ jobs:
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: |
-          cargo update -p rtc-turn -p reqwest-boring
+          cargo update -p rtc-turn -p reqwest-boring -p h2
           cargo ndk -t aarch64-linux-android -t armv7-linux-androideabi -t x86_64-linux-android -o ./jniLibs build --release -p anet-mobile
 
       - uses: "actions/upload-artifact@v6"
@@ -1042,7 +1042,7 @@ jobs:
 
       - name: "Build GUI Client"
         run: |
-          cargo update -p rtc-turn -p reqwest-boring
+          cargo update -p rtc-turn -p reqwest-boring -p h2
           cargo build --release --package anet-client-gui
 
       - name: "Upload raw binary"

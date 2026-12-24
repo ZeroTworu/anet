@@ -405,6 +405,9 @@ tls_fingerprint = "chrome"
 # Установите false (глобально здесь или в [[servers]] / ?verify=0), ТОЛЬКО если вы
 # подключаетесь к тестовому узлу с самоподписанным сертификатом без настроенного tls_pin_sha256.
 tls_verify_peer = true
+# Включить верификацию Merkle Tree Certificates (MTC, X509_V_FLAG_USE_MTC_DRAFT_PLANTS_07)
+# и готовность верификатора к постквантовым подписям ML-DSA (по умолчанию true).
+verify_mtc_certs = true
 
 # =========================================================================
 # Настройки транспорта QUIC (Quinn Transport Configuration)
@@ -884,7 +887,31 @@ alps_h2 = true
 cert_compression = ["brotli"]
 h2_initial_stream_window_size = 6291456
 h2_initial_connection_window_size = 15728640
+trust_anchors = false
+trust_anchor_ids = []
+h2_header_table_size = 65536
+h2_max_frame_size = 0
+h2_max_concurrent_streams = 0
 h2_max_header_list_size = 262144
+h2_pseudo_headers_order = "m,a,s,p"
+h2_headers_order = [
+    "content-length",
+    "sec-ch-ua-platform",
+    "user-agent",
+    "sec-ch-ua",
+    "content-type",
+    "sec-ch-ua-mobile",
+    "accept",
+    "origin",
+    "sec-fetch-site",
+    "sec-fetch-mode",
+    "sec-fetch-dest",
+    "referer",
+    "accept-encoding",
+    "accept-language",
+    "cookie",
+    "priority",
+]
 # Добавлять ли устаревший заголовок `Pragma: no-cache` в обычные HTTP-запросы AHTTP/XHR (`false` = как современные браузеры).
 # Для WebSocket HTTP/1.1 Upgrade (`Sec-WebSocket-*`) `Pragma: no-cache` сохраняется согласно RFC 6455 и `ws_headers_order`.
 send_pragma_no_cache = false
@@ -928,8 +955,29 @@ ech_grease = true
 alps_h2 = false
 cert_compression = ["zlib", "brotli", "zstd"]
 h2_initial_stream_window_size = 131072
+trust_anchors = false
+trust_anchor_ids = []
+h2_header_table_size = 65536
 h2_initial_connection_window_size = 12582912
+h2_max_frame_size = 16384
+h2_max_concurrent_streams = 0
 h2_max_header_list_size = 65536
+h2_pseudo_headers_order = "m,p,a,s"
+h2_headers_order = [
+    "user-agent",
+    "accept",
+    "accept-language",
+    "accept-encoding",
+    "content-type",
+    "content-length",
+    "origin",
+    "sec-fetch-dest",
+    "sec-fetch-mode",
+    "sec-fetch-site",
+    "referer",
+    "cookie",
+    "priority",
+]
 # Не добавлять устаревший `Pragma: no-cache` в обычные HTTP-запросы AHTTP.
 send_pragma_no_cache = false
 # Заголовок `Priority` (RFC 9218), соответствующий Firefox на HTTP/2 / HTTP/3.
@@ -972,8 +1020,28 @@ ech_grease = false
 alps_h2 = false
 cert_compression = ["zlib"]
 h2_initial_stream_window_size = 4194304
+trust_anchors = false
+trust_anchor_ids = []
+h2_header_table_size = 0
 h2_initial_connection_window_size = 10485760
+h2_max_frame_size = 0
+h2_max_concurrent_streams = 100
 h2_max_header_list_size = 65536
+h2_pseudo_headers_order = "m,s,p,a"
+h2_headers_order = [
+    "accept",
+    "content-type",
+    "origin",
+    "cookie",
+    "content-length",
+    "accept-encoding",
+    "user-agent",
+    "referer",
+    "accept-language",
+    "sec-fetch-dest",
+    "sec-fetch-mode",
+    "sec-fetch-site",
+]
 # Не добавлять устаревший `Pragma: no-cache` в обычные HTTP-запросы AHTTP.
 send_pragma_no_cache = false
 # Safari не отправляет заголовок `Priority` на обычных запросах — пустая строка отключает его.

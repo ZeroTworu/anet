@@ -119,7 +119,9 @@ http2_adaptive_window = false # false сохраняет браузерные HT
 # http2_initial_connection_window_size = 49152   # для CDNVideo (48 КБ под окно CDNVideo)
 
 # Максимальный размер одного HTTP/2 DATA-фрейма (64 КБ напрямую снижает оверхед заголовков фреймов в 4 раза)
-# http2_max_frame_size = 65536 # оставьте закомментированным, чтобы не ломать браузерный HTTP/2 SETTINGS (RFC 7540 по умолчанию 16384)
+# http2_header_table_size = 65536 # 0 = не отправлять SETTINGS_HEADER_TABLE_SIZE; иначе берётся из [[browser_profiles]]
+# http2_max_frame_size = 65536    # 0 = не отправлять SETTINGS_MAX_FRAME_SIZE; оставьте закомментированным для профиля браузера
+# http2_max_concurrent_streams = 100 # 0 = не отправлять SETTINGS_MAX_CONCURRENT_STREAMS
 
 # Максимальный размер входящих HTTP-заголовков (в байтах)
 # http2_max_header_list_size = 65536 # оставьте закомментированным, чтобы бралось значение из [[browser_profiles]] (262144 для Chrome)
@@ -248,6 +250,7 @@ close_notify_on_forced_close = false
 #     в `quic` режет первый пакет ASTP, в `ssh` (`SshHandshakeFragStream`) — открытые TCP-пакеты
 #     баннера `SSH-2.0-...` и `SSH_MSG_KEXINIT`, в `vnc` — открытый баннер `RFB 003.008\n` и первый `ClientCutText`.
 # Формат диапазонов (как в Xcore): "X..Y" или одиночное число "N".
+# ВАЖНО: на белых доменах ВКС (`*.ktalk.ru`, `*.ktalk.host` и аналоги) держите tls_frag_enabled = false.
 tls_frag_enabled = false
 tls_frag_length = "10..20"
 tls_frag_delay_ms = "0"
@@ -305,6 +308,9 @@ tls_fingerprint = "chrome"
 # Установите false (глобально здесь или в [[servers]] / ?verify=0), ТОЛЬКО если вы
 # подключаетесь к тестовому узлу с самоподписанным сертификатом без настроенного tls_pin_sha256.
 tls_verify_peer = true
+# Включить верификацию Merkle Tree Certificates (MTC, X509_V_FLAG_USE_MTC_DRAFT_PLANTS_07)
+# и готовность верификатора к постквантовым подписям ML-DSA (по умолчанию true).
+verify_mtc_certs = true
 
 [quic_transport]
 algorithm = "bbr"
@@ -702,7 +708,31 @@ alps_h2 = true
 cert_compression = ["brotli"]
 h2_initial_stream_window_size = 6291456
 h2_initial_connection_window_size = 15728640
+trust_anchors = false
+trust_anchor_ids = []
+h2_header_table_size = 65536
+h2_max_frame_size = 0
+h2_max_concurrent_streams = 0
 h2_max_header_list_size = 262144
+h2_pseudo_headers_order = "m,a,s,p"
+h2_headers_order = [
+    "content-length",
+    "sec-ch-ua-platform",
+    "user-agent",
+    "sec-ch-ua",
+    "content-type",
+    "sec-ch-ua-mobile",
+    "accept",
+    "origin",
+    "sec-fetch-site",
+    "sec-fetch-mode",
+    "sec-fetch-dest",
+    "referer",
+    "accept-encoding",
+    "accept-language",
+    "cookie",
+    "priority",
+]
 # Добавлять ли устаревший заголовок `Pragma: no-cache` в обычные HTTP-запросы AHTTP/XHR (`false` = как современные браузеры).
 # Для WebSocket HTTP/1.1 Upgrade (`Sec-WebSocket-*`) `Pragma: no-cache` сохраняется согласно RFC 6455 и `ws_headers_order`.
 send_pragma_no_cache = false
@@ -747,8 +777,29 @@ ech_grease = true
 alps_h2 = false
 cert_compression = ["zlib", "brotli", "zstd"]
 h2_initial_stream_window_size = 131072
+trust_anchors = false
+trust_anchor_ids = []
+h2_header_table_size = 65536
 h2_initial_connection_window_size = 12582912
+h2_max_frame_size = 16384
+h2_max_concurrent_streams = 0
 h2_max_header_list_size = 65536
+h2_pseudo_headers_order = "m,p,a,s"
+h2_headers_order = [
+    "user-agent",
+    "accept",
+    "accept-language",
+    "accept-encoding",
+    "content-type",
+    "content-length",
+    "origin",
+    "sec-fetch-dest",
+    "sec-fetch-mode",
+    "sec-fetch-site",
+    "referer",
+    "cookie",
+    "priority",
+]
 # Не добавлять устаревший `Pragma: no-cache` в обычные HTTP-запросы AHTTP.
 send_pragma_no_cache = false
 # Заголовок `Priority` (RFC 9218), соответствующий Firefox на HTTP/2 / HTTP/3.
@@ -792,8 +843,28 @@ ech_grease = false
 alps_h2 = false
 cert_compression = ["zlib"]
 h2_initial_stream_window_size = 4194304
+trust_anchors = false
+trust_anchor_ids = []
+h2_header_table_size = 0
 h2_initial_connection_window_size = 10485760
+h2_max_frame_size = 0
+h2_max_concurrent_streams = 100
 h2_max_header_list_size = 65536
+h2_pseudo_headers_order = "m,s,p,a"
+h2_headers_order = [
+    "accept",
+    "content-type",
+    "origin",
+    "cookie",
+    "content-length",
+    "accept-encoding",
+    "user-agent",
+    "referer",
+    "accept-language",
+    "sec-fetch-dest",
+    "sec-fetch-mode",
+    "sec-fetch-site",
+]
 # Не добавлять устаревший `Pragma: no-cache` в обычные HTTP-запросы AHTTP.
 send_pragma_no_cache = false
 # Safari не отправляет заголовок `Priority` на обычных запросах — пустая строка отключает его.

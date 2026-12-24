@@ -390,6 +390,26 @@ impl RequestBuilder {
         self
     }
 
+    /// Override HTTP/2 pseudo-header order for this request.
+    #[cfg(feature = "http2")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
+    pub fn http2_pseudo_header_order(mut self, order: h2::ext::PseudoHeaderOrder) -> RequestBuilder {
+        if let Ok(ref mut req) = self.request {
+            req.extensions_mut().insert(order);
+        }
+        self
+    }
+
+    /// Override HTTP/2 regular header serialization order for this request.
+    #[cfg(feature = "http2")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
+    pub fn http2_headers_order(mut self, order: h2::ext::HeaderOrder) -> RequestBuilder {
+        if let Ok(ref mut req) = self.request {
+            req.extensions_mut().insert(order);
+        }
+        self
+    }
+
     /// Send a form body.
     ///
     /// Sets the body to the url encoded serialization of the passed value,

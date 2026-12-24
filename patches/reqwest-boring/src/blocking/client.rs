@@ -534,8 +534,38 @@ impl ClientBuilder {
     /// Default is currently 16KB, but can change.
     #[cfg(feature = "http2")]
     #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
+    pub fn http2_header_table_size(self, size: impl Into<Option<u32>>) -> ClientBuilder {
+        self.with_inner(|inner| inner.http2_header_table_size(size))
+    }
+
+    #[cfg(feature = "http2")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
     pub fn http2_max_header_list_size(self, max_header_size_bytes: u32) -> ClientBuilder {
         self.with_inner(|inner| inner.http2_max_header_list_size(max_header_size_bytes))
+    }
+
+    #[cfg(feature = "http2")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
+    pub fn http2_max_concurrent_streams(self, max: impl Into<Option<u32>>) -> ClientBuilder {
+        self.with_inner(|inner| inner.http2_max_concurrent_streams(max))
+    }
+
+    #[cfg(feature = "http2")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
+    pub fn http2_pseudo_header_order(
+        self,
+        order: impl Into<Option<h2::ext::PseudoHeaderOrder>>,
+    ) -> ClientBuilder {
+        self.with_inner(|inner| inner.http2_pseudo_header_order(order))
+    }
+
+    #[cfg(feature = "http2")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
+    pub fn http2_headers_order(
+        self,
+        order: impl Into<Option<h2::ext::HeaderOrder>>,
+    ) -> ClientBuilder {
+        self.with_inner(|inner| inner.http2_headers_order(order))
     }
 
     /// Sets an interval for HTTP2 Ping frames should be sent to keep a connection alive.

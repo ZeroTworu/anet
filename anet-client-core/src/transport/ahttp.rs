@@ -154,9 +154,26 @@ impl AhttpClientFactory {
             builder = builder.http2_initial_connection_window_size(conn_win);
         }
 
-        if let Some(max_frame) = self.ahttp_cfg.http2_max_frame_size {
-            builder = builder.http2_max_frame_size(max_frame);
-        }
+        let header_table = match self.ahttp_cfg.http2_header_table_size {
+            Some(0) => None,
+            Some(v) => Some(v),
+            None => self.profile.h2_header_table_size,
+        };
+        builder = builder.http2_header_table_size(header_table);
+
+        let max_frame = match self.ahttp_cfg.http2_max_frame_size {
+            Some(0) => None,
+            Some(v) => Some(v.clamp(16_384, 16_777_215)),
+            None => self.profile.h2_max_frame_size,
+        };
+        builder = builder.http2_max_frame_size(max_frame);
+
+        let max_streams = match self.ahttp_cfg.http2_max_concurrent_streams {
+            Some(0) => None,
+            Some(v) => Some(v),
+            None => self.profile.h2_max_concurrent_streams,
+        };
+        builder = builder.http2_max_concurrent_streams(max_streams);
 
         let max_header = self
             .ahttp_cfg

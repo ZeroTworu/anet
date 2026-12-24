@@ -16,6 +16,10 @@ fn default_tls_verify_peer() -> bool {
     true
 }
 
+fn default_verify_mtc_certs() -> bool {
+    true
+}
+
 fn default_tls_frag_length() -> String {
     "10..20".to_string()
 }
@@ -179,6 +183,11 @@ pub struct StealthConfig {
     #[serde(default = "default_tls_verify_peer")]
     pub tls_verify_peer: bool,
 
+    /// Включить верификацию Merkle Tree Certificates (MTC, `X509_V_FLAG_USE_MTC_DRAFT_PLANTS_07`)
+    /// в BoringSSL X509StoreBuilder (по умолчанию — `true`).
+    #[serde(default = "default_verify_mtc_certs")]
+    pub verify_mtc_certs: bool,
+
     /// Опциональный SHA-256 пиннинг сертификата или публичного ключа (SPKI) сервера (Hex или Base64).
     pub tls_pin_sha256: Option<String>,
 
@@ -202,6 +211,7 @@ impl Default for StealthConfig {
             tls_frag_delay_ms: default_tls_frag_delay_ms(),
             tls_fingerprint: TlsFingerprint::Auto,
             tls_verify_peer: true,
+            verify_mtc_certs: true,
             tls_pin_sha256: None,
             tls_ca_cert: None,
         }
@@ -252,6 +262,7 @@ impl StealthConfig {
             fingerprint: self.tls_fingerprint,
             random_seed: rand::random(),
             verify_peer: self.tls_verify_peer,
+            verify_mtc_certs: self.verify_mtc_certs,
             pin_sha256: self.tls_pin_sha256.clone(),
             ca_cert: self.tls_ca_cert.clone(),
             tls_frag: self.to_tls_frag_config(),
@@ -625,6 +636,21 @@ pub struct BrowserProfileConfig {
     pub send_pragma_no_cache: Option<bool>,
     /// Переопределение заголовка `Priority` (RFC 9218) в HTTP-запросах (`"u=1, i"` для Chrome/Firefox, `"none"`/`""` отключает).
     pub priority_header: Option<String>,
+    /// Включить расширение `TLSEXT_TYPE_trust_anchors` (`0xca34`) в ClientHello.
+    pub trust_anchors: Option<bool>,
+    /// Список Trust Anchor ID для `0xca34` (dotted relative OID `"44947.1"` или hex `"hex:82d53301"` / `"0x..."`).
+    /// При `trust_anchors = true` и пустом списке отправляется пустой `0xca34` (retry-flow signaling).
+    pub trust_anchor_ids: Vec<String>,
+    /// Размер динамической таблицы HPACK (`SETTINGS_HEADER_TABLE_SIZE`, id 1; `0` не отправляет параметр).
+    pub h2_header_table_size: Option<u32>,
+    /// Максимальный размер HTTP/2 DATA-фрейма (`SETTINGS_MAX_FRAME_SIZE`, id 5; `0` или `None` опускает параметр).
+    pub h2_max_frame_size: Option<u32>,
+    /// Максимальное число одновременных HTTP/2 потоков (`SETTINGS_MAX_CONCURRENT_STREAMS`, id 3; `0` не отправляет параметр).
+    pub h2_max_concurrent_streams: Option<u32>,
+    /// Порядок HTTP/2 псевдозаголовков (`"m,a,s,p"`, `"m,p,a,s"`, `"m,s,p,a"`, `"m,s,a,p"`).
+    pub h2_pseudo_headers_order: Option<String>,
+    /// Порядок обычных HTTP/2 заголовков при HPACK-кодировании (`["sec-ch-ua", "user-agent", ...]`).
+    pub h2_headers_order: Vec<String>,
 }
 
 #[cfg(test)]
@@ -776,5 +802,32 @@ mod tests {
         .unwrap();
         assert_eq!(bp.send_pragma_no_cache, Some(true));
         assert_eq!(bp.priority_header.as_deref(), Some("u=0, i"));
+
+        let def_stealth: StealthConfig = toml::from_str("").unwrap();
+        assert!(def_stealth.verify_mtc_certs);
+        let no_mtc_stealth: StealthConfig = toml::from_str("verify_mtc_certs = false").unwrap();
+        assert!(!no_mtc_stealth.verify_mtc_certs);
+        assert!(!no_mtc_stealth.to_tls_client_config().verify_mtc_certs);
+
+        let bp_h2: BrowserProfileConfig = toml::from_str(
+            r#"
+                name = "Firefox"
+                trust_anchors = true
+                trust_anchor_ids = ["44947.1", "hex:82d53301"]
+                h2_header_table_size = 65536
+                h2_max_frame_size = 0
+                h2_max_concurrent_streams = 100
+                h2_pseudo_headers_order = "m,p,a,s"
+                h2_headers_order = ["user-agent", "accept", "cookie"]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(bp_h2.trust_anchors, Some(true));
+        assert_eq!(bp_h2.trust_anchor_ids, vec!["44947.1", "hex:82d53301"]);
+        assert_eq!(bp_h2.h2_header_table_size, Some(65536));
+        assert_eq!(bp_h2.h2_max_frame_size, Some(0));
+        assert_eq!(bp_h2.h2_max_concurrent_streams, Some(100));
+        assert_eq!(bp_h2.h2_pseudo_headers_order.as_deref(), Some("m,p,a,s"));
+        assert_eq!(bp_h2.h2_headers_order, vec!["user-agent", "accept", "cookie"]);
     }
 }
