@@ -190,8 +190,30 @@ pub async fn build_client_toml_for_user(
                     let server_map: std::collections::HashMap<Uuid, servers::Model> =
                         pool_servers.into_iter().map(|s| (s.id, s)).collect();
 
-                    let default_doh_resolvers =
-                        crate::api::doh_resolvers::get_default_doh_resolver_urls(db).await;
+                    let has_doh_without_resolvers = members.iter().any(|m| {
+                        m.protocol == ProtocolType::Doh
+                            && server_map
+                                .get(&m.server_id)
+                                .filter(|s| !s.address.trim().is_empty())
+                                .and_then(|s| {
+                                    m.port_or_url
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|u| !u.is_empty())
+                                        .or_else(|| {
+                                            s.doh_url
+                                                .as_deref()
+                                                .map(str::trim)
+                                                .filter(|u| !u.is_empty())
+                                        })
+                                })
+                                .is_some_and(|dsn| !dsn.contains("resolver="))
+                    });
+                    let default_doh_resolvers = if has_doh_without_resolvers {
+                        crate::api::doh_resolvers::get_default_doh_resolver_urls(db).await
+                    } else {
+                        Vec::new()
+                    };
 
                     let mut toml_str = String::new();
                     let mut fallback_key = String::new();
@@ -454,8 +476,20 @@ pub async fn build_client_toml_for_user(
             "# =========================================================================\n",
         );
 
-        let default_doh_resolvers =
-            crate::api::doh_resolvers::get_default_doh_resolver_urls(db).await;
+        let has_doh_without_resolvers = fallback_assigned_servers.iter().any(|s| {
+            s.is_active
+                && !s.address.trim().is_empty()
+                && s.doh_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                    .is_some_and(|u| !u.contains("resolver="))
+        });
+        let default_doh_resolvers = if has_doh_without_resolvers {
+            crate::api::doh_resolvers::get_default_doh_resolver_urls(db).await
+        } else {
+            Vec::new()
+        };
 
         let mut fallback_pub_key = String::new();
 
