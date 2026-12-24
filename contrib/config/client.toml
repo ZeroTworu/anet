@@ -564,17 +564,17 @@ timeout_secs = 8
 # timeout_secs = 20
 # server_pub_key = "<BASE64_ED25519_PUBLIC_KEY>"
 
-# 6. DoH / DNS (DNS-over-HTTPS / Classic UDP DNS / ASTP-L): Аварийный туннель через рекурсивные DNS-резолверы.
+# 7. DoH / DNS (DNS-over-HTTPS / Classic UDP DNS / ASTP-L): Аварийный туннель через рекурсивные DNS-резолверы.
 # Внешняя схема DSN: `doh://` (по умолчанию DoH) или `dns://` (принудительный классический UDP DNS :53).
-# Вся конфигурация инкапсулирована непосредственно в Query-параметрах DSN:
+# Базовые параметры можно переопределить в Query-параметрах DSN, а тонкие тайминги/ARQ/Poller — в секции `[doh]`:
 #   resolver - адрес публичного резолвера: `doh://host/dns-query` (DoH) или `dns://ip:53` (Classic UDP DNS)
 #   arq      - двусторонний канальный ARQ/SACK/NACK (по умолчанию true)
 #   dup      - коэффициент проактивного дублирования приоритетных пакетов через разные резолверы (по умолчанию 2)
 #   dup_hs   - дублирование чанков хендшейка через разные резолверы для быстрого RTT (по умолчанию true)
-#   hold_ms  - время микро-коалесцинга poll-запроса на сервере в мс (по умолчанию 25)
+#   hold_ms  - целевое удержание (информационно, на сервере управляется `[doh_transport].poll_hold_timeout_ms`)
 # [[servers]]
 # name = "Emergency DoH Tunnel"
-# dsn = "doh://t1.anet-vpn.com?resolver=doh://77.88.8.7/dns-query&resolver=doh://dns.adguard-dns.com/dns-query&resolver=dns://77.88.8.8:53&arq=true&dup=2&dup_hs=true&hold_ms=25"
+# dsn = "doh://t1.anet-vpn.com?resolver=doh://77.88.8.7/dns-query&resolver=doh://dns.adguard-dns.com/dns-query&resolver=dns://77.88.8.8:53&arq=true&dup=2&dup_hs=true"
 # timeout_secs = 10
 # server_pub_key = "<BASE64_ED25519_PUBLIC_KEY>"
 
@@ -1246,6 +1246,86 @@ literal_plus_auto = true
 
 # Пауза перед переключением / повторным подключением к ящику при срабатывании анти-спам лимита THROTTLED / OVERQUOTA (в мс)
 throttle_backoff_ms = 30000
+
+# =========================================================================
+# Тонкая настройка транспорта DoH / DNS-53 (секция [doh])
+# =========================================================================
+# Аварийный DNS-туннель поверх DoH (`doh://`) и классического UDP DNS:53 (`dns://`).
+# Включает пул переиспользуемых UDP-сокетов, адаптивный ARQ (SRTT/RTTVAR),
+# Raw 8-bit TXT / Base64 пробинг MTU на старте и адаптивный PingManager.
+[doh]
+# --- Общие параметры очередей и кодирования ---
+tcp_max_mss = 260
+codel_max_sojourn_ms = 15000
+max_bulk_queue_len = 1024
+max_prio_queue_len = 256
+arq_enabled = true
+dup_count = 2
+dup_hs = true
+hold_ms = 25
+duplex_buffer_bytes = 65536
+
+# --- Пул HTTP/2 клиентов для `doh://` резолверов ---
+http_tx_pool_max_idle = 32
+http_rx_pool_max_idle = 16
+http_pool_idle_timeout_secs = 60
+http_connect_timeout_ms = 1200
+http_request_timeout_ms = 2200
+
+# --- Пул резолверов, балансировка Least-Loss и переиспользуемые UDP-сокеты (`dns://`) ---
+resolver_cooldown_ms = 1500
+resolver_cooldown_fail_threshold = 2
+resolver_score_band_ms = 25
+resolver_seed_rtt_ms = 120
+resolver_rtt_min_ms = 5
+resolver_rtt_max_ms = 2000
+max_pooled_udp_sockets_per_resolver = 32
+udp_socket_max_age_secs = 90
+udp_rx_buf_size = 4096
+# Возвращать UDP-сокет обратно в пул при таймауте ответа (исключает утечку эфемерных портов при потерях)
+return_udp_socket_on_timeout = true
+staggered_backup_delay_ms = 165
+probe_attempt_timeout_ms = 750
+probe_retries_per_step = 2
+
+# --- Таймауты рукопожатия ---
+hs_attempt_timeout_ms = 1000
+hs_recv_attempt_timeout_ms = 900
+hs_recv_poll_interval_ms = 50
+hs_max_payload_margin = 24
+
+# --- Uplink диспатчер и адаптивный ARQ (SRTT / RTTVAR) ---
+uplink_attempt_timeout_ms = 550
+tx_concurrency = 28
+prio_concurrency = 8
+uplink_batch_max_packets = 6
+uplink_arq_rto_initial_ms = 500
+uplink_arq_rto_min_ms = 450
+uplink_arq_rto_max_ms = 2500
+uplink_nack_fast_delay_ms = 140
+uplink_rto_tick_ms = 60
+uplink_max_inflight_pkts = 256
+uplink_max_chunk_retries = 6
+uplink_max_retransmit_queue = 128
+uplink_retransmit_batch_limit = 16
+
+# --- Downlink Reorder и сборка фрагментов ---
+reorder_gap_timeout_ms = 2400
+reorder_max_window = 512
+dl_partial_ttl_secs = 8
+dl_seen_seq_window = 1024
+
+# --- Адаптивный Downlink Poller (PingManager) ---
+# В покое активны `poll_idle_concurrency` воркеров с экспоненциальным backoff (`poll_idle_min_interval_ms..poll_idle_max_interval_ms`),
+# а при uplink-отправке или получении downlink-пакетов мгновенно просыпаются все `poll_max_concurrency` на `poll_active_window_ms`.
+poll_max_concurrency = 6
+poll_idle_concurrency = 1
+poll_attempt_timeout_ms = 650
+poll_idle_min_interval_ms = 20
+poll_idle_max_interval_ms = 250
+poll_active_window_ms = 1500
+poll_error_backoff_min_ms = 50
+poll_error_backoff_max_ms = 1500
 
 # =========================================================================
 # Диагностика состояния сети и индикатор пульса (секция [connectivity])

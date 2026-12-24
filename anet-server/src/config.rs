@@ -587,14 +587,123 @@ pub struct Config {
 pub struct DohServerConfig {
     pub domain: String,
     pub poll_hold_timeout_ms: u64,
+    pub poll_hold_max_ms: u64,
+    pub rx_lock_timeout_ms: u64,
+    pub tcp_max_mss: u16,
+    pub max_single_downlink_pkt: usize,
+    pub max_negotiated_downlink_raw: usize,
+    pub downlink_frag_data_len: usize,
+    pub downlink_max_frag_data_len: usize,
+    pub downlink_batch_max_packets: usize,
+    pub codel_max_sojourn_ms: u64,
+    pub max_bulk_queue_len: usize,
+    pub max_prio_queue_len: usize,
+    pub downlink_arq_rto_initial_ms: u64,
+    pub downlink_arq_rto_min_ms: u64,
+    pub downlink_arq_rto_max_ms: u64,
+    pub downlink_sack_fast_rto_min_ms: u64,
+    pub downlink_max_inflight: usize,
+    pub downlink_max_retries: u8,
+    pub recent_dns_cache_ttl_secs: u64,
+    pub recent_dns_cache_max: usize,
+    pub uplink_reassembly_ttl_secs: u64,
+    pub handshake_reassembly_ttl_secs: u64,
+    pub uplink_gap_skip_timeout_ms: u64,
+    pub handshake_cache_ttl_secs: u64,
+    pub gc_interval_secs: u64,
+    pub zone_ttl_secs: u32,
+    pub hs_dup_wait_polls: usize,
+    pub hs_dup_wait_step_ms: u64,
 }
 
 impl Default for DohServerConfig {
     fn default() -> Self {
         Self {
-            domain: "t1.anet-vpn.com".to_string(),
-            poll_hold_timeout_ms: 1200,
+            domain: anet_common::consts::DOH_DEFAULT_ZONE.to_string(),
+            poll_hold_timeout_ms: anet_common::consts::DOH_DEFAULT_SERVER_POLL_HOLD_TIMEOUT_MS,
+            poll_hold_max_ms: anet_common::consts::DOH_DEFAULT_SERVER_POLL_HOLD_MAX_MS,
+            rx_lock_timeout_ms: anet_common::consts::DOH_DEFAULT_SERVER_RX_LOCK_TIMEOUT_MS,
+            tcp_max_mss: anet_common::consts::DOH_DEFAULT_TCP_MAX_MSS,
+            max_single_downlink_pkt: anet_common::consts::DOH_DEFAULT_MAX_SINGLE_DOWNLINK_PKT,
+            max_negotiated_downlink_raw:
+                anet_common::consts::DOH_DEFAULT_MAX_NEGOTIATED_DOWNLINK_RAW,
+            downlink_frag_data_len: anet_common::consts::DOH_DEFAULT_DOWNLINK_FRAG_DATA_LEN,
+            downlink_max_frag_data_len:
+                anet_common::consts::DOH_DEFAULT_DOWNLINK_MAX_FRAG_DATA_LEN,
+            downlink_batch_max_packets:
+                anet_common::consts::DOH_DEFAULT_DOWNLINK_BATCH_MAX_PACKETS,
+            codel_max_sojourn_ms: anet_common::consts::DOH_DEFAULT_CODEL_MAX_SOJOURN_MS,
+            max_bulk_queue_len: anet_common::consts::DOH_DEFAULT_MAX_BULK_QUEUE_LEN,
+            max_prio_queue_len: anet_common::consts::DOH_DEFAULT_MAX_PRIO_QUEUE_LEN,
+            downlink_arq_rto_initial_ms:
+                anet_common::consts::DOH_DEFAULT_DOWNLINK_ARQ_RTO_INITIAL_MS,
+            downlink_arq_rto_min_ms: anet_common::consts::DOH_DEFAULT_DOWNLINK_ARQ_RTO_MIN_MS,
+            downlink_arq_rto_max_ms: anet_common::consts::DOH_DEFAULT_DOWNLINK_ARQ_RTO_MAX_MS,
+            downlink_sack_fast_rto_min_ms:
+                anet_common::consts::DOH_DEFAULT_DOWNLINK_SACK_FAST_RTO_MIN_MS,
+            downlink_max_inflight: anet_common::consts::DOH_DEFAULT_DOWNLINK_MAX_INFLIGHT,
+            downlink_max_retries: anet_common::consts::DOH_DEFAULT_DOWNLINK_MAX_RETRIES,
+            recent_dns_cache_ttl_secs: anet_common::consts::DOH_DEFAULT_RECENT_DNS_CACHE_TTL_SECS,
+            recent_dns_cache_max: anet_common::consts::DOH_DEFAULT_RECENT_DNS_CACHE_MAX,
+            uplink_reassembly_ttl_secs:
+                anet_common::consts::DOH_DEFAULT_UPLINK_REASSEMBLY_TTL_SECS,
+            handshake_reassembly_ttl_secs:
+                anet_common::consts::DOH_DEFAULT_HANDSHAKE_REASSEMBLY_TTL_SECS,
+            uplink_gap_skip_timeout_ms:
+                anet_common::consts::DOH_DEFAULT_UPLINK_GAP_SKIP_TIMEOUT_MS,
+            handshake_cache_ttl_secs: anet_common::consts::DOH_DEFAULT_HANDSHAKE_CACHE_TTL_SECS,
+            gc_interval_secs: anet_common::consts::DOH_DEFAULT_GC_INTERVAL_SECS,
+            zone_ttl_secs: anet_common::consts::DOH_DEFAULT_ZONE_TTL_SECS,
+            hs_dup_wait_polls: anet_common::consts::DOH_DEFAULT_HS_DUP_WAIT_POLLS,
+            hs_dup_wait_step_ms: anet_common::consts::DOH_DEFAULT_HS_DUP_WAIT_STEP_MS,
         }
+    }
+}
+
+impl DohServerConfig {
+    pub fn effective_poll_hold_timeout(&self) -> std::time::Duration {
+        let cap = self.poll_hold_max_ms.max(10);
+        std::time::Duration::from_millis(self.poll_hold_timeout_ms.min(cap))
+    }
+
+    pub fn effective_rx_lock_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.rx_lock_timeout_ms.max(10))
+    }
+
+    pub fn effective_codel_max_sojourn(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.codel_max_sojourn_ms.max(500))
+    }
+
+    pub fn effective_downlink_rto_bounds_ms(&self) -> (u64, u64, u64, u64) {
+        let min_rto = self.downlink_arq_rto_min_ms.max(50);
+        let max_rto = self.downlink_arq_rto_max_ms.max(min_rto);
+        let init_rto = self.downlink_arq_rto_initial_ms.clamp(min_rto, max_rto);
+        let min_fast = self.downlink_sack_fast_rto_min_ms.clamp(20, max_rto);
+        (init_rto, min_rto, max_rto, min_fast)
+    }
+
+    pub fn effective_recent_dns_cache_ttl(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.recent_dns_cache_ttl_secs.max(1))
+    }
+
+    pub fn effective_uplink_reassembly_ttl(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.uplink_reassembly_ttl_secs.max(2))
+    }
+
+    pub fn effective_handshake_reassembly_ttl(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.handshake_reassembly_ttl_secs.max(2))
+    }
+
+    pub fn effective_uplink_gap_skip_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.uplink_gap_skip_timeout_ms.max(200))
+    }
+
+    pub fn effective_handshake_cache_ttl(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.handshake_cache_ttl_secs.max(5))
+    }
+
+    pub fn effective_gc_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.gc_interval_secs.max(1))
     }
 }
 
@@ -726,5 +835,55 @@ mod tests {
         assert_eq!(custom_cfg.ahttp.coalesce_gap_timeout_us, 1500);
         assert_eq!(custom_cfg.ahttp.session_id_header, "X-Client-Token");
         assert_eq!(custom_cfg.ahttp.effective_session_id_query_param(), "sid");
+    }
+
+    #[test]
+    fn doh_server_config_defaults_and_overrides() {
+        let default_cfg: Config = toml::from_str("").unwrap();
+        assert_eq!(
+            default_cfg.doh_transport.domain,
+            anet_common::consts::DOH_DEFAULT_ZONE
+        );
+        assert_eq!(
+            default_cfg.doh_transport.effective_poll_hold_timeout(),
+            Duration::from_millis(anet_common::consts::DOH_DEFAULT_SERVER_POLL_HOLD_TIMEOUT_MS)
+        );
+        assert_eq!(
+            default_cfg.doh_transport.downlink_arq_rto_min_ms,
+            anet_common::consts::DOH_DEFAULT_DOWNLINK_ARQ_RTO_MIN_MS
+        );
+
+        let custom_toml = r#"
+            [doh_transport]
+            domain = "dns.example.org"
+            poll_hold_timeout_ms = 1200
+            poll_hold_max_ms = 300
+            tcp_max_mss = 240
+            downlink_arq_rto_initial_ms = 600
+            downlink_arq_rto_min_ms = 500
+            downlink_arq_rto_max_ms = 3000
+            downlink_sack_fast_rto_min_ms = 180
+            uplink_gap_skip_timeout_ms = 3200
+            gc_interval_secs = 15
+        "#;
+        let custom_cfg: Config = toml::from_str(custom_toml).unwrap();
+        assert_eq!(custom_cfg.doh_transport.domain, "dns.example.org");
+        assert_eq!(
+            custom_cfg.doh_transport.effective_poll_hold_timeout(),
+            Duration::from_millis(300)
+        );
+        assert_eq!(custom_cfg.doh_transport.tcp_max_mss, 240);
+        assert_eq!(
+            custom_cfg.doh_transport.effective_downlink_rto_bounds_ms(),
+            (600, 500, 3000, 180)
+        );
+        assert_eq!(
+            custom_cfg.doh_transport.effective_uplink_gap_skip_timeout(),
+            Duration::from_millis(3200)
+        );
+        assert_eq!(
+            custom_cfg.doh_transport.effective_gc_interval(),
+            Duration::from_secs(15)
+        );
     }
 }

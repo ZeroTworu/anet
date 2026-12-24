@@ -1321,6 +1321,201 @@ impl WebSocketConfig {
     }
 }
 
+/// Конфигурация транспорта DoH / DNS-53 на стороне клиента (секция `[doh]` в `client.toml`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct DohConfig {
+    // --- Общие параметры ---
+    pub tcp_max_mss: u16,
+    pub codel_max_sojourn_ms: u64,
+    pub max_bulk_queue_len: usize,
+    pub max_prio_queue_len: usize,
+    pub arq_enabled: bool,
+    pub dup_count: usize,
+    pub dup_hs: bool,
+    pub hold_ms: u64,
+    pub duplex_buffer_bytes: usize,
+
+    // --- HTTP/2 клиент и пул ---
+    pub http_tx_pool_max_idle: usize,
+    pub http_rx_pool_max_idle: usize,
+    pub http_pool_idle_timeout_secs: u64,
+    pub http_connect_timeout_ms: u64,
+    pub http_request_timeout_ms: u64,
+
+    // --- Пул резолверов и переиспользуемые UDP-сокеты ---
+    pub resolver_cooldown_ms: u64,
+    pub resolver_cooldown_fail_threshold: u32,
+    pub resolver_score_band_ms: u64,
+    pub resolver_seed_rtt_ms: u64,
+    pub resolver_rtt_min_ms: u64,
+    pub resolver_rtt_max_ms: u64,
+    pub max_pooled_udp_sockets_per_resolver: usize,
+    pub udp_socket_max_age_secs: u64,
+    pub udp_rx_buf_size: usize,
+    pub return_udp_socket_on_timeout: bool,
+    pub staggered_backup_delay_ms: u64,
+    pub probe_attempt_timeout_ms: u64,
+    pub probe_retries_per_step: usize,
+
+    // --- Таймауты рукопожатия ---
+    pub hs_attempt_timeout_ms: u64,
+    pub hs_recv_attempt_timeout_ms: u64,
+    pub hs_recv_poll_interval_ms: u64,
+    pub hs_max_payload_margin: usize,
+
+    // --- Uplink диспатчер и адаптивный ARQ (SRTT / RTTVAR) ---
+    pub uplink_attempt_timeout_ms: u64,
+    pub tx_concurrency: usize,
+    pub prio_concurrency: usize,
+    pub uplink_batch_max_packets: usize,
+    pub uplink_arq_rto_initial_ms: u64,
+    pub uplink_arq_rto_min_ms: u64,
+    pub uplink_arq_rto_max_ms: u64,
+    pub uplink_nack_fast_delay_ms: u64,
+    pub uplink_rto_tick_ms: u64,
+    pub uplink_max_inflight_pkts: usize,
+    pub uplink_max_chunk_retries: u8,
+    pub uplink_max_retransmit_queue: usize,
+    pub uplink_retransmit_batch_limit: usize,
+
+    // --- Downlink Reorder и фрагменты ---
+    pub reorder_gap_timeout_ms: u64,
+    pub reorder_max_window: usize,
+    pub dl_partial_ttl_secs: u64,
+    pub dl_seen_seq_window: usize,
+
+    // --- Адаптивный Downlink Poller (PingManager) ---
+    pub poll_max_concurrency: usize,
+    pub poll_idle_concurrency: usize,
+    pub poll_attempt_timeout_ms: u64,
+    pub poll_idle_min_interval_ms: u64,
+    pub poll_idle_max_interval_ms: u64,
+    pub poll_active_window_ms: u64,
+    pub poll_error_backoff_min_ms: u64,
+    pub poll_error_backoff_max_ms: u64,
+}
+
+impl Default for DohConfig {
+    fn default() -> Self {
+        Self {
+            tcp_max_mss: anet_common::consts::DOH_DEFAULT_TCP_MAX_MSS,
+            codel_max_sojourn_ms: anet_common::consts::DOH_DEFAULT_CODEL_MAX_SOJOURN_MS,
+            max_bulk_queue_len: anet_common::consts::DOH_DEFAULT_MAX_BULK_QUEUE_LEN,
+            max_prio_queue_len: anet_common::consts::DOH_DEFAULT_MAX_PRIO_QUEUE_LEN,
+            arq_enabled: anet_common::consts::DOH_DEFAULT_ARQ_ENABLED,
+            dup_count: anet_common::consts::DOH_DEFAULT_DUP_COUNT,
+            dup_hs: anet_common::consts::DOH_DEFAULT_DUP_HS,
+            hold_ms: anet_common::consts::DOH_DEFAULT_HOLD_MS,
+            duplex_buffer_bytes: anet_common::consts::DOH_DEFAULT_DUPLEX_BUFFER_BYTES,
+
+            http_tx_pool_max_idle: anet_common::consts::DOH_DEFAULT_HTTP_TX_POOL_MAX_IDLE,
+            http_rx_pool_max_idle: anet_common::consts::DOH_DEFAULT_HTTP_RX_POOL_MAX_IDLE,
+            http_pool_idle_timeout_secs:
+                anet_common::consts::DOH_DEFAULT_HTTP_POOL_IDLE_TIMEOUT_SECS,
+            http_connect_timeout_ms: anet_common::consts::DOH_DEFAULT_HTTP_CONNECT_TIMEOUT_MS,
+            http_request_timeout_ms: anet_common::consts::DOH_DEFAULT_HTTP_REQUEST_TIMEOUT_MS,
+
+            resolver_cooldown_ms: anet_common::consts::DOH_DEFAULT_RESOLVER_COOLDOWN_MS,
+            resolver_cooldown_fail_threshold:
+                anet_common::consts::DOH_DEFAULT_RESOLVER_COOLDOWN_FAIL_THRESHOLD,
+            resolver_score_band_ms: anet_common::consts::DOH_DEFAULT_RESOLVER_SCORE_BAND_MS,
+            resolver_seed_rtt_ms: anet_common::consts::DOH_DEFAULT_RESOLVER_SEED_RTT_MS,
+            resolver_rtt_min_ms: anet_common::consts::DOH_DEFAULT_RESOLVER_RTT_MIN_MS,
+            resolver_rtt_max_ms: anet_common::consts::DOH_DEFAULT_RESOLVER_RTT_MAX_MS,
+            max_pooled_udp_sockets_per_resolver:
+                anet_common::consts::DOH_DEFAULT_MAX_POOLED_UDP_SOCKETS_PER_RESOLVER,
+            udp_socket_max_age_secs: anet_common::consts::DOH_DEFAULT_UDP_SOCKET_MAX_AGE_SECS,
+            udp_rx_buf_size: anet_common::consts::DOH_DEFAULT_UDP_RX_BUF_SIZE,
+            return_udp_socket_on_timeout:
+                anet_common::consts::DOH_DEFAULT_RETURN_UDP_SOCKET_ON_TIMEOUT,
+            staggered_backup_delay_ms: anet_common::consts::DOH_DEFAULT_STAGGERED_BACKUP_DELAY_MS,
+            probe_attempt_timeout_ms: anet_common::consts::DOH_DEFAULT_PROBE_ATTEMPT_TIMEOUT_MS,
+            probe_retries_per_step: anet_common::consts::DOH_DEFAULT_PROBE_RETRIES_PER_STEP,
+
+            hs_attempt_timeout_ms: anet_common::consts::DOH_DEFAULT_HS_ATTEMPT_TIMEOUT_MS,
+            hs_recv_attempt_timeout_ms:
+                anet_common::consts::DOH_DEFAULT_HS_RECV_ATTEMPT_TIMEOUT_MS,
+            hs_recv_poll_interval_ms: anet_common::consts::DOH_DEFAULT_HS_RECV_POLL_INTERVAL_MS,
+            hs_max_payload_margin: anet_common::consts::DOH_DEFAULT_HS_MAX_PAYLOAD_MARGIN,
+
+            uplink_attempt_timeout_ms: anet_common::consts::DOH_DEFAULT_UPLINK_ATTEMPT_TIMEOUT_MS,
+            tx_concurrency: anet_common::consts::DOH_DEFAULT_TX_CONCURRENCY,
+            prio_concurrency: anet_common::consts::DOH_DEFAULT_PRIO_CONCURRENCY,
+            uplink_batch_max_packets: anet_common::consts::DOH_DEFAULT_UPLINK_BATCH_MAX_PACKETS,
+            uplink_arq_rto_initial_ms: anet_common::consts::DOH_DEFAULT_UPLINK_ARQ_RTO_INITIAL_MS,
+            uplink_arq_rto_min_ms: anet_common::consts::DOH_DEFAULT_UPLINK_ARQ_RTO_MIN_MS,
+            uplink_arq_rto_max_ms: anet_common::consts::DOH_DEFAULT_UPLINK_ARQ_RTO_MAX_MS,
+            uplink_nack_fast_delay_ms: anet_common::consts::DOH_DEFAULT_UPLINK_NACK_FAST_DELAY_MS,
+            uplink_rto_tick_ms: anet_common::consts::DOH_DEFAULT_UPLINK_RTO_TICK_MS,
+            uplink_max_inflight_pkts: anet_common::consts::DOH_DEFAULT_UPLINK_MAX_INFLIGHT_PKTS,
+            uplink_max_chunk_retries: anet_common::consts::DOH_DEFAULT_UPLINK_MAX_CHUNK_RETRIES,
+            uplink_max_retransmit_queue:
+                anet_common::consts::DOH_DEFAULT_UPLINK_MAX_RETRANSMIT_QUEUE,
+            uplink_retransmit_batch_limit:
+                anet_common::consts::DOH_DEFAULT_UPLINK_RETRANSMIT_BATCH_LIMIT,
+
+            reorder_gap_timeout_ms: anet_common::consts::DOH_DEFAULT_REORDER_GAP_TIMEOUT_MS,
+            reorder_max_window: anet_common::consts::DOH_DEFAULT_REORDER_MAX_WINDOW,
+            dl_partial_ttl_secs: anet_common::consts::DOH_DEFAULT_DL_PARTIAL_TTL_SECS,
+            dl_seen_seq_window: anet_common::consts::DOH_DEFAULT_DL_SEEN_SEQ_WINDOW,
+
+            poll_max_concurrency: anet_common::consts::DOH_DEFAULT_POLL_MAX_CONCURRENCY,
+            poll_idle_concurrency: anet_common::consts::DOH_DEFAULT_POLL_IDLE_CONCURRENCY,
+            poll_attempt_timeout_ms: anet_common::consts::DOH_DEFAULT_POLL_ATTEMPT_TIMEOUT_MS,
+            poll_idle_min_interval_ms: anet_common::consts::DOH_DEFAULT_POLL_IDLE_MIN_INTERVAL_MS,
+            poll_idle_max_interval_ms: anet_common::consts::DOH_DEFAULT_POLL_IDLE_MAX_INTERVAL_MS,
+            poll_active_window_ms: anet_common::consts::DOH_DEFAULT_POLL_ACTIVE_WINDOW_MS,
+            poll_error_backoff_min_ms: anet_common::consts::DOH_DEFAULT_POLL_ERROR_BACKOFF_MIN_MS,
+            poll_error_backoff_max_ms: anet_common::consts::DOH_DEFAULT_POLL_ERROR_BACKOFF_MAX_MS,
+        }
+    }
+}
+
+impl DohConfig {
+    pub fn effective_codel_max_sojourn(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.codel_max_sojourn_ms.max(500))
+    }
+
+    pub fn effective_udp_socket_max_age(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.udp_socket_max_age_secs.max(5))
+    }
+
+    pub fn effective_reorder_gap_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.reorder_gap_timeout_ms.max(200))
+    }
+
+    pub fn effective_dl_partial_ttl(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.dl_partial_ttl_secs.max(1))
+    }
+
+    pub fn effective_poll_concurrency(&self) -> (usize, usize) {
+        let max_c = self.poll_max_concurrency.clamp(1, 32);
+        let idle_c = self.poll_idle_concurrency.clamp(1, max_c);
+        (idle_c, max_c)
+    }
+
+    pub fn effective_poll_idle_bounds_ms(&self) -> (u64, u64) {
+        let min_ms = self.poll_idle_min_interval_ms.max(5);
+        let max_ms = self.poll_idle_max_interval_ms.max(min_ms);
+        (min_ms, max_ms)
+    }
+
+    pub fn effective_poll_error_bounds_ms(&self) -> (u64, u64) {
+        let min_ms = self.poll_error_backoff_min_ms.max(10);
+        let max_ms = self.poll_error_backoff_max_ms.max(min_ms);
+        (min_ms, max_ms)
+    }
+
+    pub fn effective_uplink_rto_bounds_ms(&self) -> (u64, u64, u64, u64) {
+        let min_rto = self.uplink_arq_rto_min_ms.max(50);
+        let max_rto = self.uplink_arq_rto_max_ms.max(min_rto);
+        let init_rto = self.uplink_arq_rto_initial_ms.clamp(min_rto, max_rto);
+        let min_fast = self.uplink_nack_fast_delay_ms.clamp(20, max_rto);
+        (init_rto, min_rto, max_rto, min_fast)
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct RoutingConfig {
     /// Опциональный URL для скачивания скомпилированного кэша правил rules.abc
@@ -1376,6 +1571,9 @@ pub struct CoreConfig {
 
     #[serde(default)]
     pub imap: ImapConfig,
+
+    #[serde(default)]
+    pub doh: DohConfig,
 }
 
 impl CoreConfig {
@@ -2067,5 +2265,79 @@ dsn = "vnc://10.0.0.4:5900"
             Some((2, 6))
         );
     }
+
+    #[test]
+    fn doh_config_defaults_and_overrides() {
+        use super::CoreConfig;
+        use std::time::Duration;
+
+        let default_cfg: CoreConfig = toml::from_str(
+            r#"
+            [[servers]]
+            name = "DNS Tunnel"
+            dsn = "dns://t1.anet-project.org?resolver=dns://77.88.8.7:53"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            default_cfg.doh.effective_poll_concurrency(),
+            (
+                anet_common::consts::DOH_DEFAULT_POLL_IDLE_CONCURRENCY,
+                anet_common::consts::DOH_DEFAULT_POLL_MAX_CONCURRENCY
+            )
+        );
+        assert_eq!(
+            default_cfg.doh.effective_poll_idle_bounds_ms(),
+            (
+                anet_common::consts::DOH_DEFAULT_POLL_IDLE_MIN_INTERVAL_MS,
+                anet_common::consts::DOH_DEFAULT_POLL_IDLE_MAX_INTERVAL_MS
+            )
+        );
+        assert_eq!(
+            default_cfg.doh.effective_uplink_rto_bounds_ms(),
+            (
+                anet_common::consts::DOH_DEFAULT_UPLINK_ARQ_RTO_INITIAL_MS,
+                anet_common::consts::DOH_DEFAULT_UPLINK_ARQ_RTO_MIN_MS,
+                anet_common::consts::DOH_DEFAULT_UPLINK_ARQ_RTO_MAX_MS,
+                anet_common::consts::DOH_DEFAULT_UPLINK_NACK_FAST_DELAY_MS
+            )
+        );
+        assert!(default_cfg.doh.return_udp_socket_on_timeout);
+
+        let custom_cfg: CoreConfig = toml::from_str(
+            r#"
+            [doh]
+            tcp_max_mss = 240
+            poll_max_concurrency = 8
+            poll_idle_concurrency = 2
+            poll_idle_min_interval_ms = 25
+            poll_idle_max_interval_ms = 400
+            poll_active_window_ms = 2000
+            uplink_arq_rto_initial_ms = 600
+            uplink_arq_rto_min_ms = 500
+            uplink_arq_rto_max_ms = 3000
+            uplink_nack_fast_delay_ms = 180
+            return_udp_socket_on_timeout = false
+
+            [[servers]]
+            name = "DNS Tunnel"
+            dsn = "dns://t1.anet-project.org?resolver=dns://77.88.8.7:53"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(custom_cfg.doh.tcp_max_mss, 240);
+        assert_eq!(custom_cfg.doh.effective_poll_concurrency(), (2, 8));
+        assert_eq!(custom_cfg.doh.effective_poll_idle_bounds_ms(), (25, 400));
+        assert_eq!(
+            custom_cfg.doh.effective_uplink_rto_bounds_ms(),
+            (600, 500, 3000, 180)
+        );
+        assert!(!custom_cfg.doh.return_udp_socket_on_timeout);
+        assert_eq!(
+            custom_cfg.doh.effective_reorder_gap_timeout(),
+            Duration::from_millis(anet_common::consts::DOH_DEFAULT_REORDER_GAP_TIMEOUT_MS)
+        );
+    }
 }
+
 

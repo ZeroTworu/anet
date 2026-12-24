@@ -100,9 +100,46 @@ wrtc_fallback_jvb_port = 10002         # Fallback UDP порт JVB
 # Авторитетная доменная зона, делегированная на данный сервер через NS-запись
 domain = "t1.anet-vpn.com"
 
-# Максимальное время микро-удержания входящего poll-запроса (в миллисекундах).
-# Рекомендуется 20..35 мс, чтобы рекурсивные резолверы не делали UDP-ретраев и не пессимизировали зону.
-poll_hold_timeout_ms = 25
+# Максимальное время удержания входящего idle poll-запроса (мкс/мс) до ответа, если данные не пришли.
+# Безопасный потолок задаётся `poll_hold_max_ms`, чтобы рекурсивные резолверы не делали UDP-ретраев.
+poll_hold_timeout_ms = 150
+poll_hold_max_ms = 250
+
+# Таймаут захвата rx_state мьютекса на обработку входящего DNS-запроса (мс)
+rx_lock_timeout_ms = 200
+
+# Ограничение TCP MSS и лимиты фрагментации/батчинга downlink-ответов (байт)
+tcp_max_mss = 260
+max_single_downlink_pkt = 310
+max_negotiated_downlink_raw = 1150
+downlink_frag_data_len = 260
+downlink_max_frag_data_len = 900
+downlink_batch_max_packets = 12
+
+# CoDel / лимиты приоритетной и bulk-очередей downlink
+codel_max_sojourn_ms = 15000
+max_bulk_queue_len = 1024
+max_prio_queue_len = 256
+
+# Адаптивный Downlink ARQ/SACK (Jacobson/Karels EWMA SRTT/RTTVAR, мс)
+downlink_arq_rto_initial_ms = 500
+downlink_arq_rto_min_ms = 450
+downlink_arq_rto_max_ms = 2500
+downlink_sack_fast_rto_min_ms = 140
+downlink_max_inflight = 512
+downlink_max_retries = 7
+
+# Кэш недавних DNS-запросов (дедупликация UDP-ретраев резолверов) и TTL очередей сборки
+recent_dns_cache_ttl_secs = 8
+recent_dns_cache_max = 512
+uplink_reassembly_ttl_secs = 10
+handshake_reassembly_ttl_secs = 15
+uplink_gap_skip_timeout_ms = 2600
+handshake_cache_ttl_secs = 30
+gc_interval_secs = 10
+zone_ttl_secs = 60
+hs_dup_wait_polls = 40
+hs_dup_wait_step_ms = 10
 
 [ahttp]
 # Пути, соответствующие путям в client.toml

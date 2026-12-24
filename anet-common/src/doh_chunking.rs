@@ -192,8 +192,6 @@ struct PartialPacket {
     created_at: Instant,
 }
 
-const UPLINK_GAP_SKIP_TIMEOUT: Duration = Duration::from_millis(2600);
-
 /// Reassembly queue for multi-chunk DNS packets with selective repeat tracking and deduplication.
 pub struct DohReassemblyQueue {
     packets: HashMap<(u32, u32), PartialPacket>,
@@ -202,10 +200,18 @@ pub struct DohReassemblyQueue {
     highest_contiguous: HashMap<u32, u32>,
     highest_seen: HashMap<u32, u32>,
     timeout: Duration,
+    gap_skip_timeout: Duration,
 }
 
 impl DohReassemblyQueue {
     pub fn new(timeout: Duration) -> Self {
+        Self::with_gap_timeout(
+            timeout,
+            Duration::from_millis(crate::consts::DOH_DEFAULT_UPLINK_GAP_SKIP_TIMEOUT_MS),
+        )
+    }
+
+    pub fn with_gap_timeout(timeout: Duration, gap_skip_timeout: Duration) -> Self {
         Self {
             packets: HashMap::new(),
             completed: HashMap::new(),
@@ -213,6 +219,7 @@ impl DohReassemblyQueue {
             highest_contiguous: HashMap::new(),
             highest_seen: HashMap::new(),
             timeout,
+            gap_skip_timeout: gap_skip_timeout.max(Duration::from_millis(100)),
         }
     }
 
@@ -234,10 +241,10 @@ impl DohReassemblyQueue {
             if next > high_seen {
                 break;
             }
-            // Wait up to UPLINK_GAP_SKIP_TIMEOUT (2600ms) for client NACK/RTO retransmission
+            // Wait up to `gap_skip_timeout` for client NACK/RTO retransmission
             // before ever skipping a missing or partially received sequence number.
             if let Some(partial) = self.packets.get(&(session_id, next)) {
-                if now.duration_since(partial.created_at) < UPLINK_GAP_SKIP_TIMEOUT {
+                if now.duration_since(partial.created_at) < self.gap_skip_timeout {
                     break;
                 }
             } else {
@@ -245,11 +252,11 @@ impl DohReassemblyQueue {
                     .gap_seen_at
                     .entry((session_id, next))
                     .or_insert(now);
-                if now.duration_since(first_gap_ts) < UPLINK_GAP_SKIP_TIMEOUT {
+                if now.duration_since(first_gap_ts) < self.gap_skip_timeout {
                     break;
                 }
             }
-            // Gap has timed out (> 2600ms) while higher sequences were received: advance past dead gap
+            // Gap has timed out while higher sequences were received: advance past dead gap
             self.gap_seen_at.remove(&(session_id, next));
             self.packets.remove(&(session_id, next));
             *cur = next;

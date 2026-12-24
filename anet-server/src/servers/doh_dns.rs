@@ -1,6 +1,6 @@
 use crate::auth_handler::ServerAuthHandler;
 use crate::client_registry::{ClientRegistry, ClientTransportInfo};
-use crate::config::Config;
+use crate::config::{Config, DohServerConfig};
 use anet_common::astp_lite::AstpLiteCipher;
 use anet_common::base32;
 use anet_common::consts::CHANNEL_BUFFER_SIZE;
@@ -17,25 +17,11 @@ use log::{debug, info, warn};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::net::SocketAddr;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, Mutex};
-
-const DOH_TCP_MAX_MSS: u16 = 260;
-const MAX_SINGLE_DOWNLINK_PKT: usize = 310;
-const MAX_NEGOTIATED_DOWNLINK_RAW: usize = 1150;
-const DOWNLINK_FRAG_DATA_LEN: usize = 260;
-const CODEL_MAX_SOJOURN: Duration = Duration::from_secs(15);
-const MAX_BULK_QUEUE_LEN: usize = 1024;
-const MAX_PRIO_QUEUE_LEN: usize = 256;
-const DOWNLINK_ARQ_RTO: Duration = Duration::from_millis(300);
-const DOWNLINK_SACK_FAST_RTO: Duration = Duration::from_millis(85);
-const DOWNLINK_MAX_INFLIGHT: usize = 512;
-const DOWNLINK_MAX_RETRIES: u8 = 7;
-const RECENT_DNS_CACHE_TTL: Duration = Duration::from_secs(8);
-const RECENT_DNS_CACHE_MAX: usize = 512;
+use tokio::sync::{mpsc, Mutex, Notify};
 
 #[derive(Clone)]
 struct InflightDownlinkFrame {
@@ -45,7 +31,6 @@ struct InflightDownlinkFrame {
 }
 
 struct DohRxState {
-    rx_router: mpsc::Receiver<Bytes>,
     pending_frags: VecDeque<Bytes>,
     prio_queue: VecDeque<(Bytes, Instant)>,
     bulk_queue: VecDeque<(Bytes, Instant)>,
@@ -56,41 +41,123 @@ struct DohRxState {
     inflight_dl: BTreeMap<u32, InflightDownlinkFrame>,
     recent_queries: HashMap<u64, (Instant, Option<Vec<u8>>)>,
     recent_order: VecDeque<u64>,
+    dl_srtt_ms: f64,
+    dl_rttvar_ms: f64,
+    dl_has_rtt: bool,
+    dl_min_rto_ms: u64,
+    dl_max_rto_ms: u64,
+    dl_min_fast_ms: u64,
+    current_dl_rto: Duration,
+    current_dl_fast_rto: Duration,
 }
 
 impl DohRxState {
+    fn new(doh_cfg: &DohServerConfig) -> Self {
+        let (init_rto_ms, min_rto_ms, max_rto_ms, min_fast_ms) =
+            doh_cfg.effective_downlink_rto_bounds_ms();
+        let init_fast_ms = ((init_rto_ms as f64) * 0.35)
+            .round()
+            .clamp(min_fast_ms as f64, (init_rto_ms / 2).max(min_fast_ms) as f64)
+            as u64;
+        Self {
+            pending_frags: VecDeque::new(),
+            prio_queue: VecDeque::new(),
+            bulk_queue: VecDeque::new(),
+            next_frag_id: 1,
+            next_dl_seq: 1,
+            highest_cum_ack: 0,
+            highest_sacked_seq: 0,
+            inflight_dl: BTreeMap::new(),
+            recent_queries: HashMap::new(),
+            recent_order: VecDeque::new(),
+            dl_srtt_ms: init_rto_ms as f64,
+            dl_rttvar_ms: (init_rto_ms as f64) * 0.5,
+            dl_has_rtt: false,
+            dl_min_rto_ms: min_rto_ms,
+            dl_max_rto_ms: max_rto_ms,
+            dl_min_fast_ms: min_fast_ms,
+            current_dl_rto: Duration::from_millis(init_rto_ms),
+            current_dl_fast_rto: Duration::from_millis(init_fast_ms),
+        }
+    }
+
+    fn observe_dl_rtt_sample(&mut self, sample_ms: f64) {
+        let sample = sample_ms.clamp(10.0, self.dl_max_rto_ms as f64);
+        if !self.dl_has_rtt {
+            self.dl_srtt_ms = sample;
+            self.dl_rttvar_ms = sample * 0.5;
+            self.dl_has_rtt = true;
+        } else {
+            let err = (sample - self.dl_srtt_ms).abs();
+            self.dl_rttvar_ms = 0.75 * self.dl_rttvar_ms + 0.25 * err;
+            self.dl_srtt_ms = 0.875 * self.dl_srtt_ms + 0.125 * sample;
+        }
+        let rto_ms = (self.dl_srtt_ms + 4.0 * self.dl_rttvar_ms.max(25.0))
+            .round()
+            .clamp(self.dl_min_rto_ms as f64, self.dl_max_rto_ms as f64)
+            as u64;
+        self.current_dl_rto = Duration::from_millis(rto_ms);
+        let fast_ms = (self.dl_srtt_ms * 0.5 + 30.0)
+            .round()
+            .clamp(
+                self.dl_min_fast_ms as f64,
+                (rto_ms / 2).max(self.dl_min_fast_ms) as f64,
+            ) as u64;
+        self.current_dl_fast_rto = Duration::from_millis(fast_ms);
+    }
+
     fn process_downlink_ack(&mut self, ack_seq: u32, sack_bitmap: u16) {
+        let now = Instant::now();
         if ack_seq > self.highest_cum_ack {
             self.highest_cum_ack = ack_seq;
         }
         let cum = self.highest_cum_ack;
+        let mut rtt_samples = Vec::new();
         if cum > 0 {
+            for (&seq, frame) in self.inflight_dl.iter() {
+                if seq <= cum && frame.retries == 0 {
+                    rtt_samples.push(now.duration_since(frame.sent_at).as_millis() as f64);
+                }
+            }
             self.inflight_dl.retain(|&seq, _| seq > cum);
         }
         for bit in 0..16u32 {
             if (sack_bitmap & (1u16 << bit)) != 0 {
                 let sacked_seq = ack_seq.wrapping_add(1 + bit);
-                self.inflight_dl.remove(&sacked_seq);
+                if let Some(frame) = self.inflight_dl.remove(&sacked_seq) {
+                    if frame.retries == 0 {
+                        rtt_samples.push(now.duration_since(frame.sent_at).as_millis() as f64);
+                    }
+                }
                 if sacked_seq > self.highest_sacked_seq {
                     self.highest_sacked_seq = sacked_seq;
                 }
             }
         }
+        for sample in rtt_samples {
+            self.observe_dl_rtt_sample(sample);
+        }
     }
 
-    fn check_recent_query(&mut self, qname_hash: u64) -> Option<Option<Vec<u8>>> {
+    fn check_recent_query(&mut self, qname_hash: u64, ttl: Duration) -> Option<Option<Vec<u8>>> {
         let now = Instant::now();
         if let Some((ts, cached)) = self.recent_queries.get(&qname_hash) {
-            if now.duration_since(*ts) <= RECENT_DNS_CACHE_TTL {
+            if now.duration_since(*ts) <= ttl {
                 return Some(cached.clone());
             }
         }
         None
     }
 
-    fn record_recent_query(&mut self, qname_hash: u64, resp_raw: Option<Vec<u8>>) {
+    fn record_recent_query(
+        &mut self,
+        qname_hash: u64,
+        resp_raw: Option<Vec<u8>>,
+        cache_max: usize,
+    ) {
         let now = Instant::now();
-        while self.recent_order.len() >= RECENT_DNS_CACHE_MAX {
+        let cap = cache_max.max(32);
+        while self.recent_order.len() >= cap {
             if let Some(old_key) = self.recent_order.pop_front() {
                 self.recent_queries.remove(&old_key);
             }
@@ -109,33 +176,63 @@ fn hash_qname(qname: &str) -> u64 {
 struct DohClientSession {
     rx_state: Mutex<DohRxState>,
     cipher: Arc<AstpLiteCipher>,
-    waiting_polls: std::sync::atomic::AtomicUsize,
+    waiting_polls: AtomicUsize,
+    data_notify: Arc<Notify>,
+}
+
+struct WaitingPollGuard<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl<'a> Drop for WaitingPollGuard<'a> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 fn create_doh_session(
     registry: &ClientRegistry,
     client_info: &ClientTransportInfo,
+    doh_cfg: &DohServerConfig,
 ) -> Arc<DohClientSession> {
-    let (tx_router, rx_router) = mpsc::channel::<Bytes>(CHANNEL_BUFFER_SIZE);
+    let (tx_router, mut rx_router) = mpsc::channel::<Bytes>(CHANNEL_BUFFER_SIZE);
     registry.finalize_client(&client_info.assigned_ip, tx_router);
     let cipher = Arc::new(AstpLiteCipher::new(client_info.cipher.raw_key()));
-    Arc::new(DohClientSession {
-        rx_state: Mutex::new(DohRxState {
-            rx_router,
-            pending_frags: VecDeque::new(),
-            prio_queue: VecDeque::new(),
-            bulk_queue: VecDeque::new(),
-            next_frag_id: 1,
-            next_dl_seq: 1,
-            highest_cum_ack: 0,
-            highest_sacked_seq: 0,
-            inflight_dl: BTreeMap::new(),
-            recent_queries: HashMap::new(),
-            recent_order: VecDeque::new(),
-        }),
+    let session = Arc::new(DohClientSession {
+        rx_state: Mutex::new(DohRxState::new(doh_cfg)),
         cipher,
-        waiting_polls: std::sync::atomic::AtomicUsize::new(0),
-    })
+        waiting_polls: AtomicUsize::new(0),
+        data_notify: Arc::new(Notify::new()),
+    });
+
+    let weak_sess = Arc::downgrade(&session);
+    let feeder_cfg = doh_cfg.clone();
+    tokio::spawn(async move {
+        while let Some(first_pkt) = rx_router.recv().await {
+            let Some(sess) = weak_sess.upgrade() else {
+                break;
+            };
+            {
+                let mut state = sess.rx_state.lock().await;
+                let now = Instant::now();
+                enqueue_classified_packet(&mut state, first_pkt, now, &feeder_cfg);
+                let mut drained = 1usize;
+                while drained < 64 {
+                    match rx_router.try_recv() {
+                        Ok(pkt) => {
+                            enqueue_classified_packet(&mut state, pkt, now, &feeder_cfg);
+                            drained += 1;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                prune_expired_bulk(&mut state, now, feeder_cfg.effective_codel_max_sojourn());
+            }
+            sess.data_notify.notify_waiters();
+        }
+    });
+
+    session
 }
 
 /// Returns true if the IP packet is latency-sensitive (ICMP ping/probe, DNS port 53, or small TCP SYN/ACK/control).
@@ -297,38 +394,9 @@ fn clamp_tcp_mss(pkt: &mut [u8], max_mss: u16) {
     pkt[tcp_start + 17] = csum_bytes[1];
 }
 
-fn enqueue_classified_packet(state: &mut DohRxState, raw_pkt: Bytes, now: Instant) {
-    let mut vec = raw_pkt.to_vec();
-    clamp_tcp_mss(&mut vec, DOH_TCP_MAX_MSS);
-    let pkt = Bytes::from(vec);
-
-    if is_priority_packet(&pkt) {
-        if state.prio_queue.len() >= MAX_PRIO_QUEUE_LEN {
-            state.prio_queue.pop_front();
-        }
-        state.prio_queue.push_back((pkt, now));
-    } else {
-        while let Some((_, ts)) = state.bulk_queue.front() {
-            if now.duration_since(*ts) > CODEL_MAX_SOJOURN {
-                state.bulk_queue.pop_front();
-            } else {
-                break;
-            }
-        }
-        if state.bulk_queue.len() >= MAX_BULK_QUEUE_LEN {
-            state.bulk_queue.pop_front();
-        }
-        state.bulk_queue.push_back((pkt, now));
-    }
-}
-
-fn drain_channel_into_queues(state: &mut DohRxState) {
-    let now = Instant::now();
-    while let Ok(pkt) = state.rx_router.try_recv() {
-        enqueue_classified_packet(state, pkt, now);
-    }
+fn prune_expired_bulk(state: &mut DohRxState, now: Instant, codel_max: Duration) {
     while let Some((_, ts)) = state.bulk_queue.front() {
-        if now.duration_since(*ts) > CODEL_MAX_SOJOURN {
+        if now.duration_since(*ts) > codel_max {
             state.bulk_queue.pop_front();
         } else {
             break;
@@ -336,19 +404,47 @@ fn drain_channel_into_queues(state: &mut DohRxState) {
     }
 }
 
-fn pop_next_packet(state: &mut DohRxState) -> Option<(Bytes, bool)> {
+fn enqueue_classified_packet(
+    state: &mut DohRxState,
+    raw_pkt: Bytes,
+    now: Instant,
+    doh_cfg: &DohServerConfig,
+) {
+    let mut vec = raw_pkt.to_vec();
+    clamp_tcp_mss(&mut vec, doh_cfg.tcp_max_mss.max(64));
+    let pkt = Bytes::from(vec);
+    let max_prio = doh_cfg.max_prio_queue_len.max(16);
+    let max_bulk = doh_cfg.max_bulk_queue_len.max(32);
+    let codel_max = doh_cfg.effective_codel_max_sojourn();
+
+    if is_priority_packet(&pkt) {
+        if state.prio_queue.len() >= max_prio {
+            state.prio_queue.pop_front();
+        }
+        state.prio_queue.push_back((pkt, now));
+    } else {
+        prune_expired_bulk(state, now, codel_max);
+        if state.bulk_queue.len() >= max_bulk {
+            state.bulk_queue.pop_front();
+        }
+        state.bulk_queue.push_back((pkt, now));
+    }
+}
+
+fn pop_next_packet(state: &mut DohRxState, codel_max: Duration) -> Option<(Bytes, bool)> {
     let now = Instant::now();
     if let Some((pkt, _)) = state.prio_queue.pop_front() {
         return Some((pkt, true));
     }
     while let Some((pkt, ts)) = state.bulk_queue.pop_front() {
-        if now.duration_since(ts) <= CODEL_MAX_SOJOURN {
+        if now.duration_since(ts) <= codel_max {
             return Some((pkt, false));
         }
     }
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn pop_downlink_payload(
     session: &DohClientSession,
     _client_info: &ClientTransportInfo,
@@ -357,8 +453,9 @@ async fn pop_downlink_payload(
     wait_timeout: Duration,
     qname_hash: Option<u64>,
     dl_ack: Option<(u32, u16)>,
+    doh_cfg: &DohServerConfig,
 ) -> Option<Vec<u8>> {
-    let lock_deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+    let lock_deadline = tokio::time::Instant::now() + doh_cfg.effective_rx_lock_timeout();
     let mut state = tokio::time::timeout_at(lock_deadline, session.rx_state.lock())
         .await
         .ok()?;
@@ -367,8 +464,10 @@ async fn pop_downlink_payload(
         state.process_downlink_ack(ack_seq, sack_bitmap);
     }
 
+    let recent_ttl = doh_cfg.effective_recent_dns_cache_ttl();
+    let recent_cap = doh_cfg.recent_dns_cache_max;
     if let Some(qhash) = qname_hash {
-        if let Some(cached_opt) = state.check_recent_query(qhash) {
+        if let Some(cached_opt) = state.check_recent_query(qhash, recent_ttl) {
             if let Some(cached) = cached_opt {
                 if cached.len() <= 4 + max_raw_bytes {
                     return Some(cached);
@@ -379,24 +478,31 @@ async fn pop_downlink_payload(
         }
     }
 
-    drain_channel_into_queues(&mut state);
+    let codel_max = doh_cfg.effective_codel_max_sojourn();
+    prune_expired_bulk(&mut state, Instant::now(), codel_max);
 
     let max_wire_frame_len = 4 + max_raw_bytes;
 
-    // 0. Check DownlinkArqWindow for frames needing fast SACK retransmission or RTO retransmission
+    // 0. Check DownlinkArqWindow for frames needing fast SACK retransmission or adaptive RTO retransmission
     {
         let now = Instant::now();
         let highest_sacked = state.highest_sacked_seq;
+        let base_rto = state.current_dl_rto;
+        let max_rto = Duration::from_millis(state.dl_max_rto_ms);
+        let fast_rto = state.current_dl_fast_rto;
+        let max_retries = doh_cfg.downlink_max_retries.max(1);
         let mut expired_keys = Vec::new();
         let mut retransmit_raw = None;
 
         for (&seq, frame) in state.inflight_dl.iter_mut() {
             let elapsed = now.duration_since(frame.sent_at);
-            let fast_nack = seq < highest_sacked && elapsed >= DOWNLINK_SACK_FAST_RTO;
-            let rto_expired = elapsed >= DOWNLINK_ARQ_RTO;
+            let fast_nack = seq < highest_sacked && elapsed >= fast_rto;
+            let shift = frame.retries.min(2) as u32;
+            let eff_rto = base_rto.saturating_mul(1u32 << shift).min(max_rto);
+            let rto_expired = elapsed >= eff_rto;
 
             if fast_nack || rto_expired {
-                if frame.retries >= DOWNLINK_MAX_RETRIES {
+                if frame.retries >= max_retries {
                     expired_keys.push(seq);
                 } else if frame.raw_frame.len() <= max_wire_frame_len {
                     frame.sent_at = now;
@@ -413,7 +519,7 @@ async fn pop_downlink_payload(
 
         if let Some(raw_frame) = retransmit_raw {
             if let Some(qhash) = qname_hash {
-                state.record_recent_query(qhash, Some(raw_frame.clone()));
+                state.record_recent_query(qhash, Some(raw_frame.clone()), recent_cap);
             }
             return Some(raw_frame);
         }
@@ -424,23 +530,33 @@ async fn pop_downlink_payload(
         && state.bulk_queue.is_empty()
         && !wait_timeout.is_zero()
     {
-        // Only allow 1 poll query at a time to hold the lock waiting on rx_router.recv()
-        // so 6 concurrent poll workers never serialize into a 150ms lock queue.
+        // Only allow 1 idle poll query at a time to sleep on data_notify; mutex is dropped
+        // before awaiting so other polls carrying ACKs or new uplink data never contend on rx_state.
         let prev_waiting = session.waiting_polls.fetch_add(1, Ordering::AcqRel);
+        let _wait_guard = WaitingPollGuard {
+            counter: &session.waiting_polls,
+        };
         if prev_waiting == 0 {
-            let wait_deadline = tokio::time::Instant::now() + wait_timeout;
-            if let Ok(Some(pkt)) =
-                tokio::time::timeout_at(wait_deadline, state.rx_router.recv()).await
-            {
-                enqueue_classified_packet(&mut state, pkt, Instant::now());
-                drain_channel_into_queues(&mut state);
+            let notified = session.data_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            drop(state);
+
+            tokio::select! {
+                _ = &mut notified => {},
+                _ = tokio::time::sleep(wait_timeout) => {},
             }
+
+            let relock_deadline = tokio::time::Instant::now() + doh_cfg.effective_rx_lock_timeout();
+            state = tokio::time::timeout_at(relock_deadline, session.rx_state.lock())
+                .await
+                .ok()?;
         }
-        session.waiting_polls.fetch_sub(1, Ordering::Release);
     }
 
     // Evict oldest inflight frame if window is full so new traffic never deadlocks
-    while state.inflight_dl.len() >= DOWNLINK_MAX_INFLIGHT {
+    let max_inflight = doh_cfg.downlink_max_inflight.max(16);
+    while state.inflight_dl.len() >= max_inflight {
         if let Some(&oldest_seq) = state.inflight_dl.keys().next() {
             state.inflight_dl.remove(&oldest_seq);
         } else {
@@ -449,6 +565,11 @@ async fn pop_downlink_payload(
     }
 
     let mut packet_buf: Vec<u8> = Vec::new();
+    let max_single_pkt = doh_cfg.max_single_downlink_pkt.max(128);
+    let frag_cap = max_raw_bytes.saturating_sub(5).max(64);
+    let frag_min = doh_cfg.downlink_frag_data_len.clamp(64, frag_cap);
+    let frag_max = doh_cfg.downlink_max_frag_data_len.max(frag_min);
+    let batch_max = doh_cfg.downlink_batch_max_packets.max(1);
 
     // 1. If there is a pending fragment of a large packet, send it if it fits within max_raw_bytes
     if let Some(front_frag) = state.pending_frags.front() {
@@ -457,8 +578,8 @@ async fn pop_downlink_payload(
         } else {
             return None;
         }
-    } else if let Some((first_pkt, first_is_prio)) = pop_next_packet(&mut state) {
-        if max_raw_bytes < MAX_SINGLE_DOWNLINK_PKT && first_pkt.len() > max_raw_bytes {
+    } else if let Some((first_pkt, first_is_prio)) = pop_next_packet(&mut state, codel_max) {
+        if max_raw_bytes < max_single_pkt && first_pkt.len() > max_raw_bytes {
             if first_is_prio {
                 state.prio_queue.push_front((first_pkt, Instant::now()));
             } else {
@@ -472,7 +593,7 @@ async fn pop_downlink_payload(
             // [0x01, pkt_id_be16, frag_idx: u8, total_frags: u8, data...]
             let frag_data_len = max_raw_bytes
                 .saturating_sub(5)
-                .clamp(DOWNLINK_FRAG_DATA_LEN, 900);
+                .clamp(frag_min, frag_max);
             let pkt_id = state.next_frag_id;
             state.next_frag_id = state.next_frag_id.wrapping_add(1);
             let total_frags = ((first_pkt.len() + frag_data_len - 1) / frag_data_len).min(16);
@@ -493,12 +614,12 @@ async fn pop_downlink_payload(
             }
         } else {
             // Packet fits inside `max_raw_bytes`: try batching additional packets that fit strictly within `max_raw_bytes`
-            let mut packets: Vec<Bytes> = Vec::with_capacity(12);
+            let mut packets: Vec<Bytes> = Vec::with_capacity(batch_max);
             let mut total_raw = first_pkt.len();
             packets.push(first_pkt);
 
-            while packets.len() < 12 {
-                let Some((next_pkt, next_is_prio)) = pop_next_packet(&mut state) else {
+            while packets.len() < batch_max {
+                let Some((next_pkt, next_is_prio)) = pop_next_packet(&mut state, codel_max) else {
                     break;
                 };
                 let needed = if packets.len() == 1 {
@@ -536,7 +657,7 @@ async fn pop_downlink_payload(
 
     if packet_buf.is_empty() {
         if let Some(qhash) = qname_hash {
-            state.record_recent_query(qhash, None);
+            state.record_recent_query(qhash, None, recent_cap);
         }
         return None;
     }
@@ -548,7 +669,7 @@ async fn pop_downlink_payload(
         .cipher
         .apply_keystream(seq, session_id, &mut packet_buf);
 
-    drain_channel_into_queues(&mut state);
+    prune_expired_bulk(&mut state, Instant::now(), codel_max);
     let more_data_pending = !state.pending_frags.is_empty()
         || !state.prio_queue.is_empty()
         || !state.bulk_queue.is_empty();
@@ -571,7 +692,7 @@ async fn pop_downlink_payload(
         },
     );
     if let Some(qhash) = qname_hash {
-        state.record_recent_query(qhash, Some(downlink_bytes.clone()));
+        state.record_recent_query(qhash, Some(downlink_bytes.clone()), recent_cap);
     }
 
     Some(downlink_bytes)
@@ -588,16 +709,18 @@ fn encode_downlink_txt(raw_frame: &[u8], want_raw: bool) -> Vec<u8> {
     }
 }
 
-fn parse_poll_capabilities(cap_hex: Option<&str>) -> (bool, usize) {
+fn parse_poll_capabilities(cap_hex: Option<&str>, doh_cfg: &DohServerConfig) -> (bool, usize) {
+    let default_dl = doh_cfg.max_single_downlink_pkt.max(128);
+    let max_neg = doh_cfg.max_negotiated_downlink_raw.max(default_dl);
     let Some(token) = cap_hex else {
-        return (false, MAX_SINGLE_DOWNLINK_PKT);
+        return (false, default_dl);
     };
     if token.len() != 6 {
-        return (false, MAX_SINGLE_DOWNLINK_PKT);
+        return (false, default_dl);
     }
     let flags = u8::from_str_radix(&token[0..2], 16).unwrap_or(0);
-    let max_dl = usize::from_str_radix(&token[2..6], 16).unwrap_or(MAX_SINGLE_DOWNLINK_PKT);
-    ((flags & 0x01) != 0, max_dl.clamp(128, MAX_NEGOTIATED_DOWNLINK_RAW))
+    let max_dl = usize::from_str_radix(&token[2..6], 16).unwrap_or(default_dl);
+    ((flags & 0x01) != 0, max_dl.clamp(128, max_neg))
 }
 
 /// Определяет основной внешний IPv4-адрес сервера через таблицу маршрутизации ядра (без отправки пакетов).
@@ -624,16 +747,19 @@ pub async fn run_doh_dns_server(
     } else {
         raw_bind.to_string()
     };
-    let domain_zone = config
-        .doh_transport
+    let doh_cfg = Arc::new(config.doh_transport.clone());
+    let domain_zone = doh_cfg
         .domain
         .trim_matches('.')
         .to_ascii_lowercase();
-    let poll_hold_timeout_ms = config.doh_transport.poll_hold_timeout_ms;
+    let effective_hold = doh_cfg.effective_poll_hold_timeout();
 
     info!(
-        "[DoH-DNS] Initializing authoritative UDP DNS server on {} for zone '*.{}' (Hold: {}ms)",
-        bind_to, domain_zone, poll_hold_timeout_ms
+        "[DoH-DNS] Initializing authoritative UDP DNS server on {} for zone '*.{}' (Hold: {}ms, effective: {}ms)",
+        bind_to,
+        domain_zone,
+        doh_cfg.poll_hold_timeout_ms,
+        effective_hold.as_millis()
     );
 
     let socket = match UdpSocket::bind(&bind_to).await {
@@ -678,28 +804,38 @@ pub async fn run_doh_dns_server(
     };
 
     let active_sessions: Arc<DashMap<u32, Arc<DohClientSession>>> = Arc::new(DashMap::new());
-    let reassembler: Arc<Mutex<DohReassemblyQueue>> =
-        Arc::new(Mutex::new(DohReassemblyQueue::new(Duration::from_secs(10))));
-    let handshake_reassembler: Arc<Mutex<DohReassemblyQueue>> =
-        Arc::new(Mutex::new(DohReassemblyQueue::new(Duration::from_secs(15))));
+    let reassembler: Arc<Mutex<DohReassemblyQueue>> = Arc::new(Mutex::new(
+        DohReassemblyQueue::with_gap_timeout(
+            doh_cfg.effective_uplink_reassembly_ttl(),
+            doh_cfg.effective_uplink_gap_skip_timeout(),
+        ),
+    ));
+    let handshake_reassembler: Arc<Mutex<DohReassemblyQueue>> = Arc::new(Mutex::new(
+        DohReassemblyQueue::new(doh_cfg.effective_handshake_reassembly_ttl()),
+    ));
     let temp_handshake_responses: Arc<DashMap<u32, (String, Instant)>> = Arc::new(DashMap::new());
     let phase_handshake_responses: Arc<DashMap<(u32, u32), (String, Instant)>> =
         Arc::new(DashMap::new());
 
-    // Background garbage collector for incomplete packets and handshake state
+    // Background garbage collector for incomplete packets, handshake state, and expired sessions
     {
         let reassembler = reassembler.clone();
         let handshake_reassembler = handshake_reassembler.clone();
         let temp_responses = temp_handshake_responses.clone();
         let phase_responses = phase_handshake_responses.clone();
+        let active_sessions_gc = active_sessions.clone();
+        let gc_registry = registry.clone();
+        let gc_interval = doh_cfg.effective_gc_interval();
+        let hs_cache_ttl = doh_cfg.effective_handshake_cache_ttl();
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_secs(10)).await;
+                tokio::time::sleep(gc_interval).await;
                 reassembler.lock().await.cleanup();
                 handshake_reassembler.lock().await.cleanup();
-                temp_responses.retain(|_, (_, created)| created.elapsed() < Duration::from_secs(30));
-                phase_responses
-                    .retain(|_, (_, created)| created.elapsed() < Duration::from_secs(30));
+                temp_responses.retain(|_, (_, created)| created.elapsed() < hs_cache_ttl);
+                phase_responses.retain(|_, (_, created)| created.elapsed() < hs_cache_ttl);
+                active_sessions_gc
+                    .retain(|sid, _| gc_registry.get_by_prefix(&sid.to_be_bytes()).is_some());
             }
         });
     }
@@ -717,7 +853,7 @@ pub async fn run_doh_dns_server(
 
         let raw_query = buf[..len].to_vec();
         let socket = socket.clone();
-        let config = config.clone();
+        let doh_cfg = doh_cfg.clone();
         let registry = registry.clone();
         let tun_tx = tun_tx.clone();
         let auth_handler = auth_handler.clone();
@@ -734,8 +870,7 @@ pub async fn run_doh_dns_server(
                 remote_addr,
                 socket,
                 domain_zone,
-                poll_hold_timeout_ms,
-                config,
+                doh_cfg,
                 registry,
                 tun_tx,
                 auth_handler,
@@ -753,13 +888,13 @@ pub async fn run_doh_dns_server(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_dns_datagram(
     raw_query: Vec<u8>,
     remote_addr: SocketAddr,
     socket: Arc<UdpSocket>,
     domain_zone: String,
-    poll_hold_timeout_ms: u64,
-    _config: Arc<Config>,
+    doh_cfg: Arc<DohServerConfig>,
     registry: Arc<ClientRegistry>,
     tun_tx: mpsc::Sender<Bytes>,
     auth_handler: ServerAuthHandler,
@@ -789,7 +924,8 @@ async fn handle_dns_datagram(
     // Respond to QNAME-minimization and zone-liveness probes (NS, SOA, A, or empty zone apex)
     // with proper authoritative NS/SOA records so recursive resolvers never mark the zone as lame.
     if parsed_q.qtype != anet_common::dns_proto::DNS_QTYPE_TXT || prefix.is_empty() {
-        let resp = build_dns_zone_response(&raw_query, &parsed_q, &domain_zone, 60);
+        let resp =
+            build_dns_zone_response(&raw_query, &parsed_q, &domain_zone, doh_cfg.zone_ttl_secs);
         let _ = socket.send_to(&resp, remote_addr).await;
         return Ok(());
     }
@@ -813,7 +949,8 @@ async fn handle_dns_datagram(
             if let (Ok(req_size_raw), Ok(nonce)) =
                 (parts[3].parse::<usize>(), u32::from_str_radix(parts[4], 16))
             {
-                let req_size = req_size_raw.clamp(6, MAX_NEGOTIATED_DOWNLINK_RAW);
+                let max_neg = doh_cfg.max_negotiated_downlink_raw.max(64);
+                let req_size = req_size_raw.clamp(6, max_neg);
                 let probe_payload = build_dl_probe_payload(nonce, req_size);
                 if mode == "r" {
                     let mut raw_txt = Vec::with_capacity(1 + probe_payload.len());
@@ -863,7 +1000,8 @@ async fn handle_dns_datagram(
                 None
             };
 
-            let (want_raw, max_dl_raw) = parse_poll_capabilities(parts.get(5).copied());
+            let (want_raw, max_dl_raw) =
+                parse_poll_capabilities(parts.get(5).copied(), &doh_cfg);
 
             let prefix_bytes = session_id.to_be_bytes();
             if let Some(client_info) = registry.get_by_prefix(&prefix_bytes) {
@@ -877,19 +1015,20 @@ async fn handle_dns_datagram(
 
                 let session = active_sessions
                     .entry(session_id)
-                    .or_insert_with(|| create_doh_session(&registry, &client_info))
+                    .or_insert_with(|| create_doh_session(&registry, &client_info, &doh_cfg))
                     .value()
                     .clone();
 
-                let effective_hold_ms = poll_hold_timeout_ms.min(10);
+                let effective_hold = doh_cfg.effective_poll_hold_timeout();
                 if let Some(raw_frame) = pop_downlink_payload(
                     &session,
                     &client_info,
                     session_id,
                     max_dl_raw,
-                    Duration::from_millis(effective_hold_ms),
+                    effective_hold,
                     Some(qhash),
                     dl_ack,
+                    &doh_cfg,
                 )
                 .await
                 {
@@ -1010,7 +1149,7 @@ async fn handle_dns_datagram(
                         let session_id = u32::from_be_bytes(client_info.nonce_prefix);
                         active_sessions
                             .entry(session_id)
-                            .or_insert_with(|| create_doh_session(&registry, &client_info));
+                            .or_insert_with(|| create_doh_session(&registry, &client_info, &doh_cfg));
                     }
 
                     if let Some(resp) = response_opt {
@@ -1034,7 +1173,10 @@ async fn handle_dns_datagram(
                         if hdr.chunk_index + 1 == hdr.total_chunks {
                             // Another hedged copy of the final handshake chunk is currently processing;
                             // wait briefly so this duplicate also returns the real Base64 handshake response instead of "ACK".
-                            for _ in 0..40 {
+                            let wait_polls = doh_cfg.hs_dup_wait_polls.max(1);
+                            let wait_step =
+                                Duration::from_millis(doh_cfg.hs_dup_wait_step_ms.max(1));
+                            for _ in 0..wait_polls {
                                 if let Some(cached) =
                                     phase_handshake_responses.get(&(temp_session_id, hdr.sequence))
                                 {
@@ -1047,7 +1189,7 @@ async fn handle_dns_datagram(
                                     let _ = socket.send_to(&dns_resp, remote_addr).await;
                                     return Ok(());
                                 }
-                                tokio::time::sleep(Duration::from_millis(10)).await;
+                                tokio::time::sleep(wait_step).await;
                             }
                         }
                     }
@@ -1082,7 +1224,7 @@ async fn handle_dns_datagram(
     if let Some((chunk_raw, hdr, client_info)) = matched_uplink {
         let session = active_sessions
             .entry(hdr.session_id)
-            .or_insert_with(|| create_doh_session(&registry, &client_info))
+            .or_insert_with(|| create_doh_session(&registry, &client_info, &doh_cfg))
             .value()
             .clone();
 
@@ -1093,6 +1235,7 @@ async fn handle_dns_datagram(
             (res, fb)
         };
 
+        let clamped_mss = doh_cfg.tcp_max_mss.max(64);
         if let Some((session_id, seq, full_payload)) = assembled_opt {
             client_info.last_activity.store(
                 std::time::SystemTime::now()
@@ -1113,7 +1256,7 @@ async fn handle_dns_datagram(
                     pos += 2;
                     if pos + pkt_len <= decrypted.len() {
                         let mut single_pkt = decrypted[pos..pos + pkt_len].to_vec();
-                        clamp_tcp_mss(&mut single_pkt, DOH_TCP_MAX_MSS);
+                        clamp_tcp_mss(&mut single_pkt, clamped_mss);
                         if tun_tx.try_send(Bytes::from(single_pkt)).is_ok() {
                             registry.record_rx(&client_info, pkt_len, "doh");
                         }
@@ -1124,7 +1267,7 @@ async fn handle_dns_datagram(
                 }
             } else if !decrypted.is_empty() {
                 let packet_len = decrypted.len();
-                clamp_tcp_mss(&mut decrypted, DOH_TCP_MAX_MSS);
+                clamp_tcp_mss(&mut decrypted, clamped_mss);
                 if tun_tx.try_send(Bytes::from(decrypted)).is_ok() {
                     registry.record_rx(&client_info, packet_len, "doh");
                 }
@@ -1154,11 +1297,18 @@ mod tests {
 
     #[test]
     fn test_parse_poll_capabilities_and_encode_downlink() {
-        assert_eq!(parse_poll_capabilities(None), (false, MAX_SINGLE_DOWNLINK_PKT));
-        assert_eq!(parse_poll_capabilities(Some("bad")), (false, MAX_SINGLE_DOWNLINK_PKT));
-        assert_eq!(parse_poll_capabilities(Some("0103da")), (true, 986));
-        assert_eq!(parse_poll_capabilities(Some("000136")), (false, 310));
-        assert_eq!(parse_poll_capabilities(Some("01ffff")), (true, MAX_NEGOTIATED_DOWNLINK_RAW));
+        let cfg = DohServerConfig::default();
+        assert_eq!(parse_poll_capabilities(None, &cfg), (false, cfg.max_single_downlink_pkt));
+        assert_eq!(
+            parse_poll_capabilities(Some("bad"), &cfg),
+            (false, cfg.max_single_downlink_pkt)
+        );
+        assert_eq!(parse_poll_capabilities(Some("0103da"), &cfg), (true, 986));
+        assert_eq!(parse_poll_capabilities(Some("000136"), &cfg), (false, 310));
+        assert_eq!(
+            parse_poll_capabilities(Some("01ffff"), &cfg),
+            (true, cfg.max_negotiated_downlink_raw)
+        );
 
         let raw = vec![0x80, 0x00, 0x00, 0x01, 0x00, 0xFF, 0x10];
         let wire_raw = encode_downlink_txt(&raw, true);
@@ -1168,5 +1318,37 @@ mod tests {
         let wire_b64 = encode_downlink_txt(&raw, false);
         assert_ne!(wire_b64[0], RAW_TXT_FRAME_MAGIC);
         assert_eq!(BASE64_STANDARD.decode(&wire_b64).unwrap(), raw);
+    }
+
+    #[test]
+    fn test_downlink_adaptive_rto_and_ack() {
+        let cfg = DohServerConfig::default();
+        let mut st = DohRxState::new(&cfg);
+        assert_eq!(
+            st.current_dl_rto,
+            Duration::from_millis(cfg.downlink_arq_rto_initial_ms)
+        );
+        st.inflight_dl.insert(
+            1,
+            InflightDownlinkFrame {
+                raw_frame: vec![1, 2, 3, 4],
+                sent_at: Instant::now() - Duration::from_millis(120),
+                retries: 0,
+            },
+        );
+        st.inflight_dl.insert(
+            2,
+            InflightDownlinkFrame {
+                raw_frame: vec![5, 6, 7, 8],
+                sent_at: Instant::now() - Duration::from_millis(110),
+                retries: 0,
+            },
+        );
+        st.process_downlink_ack(1, 0);
+        assert!(st.dl_has_rtt);
+        assert!(!st.inflight_dl.contains_key(&1));
+        assert!(st.inflight_dl.contains_key(&2));
+        st.process_downlink_ack(1, 0x0001);
+        assert!(!st.inflight_dl.contains_key(&2));
     }
 }
