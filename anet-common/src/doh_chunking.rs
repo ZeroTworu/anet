@@ -6,6 +6,9 @@ pub const DOH_HEADER_LEN: usize = 7;
 pub const DOH_LEGACY_HEADER_LEN: usize = 10;
 pub const MAX_DNS_FQDN_LEN: usize = 253;
 pub const MAX_DNS_LABEL_LEN: usize = 63;
+/// Leading marker byte for Raw 8-bit binary DNS TXT downlink frames.
+/// Guaranteed disjoint from ASCII `'OK:'`, `'ACK'`, and Base64 `[A-Za-z0-9+/=]`.
+pub const RAW_TXT_FRAME_MAGIC: u8 = 0xFE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DohChunkHeader {
@@ -112,19 +115,40 @@ impl DohChunkHeader {
     }
 }
 
+/// Calculates the exact maximum payload bytes per Base36 salted DNS chunk that fits strictly within
+/// `max_fqdn_len` (clamped to `MAX_DNS_FQDN_LEN` = 253).
+pub fn max_chunk_payload_for_fqdn_limit(domain_zone: &str, max_fqdn_len: usize) -> usize {
+    let clean_zone = domain_zone.trim_matches('.');
+    let zone_overhead = clean_zone.len() + 1;
+    let limit = max_fqdn_len.min(MAX_DNS_FQDN_LEN);
+
+    let mut low = 32usize;
+    let mut high = 148usize;
+    let mut best = 32usize;
+    let probe_buf = vec![0xFFu8; DOH_HEADER_LEN + high];
+
+    while low <= high {
+        let mid = (low + high) / 2;
+        let b36_str = crate::base32::encode_base36(&probe_buf[..DOH_HEADER_LEN + mid]);
+        let salted = crate::base32::split_into_salted_labels(&b36_str, MAX_DNS_LABEL_LEN, 0xA55A);
+        let total_fqdn = salted.len() + zone_overhead;
+        if total_fqdn <= limit {
+            best = mid;
+            low = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            high = mid - 1;
+        }
+    }
+
+    best.clamp(32, 145)
+}
+
 /// Dynamically calculates the maximum payload bytes that fit inside a single Base36 DNS chunk,
 /// ensuring the fully-qualified domain name stays strictly below 253 bytes.
 pub fn calculate_max_chunk_payload(domain_zone: &str) -> usize {
-    let clean_zone = domain_zone.trim_start_matches('.');
-    // 1 dot for root separator + zone length
-    let zone_overhead = clean_zone.len() + 1;
-    // Reserve 10 chars margin for dots every 63 chars and optional hyphen salts
-    let max_encoded_chars = MAX_DNS_FQDN_LEN.saturating_sub(zone_overhead + 10);
-
-    // Base36: 7 bytes per 11 chars
-    let max_raw_bytes = (max_encoded_chars * 7) / 11;
-    // Minus 7 bytes of compact DohChunkHeader
-    max_raw_bytes.saturating_sub(DOH_HEADER_LEN).clamp(32, 140)
+    max_chunk_payload_for_fqdn_limit(domain_zone, MAX_DNS_FQDN_LEN)
 }
 
 /// Splits a raw IP packet (or payload) into chunk buffers ready for Base36/Base32 encoding.

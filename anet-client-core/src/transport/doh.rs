@@ -3,8 +3,15 @@ use crate::auth::{AuthChannel, AuthHandler};
 use crate::config::{CoreConfig, ServerConfig};
 use anet_common::astp_lite::AstpLiteCipher;
 use anet_common::base32;
-use anet_common::dns_proto::{build_doh_query, parse_dns_txt_response};
-use anet_common::doh_chunking::{calculate_max_chunk_payload, split_into_chunks};
+use anet_common::dns_proto::{
+    build_doh_query, build_ul_probe_qname, parse_dns_txt_response, verify_dl_probe_payload,
+    DNS_PROBE_DL_QNAME_MARGIN, DNS_PROBE_MAX_DL_B64, DNS_PROBE_MAX_DL_RAW,
+    DNS_PROBE_MIN_DL_B64, DNS_PROBE_MIN_DL_RAW,
+};
+use anet_common::doh_chunking::{
+    calculate_max_chunk_payload, max_chunk_payload_for_fqdn_limit, split_into_chunks,
+    MAX_DNS_FQDN_LEN, RAW_TXT_FRAME_MAGIC,
+};
 use anet_common::handshake_fragmentation::FragmentConfig;
 use anet_common::http_help::BrowserProfile;
 use anet_common::stream_framing::{frame_packet_into, read_next_packet};
@@ -27,6 +34,10 @@ const DOH_TCP_MAX_MSS: u16 = 260;
 const CODEL_MAX_SOJOURN: Duration = Duration::from_secs(15);
 const MAX_BULK_QUEUE_LEN: usize = 1024;
 const MAX_PRIO_QUEUE_LEN: usize = 256;
+const MAX_POOLED_UDP_SOCKETS_PER_RESOLVER: usize = 32;
+const UDP_SOCKET_MAX_AGE: Duration = Duration::from_secs(90);
+const UDP_RX_BUF_SIZE: usize = 4096;
+const PROBE_ATTEMPT_TIMEOUT_MS: u64 = 750;
 
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -829,17 +840,25 @@ async fn process_downlink_dns_body(
     let Some(txt_data) = parse_dns_txt_response(body) else {
         return Ok(false);
     };
-    if txt_data.is_empty() || txt_data == b"OK" || txt_data == b"ACK" {
+    if txt_data.is_empty() {
         return Ok(false);
     }
-    if txt_data.starts_with(b"OK:") {
-        if let Ok(txt_str) = std::str::from_utf8(&txt_data) {
-            ul_arq.lock().unwrap().process_ack_txt(txt_str);
+    let mut raw_payload = if txt_data.first() == Some(&RAW_TXT_FRAME_MAGIC) {
+        txt_data[1..].to_vec()
+    } else {
+        if txt_data == b"OK" || txt_data == b"ACK" {
+            return Ok(false);
         }
-        return Ok(false);
-    }
-    let Ok(mut raw_payload) = BASE64_STANDARD.decode(&txt_data) else {
-        return Ok(false);
+        if txt_data.starts_with(b"OK:") {
+            if let Ok(txt_str) = std::str::from_utf8(&txt_data) {
+                ul_arq.lock().unwrap().process_ack_txt(txt_str);
+            }
+            return Ok(false);
+        }
+        let Ok(decoded) = BASE64_STANDARD.decode(&txt_data) else {
+            return Ok(false);
+        };
+        decoded
     };
     if raw_payload.len() < 4 {
         return Ok(false);
@@ -917,9 +936,42 @@ async fn process_downlink_dns_body(
     Ok(true)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResolverCaps {
+    raw_txt_supported: bool,
+    max_dl_bytes: usize,
+    max_ul_fqdn: usize,
+}
+
+impl Default for ResolverCaps {
+    fn default() -> Self {
+        Self {
+            raw_txt_supported: false,
+            max_dl_bytes: 310,
+            max_ul_fqdn: MAX_DNS_FQDN_LEN,
+        }
+    }
+}
+
+impl ResolverCaps {
+    fn encode_poll_cap_hex(&self) -> String {
+        let flags: u8 = if self.raw_txt_supported { 0x01 } else { 0x00 };
+        let dl_u16 = self.max_dl_bytes.clamp(128, 1150) as u16;
+        format!("{:02x}{:04x}", flags, dl_u16)
+    }
+}
+
+struct PooledUdpSocket {
+    sock: Arc<tokio::net::UdpSocket>,
+    remote_addr: std::net::SocketAddr,
+    created_at: Instant,
+}
+
 struct ResolverPool {
     urls: Vec<String>,
     dns_targets: Vec<Option<std::net::SocketAddr>>,
+    caps: Vec<ResolverCaps>,
+    udp_pools: Vec<std::sync::Mutex<VecDeque<PooledUdpSocket>>>,
     profile: BrowserProfile,
     cooldown_until_ms: Vec<AtomicU64>,
     consec_failures: Vec<AtomicU32>,
@@ -933,17 +985,32 @@ impl ResolverPool {
     fn new(
         urls: Vec<String>,
         dns_targets: Vec<Option<std::net::SocketAddr>>,
+        caps: Vec<ResolverCaps>,
+        initial_rtts: Option<&[u64]>,
         profile: BrowserProfile,
     ) -> Self {
         let n = urls.len();
         let cooldown_until_ms = (0..n).map(|_| AtomicU64::new(0)).collect();
         let consec_failures = (0..n).map(|_| AtomicU32::new(0)).collect();
-        let ema_rtt_ms = (0..n).map(|_| AtomicU64::new(120)).collect();
+        let ema_rtt_ms = (0..n)
+            .map(|i| {
+                let seed = initial_rtts
+                    .and_then(|v| v.get(i).copied())
+                    .unwrap_or(120)
+                    .clamp(5, 2000);
+                AtomicU64::new(seed)
+            })
+            .collect();
         let total_sent = (0..n).map(|_| AtomicU64::new(0)).collect();
         let total_failed = (0..n).map(|_| AtomicU64::new(0)).collect();
+        let udp_pools = (0..n)
+            .map(|_| std::sync::Mutex::new(VecDeque::with_capacity(MAX_POOLED_UDP_SOCKETS_PER_RESOLVER)))
+            .collect();
         Self {
             urls,
             dns_targets,
+            caps,
+            udp_pools,
             profile,
             cooldown_until_ms,
             consec_failures,
@@ -951,6 +1018,47 @@ impl ResolverPool {
             total_sent,
             total_failed,
             cursor: AtomicUsize::new(0),
+        }
+    }
+
+    fn checkout_udp_socket(
+        &self,
+        idx: usize,
+        remote_addr: std::net::SocketAddr,
+    ) -> Option<PooledUdpSocket> {
+        let mut guard = self.udp_pools[idx].lock().unwrap();
+        let mut drain_buf = [0u8; 64];
+        while let Some(candidate) = guard.pop_front() {
+            if candidate.remote_addr != remote_addr
+                || candidate.created_at.elapsed() >= UDP_SOCKET_MAX_AGE
+            {
+                continue;
+            }
+            let mut clean = true;
+            for _ in 0..16 {
+                match candidate.sock.try_recv(&mut drain_buf) {
+                    Ok(_) => continue,
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        clean = false;
+                        break;
+                    }
+                }
+            }
+            if clean {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    fn return_udp_socket(&self, idx: usize, pooled: PooledUdpSocket) {
+        if pooled.created_at.elapsed() >= UDP_SOCKET_MAX_AGE {
+            return;
+        }
+        let mut guard = self.udp_pools[idx].lock().unwrap();
+        if guard.len() < MAX_POOLED_UDP_SOCKETS_PER_RESOLVER {
+            guard.push_back(pooled);
         }
     }
 
@@ -1047,7 +1155,8 @@ impl ResolverPool {
         self.ema_rtt_ms[idx].store(updated, Ordering::Relaxed);
     }
 
-    /// Sends a single attempt to a specific resolver index (supporting both `doh://`/`https://` and `dns://`) and validates DNS RCODE == 0.
+    /// Sends a single attempt to a specific resolver index (supporting both `doh://`/`https://` and `dns://`)
+    /// using pooled UDP sockets for `dns://` and validating DNS RCODE == 0 and TC == 0.
     async fn send_once_to_resolver(
         &self,
         client: &Client,
@@ -1068,50 +1177,68 @@ impl ResolverPool {
                 format!("{}:53", host_port)
             };
 
+            let remote_addr = if let Some(addr) = pre_resolved {
+                addr
+            } else {
+                let mut addrs = tokio::net::lookup_host(&target_str)
+                    .await
+                    .context("DNS resolver lookup failed")?;
+                addrs
+                    .find(|a| a.is_ipv4())
+                    .or_else(|| addrs.next())
+                    .context("No socket address resolved for DNS resolver")?
+            };
+
+            let pooled = match self.checkout_udp_socket(idx, remote_addr) {
+                Some(p) => p,
+                None => {
+                    let bind_addr = if remote_addr.is_ipv6() {
+                        "[::]:0"
+                    } else {
+                        "0.0.0.0:0"
+                    };
+                    let sock = tokio::net::UdpSocket::bind(bind_addr).await?;
+                    sock.connect(remote_addr).await?;
+                    PooledUdpSocket {
+                        sock: Arc::new(sock),
+                        remote_addr,
+                        created_at: Instant::now(),
+                    }
+                }
+            };
+
+            let sock = pooled.sock.clone();
             let io_fut = async {
-                let remote_addr = if let Some(addr) = pre_resolved {
-                    addr
-                } else {
-                    let mut addrs = tokio::net::lookup_host(&target_str)
-                        .await
-                        .context("DNS resolver lookup failed")?;
-                    addrs
-                        .find(|a| a.is_ipv4())
-                        .or_else(|| addrs.next())
-                        .context("No socket address resolved for DNS resolver")?
-                };
-                let bind_addr = if remote_addr.is_ipv6() {
-                    "[::]:0"
-                } else {
-                    "0.0.0.0:0"
-                };
-                let sock = tokio::net::UdpSocket::bind(bind_addr).await?;
-                sock.connect(remote_addr).await?;
                 sock.send(query_bytes).await?;
-                let mut rx_buf = vec![0u8; 2048];
-                let n = sock.recv(&mut rx_buf).await?;
-                rx_buf.truncate(n);
-                Ok::<Vec<u8>, anyhow::Error>(rx_buf)
+                let mut rx_buf = vec![0u8; UDP_RX_BUF_SIZE];
+                for _ in 0..8 {
+                    let n = sock.recv(&mut rx_buf).await?;
+                    if n >= 12 && (query_bytes.len() < 2 || rx_buf[0..2] == query_bytes[0..2]) {
+                        rx_buf.truncate(n);
+                        return Ok::<Vec<u8>, anyhow::Error>(rx_buf);
+                    }
+                }
+                bail!("DNS resolver {} txid mismatch", resolver_url)
             };
 
             match tokio::time::timeout(attempt_timeout, io_fut).await {
                 Ok(Ok(body)) => {
-                    if body.len() >= 12 {
-                        if query_bytes.len() >= 2 && body[0..2] != query_bytes[0..2] {
-                            self.mark_failed(idx);
-                            bail!("DNS resolver {} txid mismatch", resolver_url);
-                        }
-                        let rcode = u16::from_be_bytes([body[2], body[3]]) & 0x000F;
-                        if rcode == 0 {
-                            self.mark_success(idx, started.elapsed().as_millis() as u64);
-                            return Ok(Bytes::from(body));
-                        } else {
-                            self.mark_failed(idx);
-                            bail!("DNS resolver {} DNS RCODE {}", resolver_url, rcode);
-                        }
+                    let flags = u16::from_be_bytes([body[2], body[3]]);
+                    let rcode = flags & 0x000F;
+                    let truncated = (flags & 0x0200) != 0;
+                    if !truncated {
+                        self.return_udp_socket(idx, pooled);
+                    }
+                    if truncated {
+                        self.mark_failed(idx);
+                        bail!("DNS resolver {} truncated response (TC=1)", resolver_url);
+                    }
+                    if rcode == 0 {
+                        self.mark_success(idx, started.elapsed().as_millis() as u64);
+                        return Ok(Bytes::from(body));
                     } else {
                         self.mark_failed(idx);
-                        bail!("DNS resolver {} short DNS body", resolver_url);
+                        bail!("DNS resolver {} DNS RCODE {}", resolver_url, rcode);
                     }
                 }
                 Ok(Err(e)) => {
@@ -1143,13 +1270,20 @@ impl ResolverPool {
             Ok(res) if res.status().is_success() => match res.bytes().await {
                 Ok(body) => {
                     if body.len() >= 12 {
-                        let rcode = u16::from_be_bytes([body[2], body[3]]) & 0x000F;
-                        if rcode == 0 {
+                        let flags = u16::from_be_bytes([body[2], body[3]]);
+                        let rcode = flags & 0x000F;
+                        let truncated = (flags & 0x0200) != 0;
+                        if rcode == 0 && !truncated {
                             self.mark_success(idx, started.elapsed().as_millis() as u64);
                             Ok(body)
                         } else {
                             self.mark_failed(idx);
-                            bail!("Resolver {} DNS RCODE {}", resolver_url, rcode)
+                            bail!(
+                                "Resolver {} DNS RCODE {} (TC={})",
+                                resolver_url,
+                                rcode,
+                                truncated as u8
+                            )
                         }
                     } else {
                         self.mark_failed(idx);
@@ -1469,6 +1603,347 @@ impl ResolverPool {
 
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("All DoH resolvers failed")))
     }
+
+    /// Sends a resolver-capability-aware `poll.` query across resolvers, tailoring `raw_txt` and `max_dl_bytes`
+    /// to whichever resolver handles the attempt.
+    async fn send_poll_reliable<F>(
+        &self,
+        client: &Client,
+        build_query: F,
+        attempt_timeout: Duration,
+    ) -> Result<Bytes>
+    where
+        F: Fn(usize, &ResolverCaps) -> Vec<u8>,
+    {
+        let max_attempts = self.urls.len().clamp(2, 4);
+        let mut last_err = None;
+
+        for _ in 0..max_attempts {
+            let (idx, resolver_url) = self.next_healthy();
+            let q = build_query(idx, &self.caps[idx]);
+            match self
+                .send_once_to_resolver(client, idx, resolver_url, &q, attempt_timeout)
+                .await
+            {
+                Ok(body) => return Ok(body),
+                Err(e) => {
+                    debug!("[DoH] Resolver {} poll failed: {}", resolver_url, e);
+                    last_err = Some(e);
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("All DoH resolvers failed for poll")))
+    }
+}
+
+struct ProbedResolverResult {
+    url: String,
+    dns_target: Option<std::net::SocketAddr>,
+    caps: ResolverCaps,
+    rtt_ms: u64,
+}
+
+async fn probe_dl_once(
+    pool: &ResolverPool,
+    client: &Client,
+    idx: usize,
+    url: &str,
+    domain_zone: &str,
+    raw_mode: bool,
+    size: usize,
+) -> Option<u64> {
+    let attempt_timeout = Duration::from_millis(PROBE_ATTEMPT_TIMEOUT_MS);
+    for _ in 0..2 {
+        let nonce = rand::random::<u32>();
+        let mode_ch = if raw_mode { 'r' } else { 'b' };
+        let qname = format!("pr.d.{}.{}.{:08x}.{}", mode_ch, size, nonce, domain_zone);
+        let query = build_doh_query(&qname, rand::random::<u16>());
+        let started = Instant::now();
+        let Ok(body) = pool
+            .send_once_to_resolver(client, idx, url, &query, attempt_timeout)
+            .await
+        else {
+            continue;
+        };
+        let Some(txt_data) = parse_dns_txt_response(&body) else {
+            continue;
+        };
+        let valid = if raw_mode {
+            txt_data.len() == 1 + size
+                && txt_data.first() == Some(&RAW_TXT_FRAME_MAGIC)
+                && verify_dl_probe_payload(&txt_data[1..], nonce, size)
+        } else {
+            BASE64_STANDARD
+                .decode(&txt_data)
+                .map(|dec| verify_dl_probe_payload(&dec, nonce, size))
+                .unwrap_or(false)
+        };
+        if valid {
+            return Some((started.elapsed().as_millis() as u64).max(1));
+        }
+    }
+    None
+}
+
+async fn probe_ul_once(
+    pool: &ResolverPool,
+    client: &Client,
+    idx: usize,
+    url: &str,
+    domain_zone: &str,
+    target_fqdn_len: usize,
+) -> Option<u64> {
+    let attempt_timeout = Duration::from_millis(PROBE_ATTEMPT_TIMEOUT_MS);
+    for _ in 0..2 {
+        let nonce = rand::random::<u32>();
+        let qname = build_ul_probe_qname(nonce, target_fqdn_len, domain_zone);
+        let expected = format!("OK:{:08x}:{}", nonce, qname.len());
+        let query = build_doh_query(&qname, rand::random::<u16>());
+        let started = Instant::now();
+        let Ok(body) = pool
+            .send_once_to_resolver(client, idx, url, &query, attempt_timeout)
+            .await
+        else {
+            continue;
+        };
+        let Some(txt_data) = parse_dns_txt_response(&body) else {
+            continue;
+        };
+        if txt_data == expected.as_bytes() {
+            return Some((started.elapsed().as_millis() as u64).max(1));
+        }
+    }
+    None
+}
+
+async fn probe_single_resolver(
+    pool: &ResolverPool,
+    client: &Client,
+    idx: usize,
+    url: &str,
+    domain_zone: &str,
+) -> Option<(ResolverCaps, u64)> {
+    // 1. Download MTU + Raw 8-bit TXT capability check
+    let (raw_txt_supported, passed_dl, dl_rtt) =
+        if let Some(rtt) = probe_dl_once(pool, client, idx, url, domain_zone, true, DNS_PROBE_MAX_DL_RAW).await {
+            (true, DNS_PROBE_MAX_DL_RAW, rtt)
+        } else if let Some(rtt_min) =
+            probe_dl_once(pool, client, idx, url, domain_zone, true, DNS_PROBE_MIN_DL_RAW).await
+        {
+            let mut left = DNS_PROBE_MIN_DL_RAW + 32;
+            let mut right = DNS_PROBE_MAX_DL_RAW - 1;
+            let mut best = DNS_PROBE_MIN_DL_RAW;
+            let mut best_rtt = rtt_min;
+            while left <= right {
+                let mid = (left + right) / 2;
+                if let Some(rtt) = probe_dl_once(pool, client, idx, url, domain_zone, true, mid).await {
+                    best = mid;
+                    best_rtt = rtt;
+                    left = mid + 32;
+                } else {
+                    if mid < 32 {
+                        break;
+                    }
+                    right = mid - 32;
+                }
+            }
+            (true, best, best_rtt)
+        } else if let Some(rtt) =
+            probe_dl_once(pool, client, idx, url, domain_zone, false, DNS_PROBE_MAX_DL_B64).await
+        {
+            (false, DNS_PROBE_MAX_DL_B64, rtt)
+        } else if let Some(rtt_min) =
+            probe_dl_once(pool, client, idx, url, domain_zone, false, DNS_PROBE_MIN_DL_B64).await
+        {
+            let mut left = DNS_PROBE_MIN_DL_B64 + 32;
+            let mut right = DNS_PROBE_MAX_DL_B64 - 1;
+            let mut best = DNS_PROBE_MIN_DL_B64;
+            let mut best_rtt = rtt_min;
+            while left <= right {
+                let mid = (left + right) / 2;
+                if let Some(rtt) = probe_dl_once(pool, client, idx, url, domain_zone, false, mid).await {
+                    best = mid;
+                    best_rtt = rtt;
+                    left = mid + 32;
+                } else {
+                    if mid < 32 {
+                        break;
+                    }
+                    right = mid - 32;
+                }
+            }
+            (false, best, best_rtt)
+        } else {
+            return None;
+        };
+
+    // 2. Upload QNAME MTU capability check
+    let clean_zone = domain_zone.trim_matches('.');
+    let min_fqdn = (14 + 1 + clean_zone.len() + 64).min(MAX_DNS_FQDN_LEN);
+    let (max_ul_fqdn, ul_rtt) =
+        if let Some(rtt) = probe_ul_once(pool, client, idx, url, domain_zone, MAX_DNS_FQDN_LEN).await {
+            (MAX_DNS_FQDN_LEN, rtt)
+        } else if let Some(rtt_min) = probe_ul_once(pool, client, idx, url, domain_zone, min_fqdn).await {
+            let mut left = min_fqdn + 8;
+            let mut right = MAX_DNS_FQDN_LEN - 1;
+            let mut best = min_fqdn;
+            let mut best_rtt = rtt_min;
+            while left <= right {
+                let mid = (left + right) / 2;
+                if let Some(rtt) = probe_ul_once(pool, client, idx, url, domain_zone, mid).await {
+                    best = mid;
+                    best_rtt = rtt;
+                    left = mid + 8;
+                } else {
+                    if mid < 8 {
+                        break;
+                    }
+                    right = mid - 8;
+                }
+            }
+            (best, best_rtt)
+        } else {
+            return None;
+        };
+
+    let max_dl_bytes = passed_dl
+        .saturating_sub(DNS_PROBE_DL_QNAME_MARGIN)
+        .clamp(200, 1024);
+    let avg_rtt = ((dl_rtt + ul_rtt) / 2).clamp(5, 2000);
+
+    Some((
+        ResolverCaps {
+            raw_txt_supported,
+            max_dl_bytes,
+            max_ul_fqdn,
+        },
+        avg_rtt,
+    ))
+}
+
+async fn probe_resolvers_startup(
+    resolvers: &[String],
+    dns_targets: &[Option<std::net::SocketAddr>],
+    profile: &BrowserProfile,
+    client: &Client,
+    domain_zone: &str,
+) -> (Vec<String>, Vec<Option<std::net::SocketAddr>>, Vec<ResolverCaps>, Vec<u64>, usize) {
+    let default_caps = vec![ResolverCaps::default(); resolvers.len()];
+    let probe_pool = Arc::new(ResolverPool::new(
+        resolvers.to_vec(),
+        dns_targets.to_vec(),
+        default_caps.clone(),
+        None,
+        profile.clone(),
+    ));
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<(usize, Option<(ResolverCaps, u64)>)>(
+        resolvers.len().max(1),
+    );
+
+    for (idx, url) in resolvers.iter().enumerate() {
+        let p = probe_pool.clone();
+        let c = client.clone();
+        let u = url.clone();
+        let z = domain_zone.to_string();
+        let tx_c = tx.clone();
+        tokio::spawn(async move {
+            let res = probe_single_resolver(&p, &c, idx, &u, &z).await;
+            let _ = tx_c.send((idx, res)).await;
+        });
+    }
+    drop(tx);
+
+    let mut probed: Vec<Option<(ResolverCaps, u64)>> = vec![None; resolvers.len()];
+    while let Some((idx, outcome)) = rx.recv().await {
+        if idx < probed.len() {
+            probed[idx] = outcome;
+        }
+    }
+
+    let mut healthy: Vec<ProbedResolverResult> = Vec::new();
+    for (idx, outcome_opt) in probed.into_iter().enumerate() {
+        if let Some((caps, rtt_ms)) = outcome_opt {
+            healthy.push(ProbedResolverResult {
+                url: resolvers[idx].clone(),
+                dns_target: dns_targets[idx],
+                caps,
+                rtt_ms,
+            });
+        } else {
+            debug!(
+                "[DoH] Startup probe failed for resolver {} (will be excluded if others passed)",
+                resolvers[idx]
+            );
+        }
+    }
+
+    if healthy.is_empty() {
+        let fallback_ul = calculate_max_chunk_payload(domain_zone);
+        warn!(
+            "[DoH] Startup MTU/Raw-TXT probe received no valid replies; falling back to all {} resolvers (Base64, UL={}B, DL=310B)",
+            resolvers.len(),
+            fallback_ul
+        );
+        return (
+            resolvers.to_vec(),
+            dns_targets.to_vec(),
+            default_caps,
+            vec![120; resolvers.len()],
+            fallback_ul,
+        );
+    }
+
+    // Optional outlier trim if 1 low-upload resolver severely caps the pool (>= 4 healthy resolvers)
+    if healthy.len() >= 4 {
+        let mut by_ul: Vec<(usize, usize)> = healthy
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (i, r.caps.max_ul_fqdn))
+            .collect();
+        by_ul.sort_by_key(|&(_, fqdn)| fqdn);
+        let cur_payload = max_chunk_payload_for_fqdn_limit(domain_zone, by_ul[0].1);
+        let next_payload = max_chunk_payload_for_fqdn_limit(domain_zone, by_ul[1].1);
+        if next_payload * 10 >= cur_payload * 13 {
+            let drop_idx = by_ul[0].0;
+            warn!(
+                "[DoH] Dropping low upload-MTU outlier resolver {} (FQDN {} chars -> payload {}B vs {}B)",
+                healthy[drop_idx].url, by_ul[0].1, cur_payload, next_payload
+            );
+            healthy.remove(drop_idx);
+        }
+    }
+
+    let min_ul_fqdn = healthy
+        .iter()
+        .map(|r| r.caps.max_ul_fqdn)
+        .min()
+        .unwrap_or(MAX_DNS_FQDN_LEN);
+    let max_payload = max_chunk_payload_for_fqdn_limit(domain_zone, min_ul_fqdn);
+
+    let raw_cnt = healthy.iter().filter(|r| r.caps.raw_txt_supported).count();
+    let b64_cnt = healthy.len() - raw_cnt;
+    let dl_min = healthy.iter().map(|r| r.caps.max_dl_bytes).min().unwrap_or(310);
+    let dl_max = healthy.iter().map(|r| r.caps.max_dl_bytes).max().unwrap_or(310);
+    info!(
+        "[DoH] Startup probe: {}/{} resolvers healthy | Upload MTU: {}B (FQDN {}) | Download: {}x Raw-TXT, {}x Base64 ({}..{}B)",
+        healthy.len(),
+        resolvers.len(),
+        max_payload,
+        min_ul_fqdn,
+        raw_cnt,
+        b64_cnt,
+        dl_min,
+        dl_max
+    );
+
+    let out_urls = healthy.iter().map(|r| r.url.clone()).collect();
+    let out_targets = healthy.iter().map(|r| r.dns_target).collect();
+    let out_caps = healthy.iter().map(|r| r.caps).collect();
+    let out_rtts = healthy.iter().map(|r| r.rtt_ms).collect();
+
+    (out_urls, out_targets, out_caps, out_rtts, max_payload)
 }
 
 fn build_salted_data_query(chunk: &[u8], domain_zone: &str, salt: u16) -> Vec<u8> {
@@ -1643,7 +2118,8 @@ impl ClientTransport for DohTransport {
         let domain_zone = dsn_url
             .host_str()
             .context("No domain zone in DoH DSN")?
-            .to_string();
+            .trim_matches('.')
+            .to_ascii_lowercase();
 
         let mut resolvers = Vec::new();
         let mut arq_enabled = true;
@@ -1788,11 +2264,25 @@ impl ClientTransport for DohTransport {
             .build()
             .context("Failed to build RX HTTP/2 client for DoH")?;
 
-        let max_payload = calculate_max_chunk_payload(&domain_zone);
+        let (active_resolvers, active_targets, active_caps, active_rtts, max_payload) =
+            probe_resolvers_startup(
+                &resolvers,
+                &dns_targets,
+                &profile,
+                &tx_http_client,
+                &domain_zone,
+            )
+            .await;
         let hs_max_payload = max_payload.saturating_sub(24).max(32);
         let temp_session_id = rand::random::<u32>() | 0x80000000;
 
-        let resolver_pool = Arc::new(ResolverPool::new(resolvers.clone(), dns_targets, profile));
+        let resolver_pool = Arc::new(ResolverPool::new(
+            active_resolvers,
+            active_targets,
+            active_caps,
+            Some(&active_rtts),
+            profile,
+        ));
 
         let auth_channel = DohAuthChannel {
             client: tx_http_client.clone(),
@@ -2053,16 +2543,23 @@ impl ClientTransport for DohTransport {
                         let dl_ack_seq = (fb >> 16) as u32;
                         let dl_sack_mask = (fb & 0xFFFF) as u16;
                         let nonce_hex = format!("{:08x}", rand::random::<u32>());
-                        let qname = format!(
-                            "poll.{:08x}.{:x}.{:x}.{}.{}",
-                            session_id, dl_ack_seq, dl_sack_mask, nonce_hex, domain_zone
-                        );
-                        let query_bytes = build_doh_query(&qname, rand::random::<u16>());
 
                         let query_res = tokio::select! {
-                            res = pool.send_query_reliable(
+                            res = pool.send_poll_reliable(
                                 &http_client,
-                                &query_bytes,
+                                |_res_idx, caps| {
+                                    let cap_hex = caps.encode_poll_cap_hex();
+                                    let qname = format!(
+                                        "poll.{:08x}.{:x}.{:x}.{}.{}.{}",
+                                        session_id,
+                                        dl_ack_seq,
+                                        dl_sack_mask,
+                                        nonce_hex,
+                                        cap_hex,
+                                        domain_zone
+                                    );
+                                    build_doh_query(&qname, rand::random::<u16>())
+                                },
                                 Duration::from_millis(550),
                             ) => res,
                             _ = rx_shutdown_notify.notified() => break,
@@ -2138,5 +2635,93 @@ impl ClientTransport for DohTransport {
             effective_mode: None,
             shutdown_hook: Some(shutdown_hook),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anet_common::dns_proto::{build_dl_probe_payload, build_dns_txt_response, parse_dns_query};
+
+    #[test]
+    fn test_resolver_caps_poll_hex() {
+        let def = ResolverCaps::default();
+        assert_eq!(def.encode_poll_cap_hex(), "000136");
+        let raw_big = ResolverCaps {
+            raw_txt_supported: true,
+            max_dl_bytes: 986,
+            max_ul_fqdn: 253,
+        };
+        assert_eq!(raw_big.encode_poll_cap_hex(), "0103da");
+    }
+
+    #[tokio::test]
+    async fn test_udp_socket_pool_reuse_and_probe() {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let saw_ports = Arc::new(std::sync::Mutex::new(Vec::<u16>::new()));
+        let saw_ports_srv = saw_ports.clone();
+
+        let srv_task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            for _ in 0..8 {
+                let Ok(Ok((n, peer))) =
+                    tokio::time::timeout(Duration::from_secs(2), server.recv_from(&mut buf)).await
+                else {
+                    break;
+                };
+                saw_ports_srv.lock().unwrap().push(peer.port());
+                let raw_q = &buf[..n];
+                let Some(parsed) = parse_dns_query(raw_q) else {
+                    continue;
+                };
+                let prefix = parsed
+                    .qname
+                    .trim_end_matches("t1.anet-project.org")
+                    .trim_end_matches('.');
+                let parts: Vec<&str> = prefix.split('.').collect();
+                if parts.len() >= 3 && parts[0] == "pr" && parts[1] == "u" {
+                    let nonce = u32::from_str_radix(parts[2], 16).unwrap();
+                    let txt = format!("OK:{:08x}:{}", nonce, parsed.qname.len());
+                    let resp = build_dns_txt_response(raw_q, &parsed, Some(txt.as_bytes()), 0);
+                    let _ = server.send_to(&resp, peer).await;
+                } else if parts.len() == 5 && parts[0] == "pr" && parts[1] == "d" {
+                    let size: usize = parts[3].parse().unwrap();
+                    let nonce = u32::from_str_radix(parts[4], 16).unwrap();
+                    let payload = build_dl_probe_payload(nonce, size);
+                    let mut raw_txt = Vec::with_capacity(1 + payload.len());
+                    raw_txt.push(RAW_TXT_FRAME_MAGIC);
+                    raw_txt.extend_from_slice(&payload);
+                    let resp = build_dns_txt_response(raw_q, &parsed, Some(&raw_txt), 0);
+                    let _ = server.send_to(&resp, peer).await;
+                }
+            }
+        });
+
+        let profile = BrowserProfile::with_tls_config(Default::default());
+        let client = profile
+            .build_reqwest_builder(Arc::new(reqwest::cookie::Jar::default()))
+            .unwrap()
+            .build()
+            .unwrap();
+        let urls = vec![format!("dns://{}", addr)];
+        let targets = vec![Some(addr)];
+
+        let (out_urls, _out_targets, out_caps, _out_rtts, max_payload) =
+            probe_resolvers_startup(&urls, &targets, &profile, &client, "t1.anet-project.org")
+                .await;
+
+        assert_eq!(out_urls.len(), 1);
+        assert!(out_caps[0].raw_txt_supported);
+        assert_eq!(out_caps[0].max_dl_bytes, DNS_PROBE_MAX_DL_RAW - DNS_PROBE_DL_QNAME_MARGIN);
+        assert_eq!(out_caps[0].max_ul_fqdn, 253);
+        assert!(max_payload >= 130);
+
+        let ports = saw_ports.lock().unwrap().clone();
+        assert_eq!(ports.len(), 2);
+        // Sequential probe queries reuse the exact same pooled local UDP socket/port!
+        assert_eq!(ports[0], ports[1]);
+
+        srv_task.abort();
     }
 }

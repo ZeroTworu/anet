@@ -4,8 +4,10 @@ use crate::config::Config;
 use anet_common::astp_lite::AstpLiteCipher;
 use anet_common::base32;
 use anet_common::consts::CHANNEL_BUFFER_SIZE;
-use anet_common::dns_proto::{build_dns_txt_response, build_dns_zone_response, parse_dns_query};
-use anet_common::doh_chunking::DohReassemblyQueue;
+use anet_common::dns_proto::{
+    build_dl_probe_payload, build_dns_txt_response, build_dns_zone_response, parse_dns_query,
+};
+use anet_common::doh_chunking::{DohReassemblyQueue, RAW_TXT_FRAME_MAGIC};
 use anyhow::Result;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
@@ -23,6 +25,7 @@ use tokio::sync::{mpsc, Mutex};
 
 const DOH_TCP_MAX_MSS: u16 = 260;
 const MAX_SINGLE_DOWNLINK_PKT: usize = 310;
+const MAX_NEGOTIATED_DOWNLINK_RAW: usize = 1150;
 const DOWNLINK_FRAG_DATA_LEN: usize = 260;
 const CODEL_MAX_SOJOURN: Duration = Duration::from_secs(15);
 const MAX_BULK_QUEUE_LEN: usize = 1024;
@@ -36,7 +39,7 @@ const RECENT_DNS_CACHE_MAX: usize = 512;
 
 #[derive(Clone)]
 struct InflightDownlinkFrame {
-    encoded_b64: String,
+    raw_frame: Vec<u8>,
     sent_at: Instant,
     retries: u8,
 }
@@ -51,7 +54,7 @@ struct DohRxState {
     highest_cum_ack: u32,
     highest_sacked_seq: u32,
     inflight_dl: BTreeMap<u32, InflightDownlinkFrame>,
-    recent_queries: HashMap<u64, (Instant, Option<String>)>,
+    recent_queries: HashMap<u64, (Instant, Option<Vec<u8>>)>,
     recent_order: VecDeque<u64>,
 }
 
@@ -75,7 +78,7 @@ impl DohRxState {
         }
     }
 
-    fn check_recent_query(&mut self, qname_hash: u64) -> Option<Option<String>> {
+    fn check_recent_query(&mut self, qname_hash: u64) -> Option<Option<Vec<u8>>> {
         let now = Instant::now();
         if let Some((ts, cached)) = self.recent_queries.get(&qname_hash) {
             if now.duration_since(*ts) <= RECENT_DNS_CACHE_TTL {
@@ -85,14 +88,14 @@ impl DohRxState {
         None
     }
 
-    fn record_recent_query(&mut self, qname_hash: u64, resp_b64: Option<String>) {
+    fn record_recent_query(&mut self, qname_hash: u64, resp_raw: Option<Vec<u8>>) {
         let now = Instant::now();
         while self.recent_order.len() >= RECENT_DNS_CACHE_MAX {
             if let Some(old_key) = self.recent_order.pop_front() {
                 self.recent_queries.remove(&old_key);
             }
         }
-        self.recent_queries.insert(qname_hash, (now, resp_b64));
+        self.recent_queries.insert(qname_hash, (now, resp_raw));
         self.recent_order.push_back(qname_hash);
     }
 }
@@ -354,7 +357,7 @@ async fn pop_downlink_payload(
     wait_timeout: Duration,
     qname_hash: Option<u64>,
     dl_ack: Option<(u32, u16)>,
-) -> Option<String> {
+) -> Option<Vec<u8>> {
     let lock_deadline = tokio::time::Instant::now() + Duration::from_millis(200);
     let mut state = tokio::time::timeout_at(lock_deadline, session.rx_state.lock())
         .await
@@ -366,20 +369,26 @@ async fn pop_downlink_payload(
 
     if let Some(qhash) = qname_hash {
         if let Some(cached_opt) = state.check_recent_query(qhash) {
-            return cached_opt;
+            if let Some(cached) = cached_opt {
+                if cached.len() <= 4 + max_raw_bytes {
+                    return Some(cached);
+                }
+                return None;
+            }
+            return None;
         }
     }
 
     drain_channel_into_queues(&mut state);
 
-    let max_b64_len = ((max_raw_bytes + 4 + 2) / 3) * 4;
+    let max_wire_frame_len = 4 + max_raw_bytes;
 
     // 0. Check DownlinkArqWindow for frames needing fast SACK retransmission or RTO retransmission
     {
         let now = Instant::now();
         let highest_sacked = state.highest_sacked_seq;
         let mut expired_keys = Vec::new();
-        let mut retransmit_b64 = None;
+        let mut retransmit_raw = None;
 
         for (&seq, frame) in state.inflight_dl.iter_mut() {
             let elapsed = now.duration_since(frame.sent_at);
@@ -389,10 +398,10 @@ async fn pop_downlink_payload(
             if fast_nack || rto_expired {
                 if frame.retries >= DOWNLINK_MAX_RETRIES {
                     expired_keys.push(seq);
-                } else if frame.encoded_b64.len() <= max_b64_len {
+                } else if frame.raw_frame.len() <= max_wire_frame_len {
                     frame.sent_at = now;
                     frame.retries += 1;
-                    retransmit_b64 = Some(frame.encoded_b64.clone());
+                    retransmit_raw = Some(frame.raw_frame.clone());
                     break;
                 }
             }
@@ -402,11 +411,11 @@ async fn pop_downlink_payload(
             state.inflight_dl.remove(&k);
         }
 
-        if let Some(b64) = retransmit_b64 {
+        if let Some(raw_frame) = retransmit_raw {
             if let Some(qhash) = qname_hash {
-                state.record_recent_query(qhash, Some(b64.clone()));
+                state.record_recent_query(qhash, Some(raw_frame.clone()));
             }
-            return Some(b64);
+            return Some(raw_frame);
         }
     }
 
@@ -449,9 +458,6 @@ async fn pop_downlink_payload(
             return None;
         }
     } else if let Some((first_pkt, first_is_prio)) = pop_next_packet(&mut state) {
-        // When piggybacking on a long Uplink Data Chunk query (`max_raw_bytes < MAX_SINGLE_DOWNLINK_PKT`),
-        // only piggyback small packets (ICMP Echo Reply, DNS reply, TCP SYN-ACK/ACK) that fit in <= 512B UDP DNS!
-        // Leave larger TCP data segments in the queue for the dedicated `poll.` workers.
         if max_raw_bytes < MAX_SINGLE_DOWNLINK_PKT && first_pkt.len() > max_raw_bytes {
             if first_is_prio {
                 state.prio_queue.push_front((first_pkt, Instant::now()));
@@ -461,16 +467,18 @@ async fn pop_downlink_payload(
             return None;
         }
 
-        if first_pkt.len() > MAX_SINGLE_DOWNLINK_PKT {
-            // Split oversized packet into <= 260B fragments with 0x01 header:
+        if first_pkt.len() > max_raw_bytes {
+            // Split oversized packet into fragments fitting within `max_raw_bytes` with 0x01 header:
             // [0x01, pkt_id_be16, frag_idx: u8, total_frags: u8, data...]
+            let frag_data_len = max_raw_bytes
+                .saturating_sub(5)
+                .clamp(DOWNLINK_FRAG_DATA_LEN, 900);
             let pkt_id = state.next_frag_id;
             state.next_frag_id = state.next_frag_id.wrapping_add(1);
-            let total_frags =
-                ((first_pkt.len() + DOWNLINK_FRAG_DATA_LEN - 1) / DOWNLINK_FRAG_DATA_LEN).min(16);
+            let total_frags = ((first_pkt.len() + frag_data_len - 1) / frag_data_len).min(16);
             for idx in 0..total_frags {
-                let start = idx * DOWNLINK_FRAG_DATA_LEN;
-                let end = (start + DOWNLINK_FRAG_DATA_LEN).min(first_pkt.len());
+                let start = idx * frag_data_len;
+                let end = (start + frag_data_len).min(first_pkt.len());
                 let mut fbuf = Vec::with_capacity(5 + (end - start));
                 fbuf.push(0x01);
                 fbuf.extend_from_slice(&pkt_id.to_be_bytes());
@@ -484,8 +492,8 @@ async fn pop_downlink_payload(
                 }
             }
         } else {
-            // Normal packet (<= 300B): try batching additional packets that fit strictly within max_raw_bytes
-            let mut packets: Vec<Bytes> = Vec::with_capacity(8);
+            // Packet fits inside `max_raw_bytes`: try batching additional packets that fit strictly within `max_raw_bytes`
+            let mut packets: Vec<Bytes> = Vec::with_capacity(12);
             let mut total_raw = first_pkt.len();
             packets.push(first_pkt);
 
@@ -499,7 +507,7 @@ async fn pop_downlink_payload(
                     total_raw + 2 + next_pkt.len()
                 };
 
-                if next_pkt.len() <= MAX_SINGLE_DOWNLINK_PKT && needed <= max_raw_bytes {
+                if next_pkt.len() <= max_raw_bytes && needed <= max_raw_bytes {
                     total_raw = needed;
                     packets.push(next_pkt);
                 } else {
@@ -554,20 +562,42 @@ async fn pop_downlink_payload(
     downlink_bytes.extend_from_slice(&wire_seq.to_be_bytes());
     downlink_bytes.extend_from_slice(&packet_buf);
 
-    let b64 = BASE64_STANDARD.encode(&downlink_bytes);
     state.inflight_dl.insert(
         seq,
         InflightDownlinkFrame {
-            encoded_b64: b64.clone(),
+            raw_frame: downlink_bytes.clone(),
             sent_at: Instant::now(),
             retries: 0,
         },
     );
     if let Some(qhash) = qname_hash {
-        state.record_recent_query(qhash, Some(b64.clone()));
+        state.record_recent_query(qhash, Some(downlink_bytes.clone()));
     }
 
-    Some(b64)
+    Some(downlink_bytes)
+}
+
+fn encode_downlink_txt(raw_frame: &[u8], want_raw: bool) -> Vec<u8> {
+    if want_raw {
+        let mut out = Vec::with_capacity(1 + raw_frame.len());
+        out.push(RAW_TXT_FRAME_MAGIC);
+        out.extend_from_slice(raw_frame);
+        out
+    } else {
+        BASE64_STANDARD.encode(raw_frame).into_bytes()
+    }
+}
+
+fn parse_poll_capabilities(cap_hex: Option<&str>) -> (bool, usize) {
+    let Some(token) = cap_hex else {
+        return (false, MAX_SINGLE_DOWNLINK_PKT);
+    };
+    if token.len() != 6 {
+        return (false, MAX_SINGLE_DOWNLINK_PKT);
+    }
+    let flags = u8::from_str_radix(&token[0..2], 16).unwrap_or(0);
+    let max_dl = usize::from_str_radix(&token[2..6], 16).unwrap_or(MAX_SINGLE_DOWNLINK_PKT);
+    ((flags & 0x01) != 0, max_dl.clamp(128, MAX_NEGOTIATED_DOWNLINK_RAW))
 }
 
 /// Определяет основной внешний IPv4-адрес сервера через таблицу маршрутизации ядра (без отправки пакетов).
@@ -764,9 +794,55 @@ async fn handle_dns_datagram(
         return Ok(());
     }
 
+    // Case 0: Stateless Upload/Download MTU & Raw 8-bit TXT Probe
+    // Format:
+    //   pr.u.<nonce_hex>[.<pad_labels>...]         -> replies "OK:<nonce_hex>:<full_qname_len>"
+    //   pr.d.<r|b>.<req_size>.<nonce_hex>          -> replies 8-bit Raw or Base64 probe payload
+    if prefix.starts_with("pr.") {
+        let parts: Vec<&str> = prefix.split('.').collect();
+        if parts.len() >= 3 && parts[1] == "u" {
+            if let Ok(nonce) = u32::from_str_radix(parts[2], 16) {
+                let txt = format!("OK:{:08x}:{}", nonce, parsed_q.qname.len());
+                let resp =
+                    build_dns_txt_response(&raw_query, &parsed_q, Some(txt.as_bytes()), 0);
+                let _ = socket.send_to(&resp, remote_addr).await;
+                return Ok(());
+            }
+        } else if parts.len() == 5 && parts[1] == "d" {
+            let mode = parts[2];
+            if let (Ok(req_size_raw), Ok(nonce)) =
+                (parts[3].parse::<usize>(), u32::from_str_radix(parts[4], 16))
+            {
+                let req_size = req_size_raw.clamp(6, MAX_NEGOTIATED_DOWNLINK_RAW);
+                let probe_payload = build_dl_probe_payload(nonce, req_size);
+                if mode == "r" {
+                    let mut raw_txt = Vec::with_capacity(1 + probe_payload.len());
+                    raw_txt.push(RAW_TXT_FRAME_MAGIC);
+                    raw_txt.extend_from_slice(&probe_payload);
+                    let resp =
+                        build_dns_txt_response(&raw_query, &parsed_q, Some(&raw_txt), 0);
+                    let _ = socket.send_to(&resp, remote_addr).await;
+                    return Ok(());
+                } else if mode == "b" {
+                    let b64 = BASE64_STANDARD.encode(&probe_payload);
+                    let resp =
+                        build_dns_txt_response(&raw_query, &parsed_q, Some(b64.as_bytes()), 0);
+                    let _ = socket.send_to(&resp, remote_addr).await;
+                    return Ok(());
+                }
+            }
+        }
+        let resp = build_dns_txt_response(&raw_query, &parsed_q, None, 0);
+        let _ = socket.send_to(&resp, remote_addr).await;
+        return Ok(());
+    }
+
     let qhash = hash_qname(&parsed_q.qname);
 
-    // Case 1: Downlink Poll query ("poll.<sid_hex>.<dl_ack_hex>.<dl_sack_hex>.<nonce_hex>" or legacy "poll.<sid_hex>.<nonce_hex>")
+    // Case 1: Downlink Poll query
+    // Formats:
+    //   "poll.<sid_hex>.<dl_ack_hex>.<dl_sack_hex>.<nonce_hex>[.<cap_hex6>]"
+    //   or legacy "poll.<sid_hex>.<nonce_hex>"
     if prefix.starts_with("poll.") {
         let parts: Vec<&str> = prefix.split('.').collect();
         if parts.len() >= 2 {
@@ -787,6 +863,8 @@ async fn handle_dns_datagram(
                 None
             };
 
+            let (want_raw, max_dl_raw) = parse_poll_capabilities(parts.get(5).copied());
+
             let prefix_bytes = session_id.to_be_bytes();
             if let Some(client_info) = registry.get_by_prefix(&prefix_bytes) {
                 client_info.last_activity.store(
@@ -804,20 +882,20 @@ async fn handle_dns_datagram(
                     .clone();
 
                 let effective_hold_ms = poll_hold_timeout_ms.min(10);
-                // Cap poll payload at 310 raw bytes (416B Base64 -> <= 495B total UDP DNS response, strictly <= 512B!)
-                if let Some(b64) = pop_downlink_payload(
+                if let Some(raw_frame) = pop_downlink_payload(
                     &session,
                     &client_info,
                     session_id,
-                    MAX_SINGLE_DOWNLINK_PKT,
+                    max_dl_raw,
                     Duration::from_millis(effective_hold_ms),
                     Some(qhash),
                     dl_ack,
                 )
                 .await
                 {
+                    let txt_payload = encode_downlink_txt(&raw_frame, want_raw);
                     let resp =
-                        build_dns_txt_response(&raw_query, &parsed_q, Some(b64.as_bytes()), 0);
+                        build_dns_txt_response(&raw_query, &parsed_q, Some(&txt_payload), 0);
                     let _ = socket.send_to(&resp, remote_addr).await;
                     return Ok(());
                 } else {
@@ -1068,4 +1146,27 @@ async fn handle_dns_datagram(
     let resp = build_dns_txt_response(&raw_query, &parsed_q, None, 0);
     let _ = socket.send_to(&resp, remote_addr).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_poll_capabilities_and_encode_downlink() {
+        assert_eq!(parse_poll_capabilities(None), (false, MAX_SINGLE_DOWNLINK_PKT));
+        assert_eq!(parse_poll_capabilities(Some("bad")), (false, MAX_SINGLE_DOWNLINK_PKT));
+        assert_eq!(parse_poll_capabilities(Some("0103da")), (true, 986));
+        assert_eq!(parse_poll_capabilities(Some("000136")), (false, 310));
+        assert_eq!(parse_poll_capabilities(Some("01ffff")), (true, MAX_NEGOTIATED_DOWNLINK_RAW));
+
+        let raw = vec![0x80, 0x00, 0x00, 0x01, 0x00, 0xFF, 0x10];
+        let wire_raw = encode_downlink_txt(&raw, true);
+        assert_eq!(wire_raw[0], RAW_TXT_FRAME_MAGIC);
+        assert_eq!(&wire_raw[1..], raw.as_slice());
+
+        let wire_b64 = encode_downlink_txt(&raw, false);
+        assert_ne!(wire_b64[0], RAW_TXT_FRAME_MAGIC);
+        assert_eq!(BASE64_STANDARD.decode(&wire_b64).unwrap(), raw);
+    }
 }

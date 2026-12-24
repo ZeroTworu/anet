@@ -10,6 +10,95 @@ pub const DNS_QTYPE_HTTPS: u16 = 65;
 pub const DNS_QCLASS_IN: u16 = 1;
 pub const EDNS0_UDP_SIZE: u16 = 1232;
 
+pub const DNS_PROBE_MIN_DL_RAW: usize = 320;
+pub const DNS_PROBE_MAX_DL_RAW: usize = 1050;
+pub const DNS_PROBE_MIN_DL_B64: usize = 260;
+pub const DNS_PROBE_MAX_DL_B64: usize = 780;
+pub const DNS_PROBE_DL_QNAME_MARGIN: usize = 64;
+
+const TRICKY_8BIT_BYTES: [u8; 9] = [0x00, 0x0A, 0x0D, 0x22, 0x5C, 0x7F, 0x80, 0xFD, 0xFF];
+
+/// Deterministic 8-bit pattern byte used to verify recursive resolvers pass raw binary TXT octets intact.
+pub fn probe_pattern_byte(idx: usize) -> u8 {
+    if idx < TRICKY_8BIT_BYTES.len() {
+        TRICKY_8BIT_BYTES[idx]
+    } else {
+        (idx.wrapping_mul(37).wrapping_add(idx >> 3)) as u8
+    }
+}
+
+/// Builds a Download MTU / Raw-TXT probe payload of exact length `size` (>= 6).
+pub fn build_dl_probe_payload(nonce: u32, size: usize) -> Vec<u8> {
+    let total = size.max(6);
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&nonce.to_be_bytes());
+    out.extend_from_slice(&(total as u16).to_be_bytes());
+    for i in 0..(total - 6) {
+        out.push(probe_pattern_byte(i));
+    }
+    out
+}
+
+/// Verifies a received Download MTU / Raw-TXT probe payload bit-for-bit.
+pub fn verify_dl_probe_payload(payload: &[u8], expected_nonce: u32, expected_size: usize) -> bool {
+    if expected_size < 6 || payload.len() != expected_size {
+        return false;
+    }
+    if payload[0..4] != expected_nonce.to_be_bytes() {
+        return false;
+    }
+    let declared_size = u16::from_be_bytes([payload[4], payload[5]]) as usize;
+    if declared_size != expected_size {
+        return false;
+    }
+    for (i, &b) in payload[6..].iter().enumerate() {
+        if b != probe_pattern_byte(i) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Constructs an Upload MTU probe QNAME (`pr.u.<nonce_hex8>.<pad_labels>.<zone>`) of exact target length.
+pub fn build_ul_probe_qname(nonce: u32, target_fqdn_len: usize, domain_zone: &str) -> String {
+    let clean_zone = domain_zone.trim_matches('.');
+    let prefix = format!("pr.u.{:08x}", nonce);
+    let min_len = prefix.len() + 1 + clean_zone.len();
+    let clamped_target = target_fqdn_len.min(253);
+    if clamped_target <= min_len {
+        return format!("{}.{}", prefix, clean_zone);
+    }
+
+    let mut rem = clamped_target - min_len - 1;
+    let mut out = String::with_capacity(clamped_target);
+    out.push_str(&prefix);
+    out.push('.');
+
+    let mut ch_idx = 0usize;
+    const PAD_CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    while rem > 0 {
+        let label_len = if rem <= 63 {
+            rem
+        } else if rem == 64 {
+            62
+        } else {
+            63
+        };
+        for _ in 0..label_len {
+            out.push(PAD_CHARS[ch_idx % PAD_CHARS.len()] as char);
+            ch_idx += 1;
+        }
+        rem -= label_len;
+        if rem > 0 {
+            out.push('.');
+            rem -= 1;
+        }
+    }
+    out.push('.');
+    out.push_str(clean_zone);
+    out
+}
+
 #[derive(Debug, Clone)]
 pub struct ParsedDnsQuery {
     pub tx_id: u16,
@@ -286,8 +375,9 @@ pub fn parse_dns_txt_response(data: &[u8]) -> Option<Vec<u8>> {
 
     let flags = u16::from_be_bytes([data[2], data[3]]);
     let rcode = flags & 0x000F;
-    if rcode != 0 {
-        return None; // Non-zero RCODE
+    let truncated = (flags & 0x0200) != 0;
+    if rcode != 0 || truncated {
+        return None; // Non-zero RCODE or truncated UDP DNS packet
     }
 
     let qdcount = u16::from_be_bytes([data[4], data[5]]) as usize;
@@ -388,5 +478,37 @@ mod tests {
 
         let extracted = parse_dns_txt_response(&resp_bytes).expect("Response parsing failed");
         assert_eq!(extracted, mock_txt_data);
+    }
+
+    #[test]
+    fn test_dl_probe_raw_8bit_and_ul_probe_qname() {
+        let nonce = 0xDEADBEEF;
+        let payload = build_dl_probe_payload(nonce, 1050);
+        assert!(verify_dl_probe_payload(&payload, nonce, 1050));
+        assert!(!verify_dl_probe_payload(&payload, nonce ^ 1, 1050));
+
+        // Simulate raw 8-bit TXT roundtrip including 0x00..0xFF bytes > 255B across character-strings
+        let mut wire_txt = Vec::with_capacity(1 + payload.len());
+        wire_txt.push(0xFE);
+        wire_txt.extend_from_slice(&payload);
+
+        let qname = build_ul_probe_qname(nonce, 253, "t1.anet-project.org");
+        assert_eq!(qname.len(), 253);
+        for lbl in qname.split('.') {
+            assert!(!lbl.is_empty() && lbl.len() <= 63);
+        }
+        // Test edge boundary where rem == 64 (14 + 1 + 19 + 1 + 64 = 99)
+        let q64 = build_ul_probe_qname(nonce, 99, "t1.anet-project.org");
+        assert_eq!(q64.len(), 99);
+        for lbl in q64.split('.') {
+            assert!(!lbl.is_empty() && lbl.len() <= 63);
+        }
+
+        let query_bytes = build_doh_query(&qname, 0x4242);
+        let parsed = parse_dns_query(&query_bytes).unwrap();
+        let resp_bytes = build_dns_txt_response(&query_bytes, &parsed, Some(&wire_txt), 0);
+        let extracted = parse_dns_txt_response(&resp_bytes).unwrap();
+        assert_eq!(extracted[0], 0xFE);
+        assert!(verify_dl_probe_payload(&extracted[1..], nonce, 1050));
     }
 }
