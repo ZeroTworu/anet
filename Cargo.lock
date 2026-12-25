@@ -483,6 +483,7 @@ dependencies = [
  "flate2",
  "foreign-types",
  "futures",
+ "h2",
  "http",
  "log",
  "poem-openapi",
