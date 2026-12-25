@@ -144,6 +144,7 @@ pub struct ServerCoreConfig {
     /// Если не задана — используется значение `[wrtc].bwe_mode` (по умолчанию `"twcc"`).
     pub wrtc_bwe: Option<String>,
     pub imap_dsn: Option<String>,
+    pub maild_dsn: Option<String>,
 }
 
 impl Default for ServerCoreConfig {
@@ -169,6 +170,7 @@ impl Default for ServerCoreConfig {
             wrtc_mode: None,
             wrtc_bwe: None,
             imap_dsn: None,
+            maild_dsn: None,
         }
     }
 }
@@ -537,6 +539,78 @@ impl Default for ImapServerConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct MaildServerConfig {
+    pub maild_dsn: Option<String>,
+    pub root_dir: String,
+    pub path_domain_sep: String,
+    pub slot_name_template: String,
+    pub hs_name_template: String,
+    pub dir_name_template: String,
+    pub ring_slots: usize,
+    pub max_batch_kb: usize,
+    pub batch_coalesce_ms: u64,
+    pub workers_per_dir: usize,
+    pub upload_slots_per_account: usize,
+    pub max_inflight: usize,
+    pub meta_rps_budget: usize,
+    pub poll_active_ms: u64,
+    pub poll_quiet_ms: u64,
+    pub poll_active_window_ms: u64,
+    pub handshake_poll_ms: u64,
+    pub session_ttl_ms: u64,
+    pub handshake_stale_ttl_ms: u64,
+    pub command_timeout_ms: u64,
+    pub throttle_backoff_ms: u64,
+    pub tx_queue_capacity: usize,
+    pub cleanup_interval_ms: u64,
+    pub padding_buckets: String,
+}
+
+impl Default for MaildServerConfig {
+    fn default() -> Self {
+        Self {
+            maild_dsn: None,
+            root_dir: anet_common::maild::DEFAULT_MAILD_ROOT_DIR.to_string(),
+            path_domain_sep: anet_common::maild::DEFAULT_MAILD_DOMAIN_SEP.to_string(),
+            slot_name_template: anet_common::maild::DEFAULT_MAILD_SLOT_TEMPLATE.to_string(),
+            hs_name_template: anet_common::maild::DEFAULT_MAILD_HS_TEMPLATE.to_string(),
+            dir_name_template: anet_common::maild::DEFAULT_MAILD_DIR_TEMPLATE.to_string(),
+            ring_slots: 16,
+            max_batch_kb: 256,
+            batch_coalesce_ms: 15,
+            workers_per_dir: 4,
+            upload_slots_per_account: 4,
+            max_inflight: 8,
+            meta_rps_budget: 14,
+            poll_active_ms: 120,
+            poll_quiet_ms: 2000,
+            poll_active_window_ms: 5000,
+            handshake_poll_ms: 250,
+            session_ttl_ms: 180_000,
+            handshake_stale_ttl_ms: 60_000,
+            command_timeout_ms: 20_000,
+            throttle_backoff_ms: 10_000,
+            tx_queue_capacity: 256,
+            cleanup_interval_ms: 30_000,
+            padding_buckets: String::new(),
+        }
+    }
+}
+
+impl MaildServerConfig {
+    pub fn to_path_naming(&self) -> anet_common::maild::MaildPathNaming {
+        anet_common::maild::MaildPathNaming {
+            root_dir: self.root_dir.clone(),
+            path_domain_sep: self.path_domain_sep.clone(),
+            slot_name_template: self.slot_name_template.clone(),
+            hs_name_template: self.hs_name_template.clone(),
+            dir_name_template: self.dir_name_template.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct Config {
     #[serde(default)]
     pub network: NetworkConfig,
@@ -576,6 +650,8 @@ pub struct Config {
 
     #[serde(default)]
     pub imap: ImapServerConfig,
+    #[serde(default)]
+    pub maild: MaildServerConfig,
 }
 
 #[derive(Debug, Parser)]
@@ -706,5 +782,40 @@ mod tests {
         assert_eq!(custom_cfg.ahttp.coalesce_gap_timeout_us, 1500);
         assert_eq!(custom_cfg.ahttp.session_id_header, "X-Client-Token");
         assert_eq!(custom_cfg.ahttp.effective_session_id_query_param(), "sid");
+    }
+
+    #[test]
+    fn maild_server_config_defaults_and_overrides() {
+        let default_cfg: Config = toml::from_str("").unwrap();
+        assert_eq!(default_cfg.maild.ring_slots, 16);
+        assert_eq!(default_cfg.maild.max_batch_kb, 256);
+        assert_eq!(default_cfg.maild.upload_slots_per_account, 4);
+        assert_eq!(default_cfg.maild.max_inflight, 8);
+        assert_eq!(
+            default_cfg.maild.root_dir,
+            anet_common::maild::DEFAULT_MAILD_ROOT_DIR
+        );
+
+        let custom_toml = r#"
+            [maild]
+            maild_dsn = "maild://a%40mail.ru:pw@cloud.mail.ru"
+            root_dir = "/Vault/Ring"
+            path_domain_sep = "custom-sep"
+            ring_slots = 32
+            max_batch_kb = 128
+            upload_slots_per_account = 2
+            max_inflight = 6
+        "#;
+        let custom_cfg: Config = toml::from_str(custom_toml).unwrap();
+        assert_eq!(
+            custom_cfg.maild.maild_dsn.as_deref(),
+            Some("maild://a%40mail.ru:pw@cloud.mail.ru")
+        );
+        assert_eq!(custom_cfg.maild.root_dir, "/Vault/Ring");
+        assert_eq!(custom_cfg.maild.path_domain_sep, "custom-sep");
+        assert_eq!(custom_cfg.maild.ring_slots, 32);
+        assert_eq!(custom_cfg.maild.max_batch_kb, 128);
+        assert_eq!(custom_cfg.maild.upload_slots_per_account, 2);
+        assert_eq!(custom_cfg.maild.max_inflight, 6);
     }
 }

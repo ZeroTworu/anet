@@ -294,6 +294,10 @@ impl AuthHandler {
         })
     }
 
+    pub fn ephemeral_public_bytes(&self) -> [u8; 32] {
+        PublicKey::from(&self.ephemeral_secret).to_bytes()
+    }
+
     pub async fn authenticate(
         &self,
         channel: &dyn AuthChannel,

@@ -57,6 +57,7 @@ pub enum ProbeProtocol {
     Ahttp,
     Wrtc,
     Imap,
+    Maild,
 }
 
 impl ProbeProtocol {
@@ -69,6 +70,7 @@ impl ProbeProtocol {
             ProbeProtocol::Ahttp => "AHTTP",
             ProbeProtocol::Wrtc => "WRTC",
             ProbeProtocol::Imap => "IMAP",
+            ProbeProtocol::Maild => "MAILD",
         }
     }
 
@@ -80,6 +82,7 @@ impl ProbeProtocol {
             "ahttp" | "http" | "https" => ProbeProtocol::Ahttp,
             "wrtc" => ProbeProtocol::Wrtc,
             "imap" | "imaps" => ProbeProtocol::Imap,
+            "maild" | "mailds" => ProbeProtocol::Maild,
             _ => ProbeProtocol::Quic,
         }
     }
@@ -1254,6 +1257,48 @@ async fn probe_imap(target: &ProbeTarget, timeout_dur: Duration) -> Result<(u32,
     ))
 }
 
+async fn probe_maild(target: &ProbeTarget, timeout_dur: Duration) -> Result<(u32, u32, String)> {
+    let host_port = if target.host_port.is_empty() {
+        "dispatcher.cloud.mail.ru:443".to_string()
+    } else {
+        target.host_port.clone()
+    };
+    let tls_cfg = crate::boring_tls::get_default_tls_config();
+    let profile = BrowserProfile::with_tls_config(tls_cfg);
+    let client = profile
+        .build_reqwest_builder(std::sync::Arc::new(reqwest::cookie::Jar::default()))?
+        .timeout(timeout_dur)
+        .connect_timeout(timeout_dur)
+        .pool_max_idle_per_host(2)
+        .no_proxy()
+        .build()?;
+    let tcp_pure_fut = measure_tcp_connect_rtt(&host_port, Duration::from_millis(800));
+    let http_fut = async {
+        let full_started = Instant::now();
+        let req = profile.apply_to_reqwest(
+            client.get("https://dispatcher.cloud.mail.ru/m"),
+            Some("https://cloud.mail.ru"),
+            Some("https://cloud.mail.ru/"),
+        );
+        let resp = req.send().await.context("Mail.ru dispatcher request failed")?;
+        let status = resp.status();
+        let body = resp.bytes().await?;
+        let full_rtt = full_started.elapsed().as_millis().max(1) as u32;
+        Ok::<(reqwest::StatusCode, Bytes, u32), anyhow::Error>((status, body, full_rtt))
+    };
+    let (tcp_pure_opt, http_res) = tokio::join!(tcp_pure_fut, http_fut);
+    let (status, body, full_rtt) = http_res?;
+    if !status.is_success() || body.is_empty() {
+        return Err(anyhow!("Mail.ru dispatcher returned HTTP {}", status));
+    }
+    let pure_rtt = tcp_pure_opt.unwrap_or(full_rtt).min(full_rtt);
+    Ok((
+        pure_rtt,
+        full_rtt,
+        format!("MAILD OK ({} / {} ms)", full_rtt, pure_rtt),
+    ))
+}
+
 pub async fn probe_single_target(
     target: &ProbeTarget,
     timeout_dur: Duration,
@@ -1268,6 +1313,7 @@ pub async fn probe_single_target(
             ProbeProtocol::Ahttp => probe_ahttp(target, timeout_dur).await,
             ProbeProtocol::Wrtc => probe_wrtc(target, timeout_dur).await,
             ProbeProtocol::Imap => probe_imap(target, timeout_dur).await,
+            ProbeProtocol::Maild => probe_maild(target, timeout_dur).await,
         }
     };
     let res = match timeout(hard_limit, inner_fut).await {
@@ -1704,6 +1750,7 @@ pub fn extract_probe_targets_from_toml(raw_toml: &str) -> Vec<ProbeTarget> {
                 "ssh" => 22,
                 "vnc" => 5900,
                 "imap" | "imaps" => 993,
+                "maild" | "mailds" => 443,
                 _ => 443,
             });
             let hp = format!("{}:{}", host, port);

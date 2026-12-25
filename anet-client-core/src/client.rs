@@ -796,6 +796,7 @@ impl AnetClient {
 
         let is_wrtc_proto = matches!(server.mode(), Ok(TransportMode::Wrtc));
         let is_imap_proto = matches!(server.mode(), Ok(TransportMode::Imap));
+        let is_maild_proto = matches!(server.mode(), Ok(TransportMode::Maild));
 
         // Внутритуннельный генератор ICMP Echo Request для универсального измерения честного RTT
         // и реальной сквозной связности «РФ / Мир» внутри туннеля (включая Android с addDisallowedApplication).
@@ -805,7 +806,7 @@ impl AnetClient {
             let probe_shutdown = shutdown_notify.clone();
             let probe_start_time = session_start;
             let probe_last_rtt = last_rtt_us.clone();
-            let ping_interval = if is_imap_proto {
+            let ping_interval = if is_imap_proto || is_maild_proto {
                 // В режиме IMAP не шлем холостые письма каждые 2 секунды, чтобы не триггерить анти-спам лимит THROTTLED
                 Duration::from_secs(config_clone.connectivity.ping_interval_secs.clamp(10, 30))
             } else {
@@ -928,7 +929,7 @@ impl AnetClient {
                 // 3. В режимах WRTC и IMAP отклоняем QUIC (UDP:443) через ICMP Port Unreachable,
                 // чтобы YouTube и браузеры за 0.05 мс переходили на TCP:443 (HTTP/2) с автоматическим TCP MSS Clamping
                 // и коалесценцией батчей
-                if (is_wrtc_proto || is_imap_proto) && is_quic_udp_443_packet(pkt) {
+                if (is_wrtc_proto || is_imap_proto || is_maild_proto) && is_quic_udp_443_packet(pkt) {
                     if let Some(reject) = build_reject_packet(pkt) {
                         let _ = tx_to_tun_dns.try_send(reject);
                     }

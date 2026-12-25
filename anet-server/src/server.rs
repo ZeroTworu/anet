@@ -5,7 +5,7 @@ use crate::config::Config;
 use crate::control_plane::run_heartbeat;
 use crate::ip_pool::IpPool;
 use crate::multikey_udp_socket::TempDHInfo;
-use crate::servers::{http_stream, imap, quic, ssh, vnc, websocket, wrtc};
+use crate::servers::{http_stream, imap, maild, quic, ssh, vnc, websocket, wrtc};
 use crate::shaper::Shaper;
 use crate::utils::extract_ip_dst;
 
@@ -310,6 +310,32 @@ impl ANetServer {
             info!("[IMAP Server] IMAP transport is not configured (no imap_dsn in [server] or [imap])");
         }
 
+        let effective_maild_dsn = self
+            .cfg
+            .server
+            .maild_dsn
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.cfg
+                    .maild
+                    .maild_dsn
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+            });
+        if effective_maild_dsn.is_some() {
+            let c = self.cfg.clone();
+            let rg = self.registry.clone();
+            let tx = client_pkt_tx.clone();
+            let auth = self.auth_handler_core.clone();
+            handle_collection.push(tokio::spawn(async move {
+                if let Err(e) = maild::run_maild_server(c, rg, tx, auth).await {
+                    error!("Fatal error: [MAILD] Server halted: {}", e);
+                }
+            }));
+        } else {
+            info!("[Maild Server] Mail.ru Cloud transport is not configured (no maild_dsn in [server] or [maild])");
+        }
         join_all(handle_collection).await;
         Ok(())
     }

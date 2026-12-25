@@ -258,6 +258,64 @@ impl Default for ImapConfig {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct MaildConfig {
+    pub root_dir: String,
+    pub path_domain_sep: String,
+    pub slot_name_template: String,
+    pub hs_name_template: String,
+    pub dir_name_template: String,
+    pub ring_slots: usize,
+    pub max_batch_kb: usize,
+    pub batch_coalesce_ms: u64,
+    pub workers_per_dir: usize,
+    pub max_inflight: usize,
+    pub poll_active_ms: u64,
+    pub poll_quiet_ms: u64,
+    pub poll_active_window_ms: u64,
+    pub command_timeout_ms: u64,
+    pub throttle_backoff_ms: u64,
+    pub tx_queue_capacity: usize,
+    pub padding_buckets: String,
+}
+
+impl Default for MaildConfig {
+    fn default() -> Self {
+        Self {
+            root_dir: anet_common::maild::DEFAULT_MAILD_ROOT_DIR.to_string(),
+            path_domain_sep: anet_common::maild::DEFAULT_MAILD_DOMAIN_SEP.to_string(),
+            slot_name_template: anet_common::maild::DEFAULT_MAILD_SLOT_TEMPLATE.to_string(),
+            hs_name_template: anet_common::maild::DEFAULT_MAILD_HS_TEMPLATE.to_string(),
+            dir_name_template: anet_common::maild::DEFAULT_MAILD_DIR_TEMPLATE.to_string(),
+            ring_slots: 16,
+            max_batch_kb: 256,
+            batch_coalesce_ms: 15,
+            workers_per_dir: 4,
+            max_inflight: 8,
+            poll_active_ms: 100,
+            poll_quiet_ms: 2000,
+            poll_active_window_ms: 5000,
+            command_timeout_ms: 20_000,
+            throttle_backoff_ms: 10_000,
+            tx_queue_capacity: 256,
+            padding_buckets: String::new(),
+        }
+    }
+}
+
+impl MaildConfig {
+    pub fn to_path_naming(&self) -> anet_common::maild::MaildPathNaming {
+        anet_common::maild::MaildPathNaming {
+            root_dir: self.root_dir.clone(),
+            path_domain_sep: self.path_domain_sep.clone(),
+            slot_name_template: self.slot_name_template.clone(),
+            hs_name_template: self.hs_name_template.clone(),
+            dir_name_template: self.dir_name_template.clone(),
+        }
+    }
+}
+
 // структура для точечного описания серверов в массиве [[servers]]
 #[derive(Debug, Clone, Deserialize)]
 pub struct ServerConfig {
@@ -455,6 +513,7 @@ impl ServerConfig {
             Some("http") | Some("https") => Ok(TransportMode::Ahttp),
             Some("wrtc") => Ok(TransportMode::Wrtc),
             Some("imap") | Some("imaps") => Ok(TransportMode::Imap),
+            Some("maild") | Some("mailds") => Ok(TransportMode::Maild),
             Some(scheme) => anyhow::bail!("unsupported server DSN scheme '{scheme}'"),
             None => anyhow::bail!("server DSN '{}' has no scheme", self.dsn),
         }
@@ -865,6 +924,7 @@ impl ServerConfig {
             "ssh" => 22,
             "vnc" => 5900,
             "imap" | "imaps" => 993,
+            "maild" | "mailds" => 443,
             "quic" => 443,
             _ => 0,
         });
@@ -885,6 +945,7 @@ impl ServerConfig {
                 TransportMode::Ahttp => "AHTTP",
                 TransportMode::Wrtc => "WRTC",
                 TransportMode::Imap => "IMAP",
+                TransportMode::Maild => "MAILD",
             };
 
             format!("{}:{}", host, mode_str)
@@ -1371,6 +1432,8 @@ pub struct CoreConfig {
 
     #[serde(default)]
     pub imap: ImapConfig,
+    #[serde(default)]
+    pub maild: MaildConfig,
 }
 
 impl CoreConfig {
@@ -1488,6 +1551,12 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(imaps_no_port.mode().unwrap(), TransportMode::Imap);
+        let maild_srv = ServerConfig {
+            dsn: "maild://user%40mail.ru:pass@cloud.mail.ru".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(maild_srv.mode().unwrap(), TransportMode::Maild);
+        assert_eq!(maild_srv.host_port().unwrap(), ("cloud.mail.ru".to_string(), 443));
         assert_eq!(imaps_no_port.endpoint().unwrap(), "imap.yandex.ru:993");
     }
 

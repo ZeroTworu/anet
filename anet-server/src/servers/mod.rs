@@ -5,3 +5,4 @@ pub mod websocket;
 pub mod http_stream;
 pub mod wrtc;
 pub mod imap;
+pub mod maild;

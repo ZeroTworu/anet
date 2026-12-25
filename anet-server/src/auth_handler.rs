@@ -311,6 +311,20 @@ impl ServerAuthHandler {
         self.server_signing_key.verifying_key().to_bytes()
     }
 
+    pub fn peek_dh_client_pub(&self, packet: &[u8]) -> Option<[u8; 32]> {
+        let msg = self
+            .decode_obfuscated_packet(Bytes::copy_from_slice(packet))
+            .ok()?;
+        match msg.content {
+            Some(Content::DhClientExchange(req)) => req.public_key.as_slice().try_into().ok(),
+            _ => None,
+        }
+    }
+
+    pub fn get_temp_shared_key(&self, remote_addr: &SocketAddr) -> Option<[u8; 32]> {
+        self.temp_dh_map.get(remote_addr).map(|entry| entry.shared_key)
+    }
+
     pub fn is_probe_packet(&self, packet: &[u8]) -> bool {
         if packet.len() < NONCE_LEN + 16 {
             return false;

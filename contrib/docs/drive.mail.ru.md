@@ -128,7 +128,7 @@
 
 ### 4.1. Двухуровневая аутентификация
 1. **Транспортный доступ к Облаку:**
-   * На `anet-server` настраивается пул из `M >= 1` аккаунтов (`mailru://email:app_password` → OAuth `o2.mail.ru/token`, `client_id=cloud-win`).
+   * На `anet-server` настраивается пул из `M >= 1` аккаунтов (`maild://email:app_password` → OAuth `o2.mail.ru/token`, `client_id=cloud-win`).
    * Клиенты получают от `anet-auth` (или через конфиг) подмножество `1..K` аккаунтов из пула. Несколько клиентов могут делить один и тот же аккаунт.
 2. **Криптографический ASTP Handshake (`Ephemeral Blind Rendezvous`):**
    * Вместо общей папки `hs/` с открытыми ID используется настраиваемая нейтральная директория входа (например `root_dir = "/Archive/Sync"` или путь из конфига) и **слепое одноразовое именование**:
@@ -201,34 +201,34 @@
 ## 7. План реализации в Rust (`anet`)
 
 ### Этап 1. Конфигурация и общий протокольный слой (`anet-common`)
-1. Добавить структуры конфигурации транспорта `MailruCloudConfig` (для `client.toml` / `server.toml` / DSN `mailru://...`):
+1. Добавить структуры конфигурации транспорта `MaildConfig` (для `client.toml` / `server.toml` / DSN `maild://...`):
    * аккаунты (`email`, `app_password`), `root_dir`, `path_domain_sep` (дефолт в конфиге), `slot_name_template`, `ring_slots = 16`, `max_batch_kb = 256`, `workers_per_dir = 4`, `max_inflight = 8`, `poll_active_ms = 50..100`, `poll_quiet_ms = 500..800` (и `2000` при мультиклиенте), `padding_buckets`.
 2. Вынести общий движок кольцевого окна **`RingWindowState`** (O(1) tracking `seen_seqs` + `contiguous_seq`, выдача свободного слота при `ring_seq - ack_seq < max_inflight`, защита от затирания при OOO).
 3. Расширить внутренний служебный заголовок зашифрованного ASTP-блока (или служебный TLV внутри батча) полями `ring_seq`, `ring_ack`, `poll_hint_ms` — **строго внутри AEAD-шифротекста**, без открытых заголовков в файле.
 4. Добавить поддержку `LARGE_PACKET_LEN_SENTINEL` для батчей до `256 KiB` (уже введено для `imap`, переиспользовать напрямую).
 
 ### Этап 2. HTTP-клиент Облака Mail.ru (`anet-common` / `anet-client-core` / `anet-server`)
-1. Реализовать `MailruCloudClient` поверх существующего в проекте `reqwest` (`reqwest-boring` — TLS/JA3 от BoringSSL) с пулом Keep-Alive:
+1. Реализовать `MaildCloudClient` поверх существующего в проекте `reqwest` (`reqwest-boring` — TLS/JA3 от BoringSSL) с пулом Keep-Alive:
    * `OAuth` менеджер (`o2.mail.ru/token`, `client_id=cloud-win`, кеш токена и автообновление через `refresh_token`).
    * `ShardCache` (`dispatcher.cloud.mail.ru/{m,u,d}`, TTL `300s`, авто-инвалидация при ошибках шарда).
    * Базовые операции: `ensure_dir` (`folder/add` с `conflict=strict`), `remove_path` (`file/remove`), `list_folder` (`folder`), `upload_chunk` (`PUT uploader` + `file/add` с `conflict=rewrite`), `download_chunk` (`GET download_base`).
    * Централизованный парсер ответов с детектом HTML-капчи (`text/html` / ведущий `<` даже при HTTP 200), `HTTP 429`, API-кодов 401/429 и экспоненциальным backoff.
 
 ### Этап 3. Клиентский транспорт (`anet-client-core`)
-1. Реализовать `MailruCloudTransport`:
+1. Реализовать `MaildCloudTransport`:
    * `Ephemeral Blind Rendezvous` рукопожатие через `ClientAuthHandler` + деривация `dir_name(acc_i, "up"/"dn")` из `(shared_key, config.path_domain_sep, acc_id)`.
    * Подключение единого `PacketBatcher` (с `prio_queue` fast-lane для DNS/ICMP/SYN/ACK и адаптивным flush: мелкие интерактивные батчи 4–96 KiB уходят немедленно, под потоком коалесцируются до `256 KiB`).
    * Поддержка `1` аккаунта и `Active-Active Striping` по `K_acc` аккаунтам (через bind-фрейм), адаптивный поллер `dn` с учётом серверного `poll_hint_ms`.
 
 ### Этап 4. Серверный транспорт (`anet-server`)
-1. Реализовать `anet-server/src/servers/mailru_cloud.rs`:
+1. Реализовать `anet-server/src/servers/maild.rs`:
    * `AccountScheduler` на каждый аккаунт пула: лимит `4` параллельных `PUT`, Fair/Deficit Round-Robin очередь по клиентам, единый RPS-бюджет на мета-запросы.
    * Поллинг входной директории для новых рукопожатий → `fake_addr_from_cli_id` → `ServerAuthHandler` → `registry.finalize_client` + создание колец сессии.
    * `Activity-Weighted` поллер по `up` активных/спящих сессий + расчёт `poll_hint_ms` для клиентов + `run_client_downlink_batcher`.
    * GC удаляющий протухшие `sess` (по `session_timeout`) и брошенные handshake-файлы (> 60s).
 
 ### Этап 5. Интеграция в CLI / GUI / Auth и верификация
-1. Подключить выбор/парсинг транспорта `mailru` в `anet-client-cli`, `anet-client-gui`, `anet-mobile` и конфигах `anet-auth` (`pool_ids` / выдача подмножества аккаунтов).
+1. Подключить выбор/парсинг транспорта `maild` в `anet-client-cli`, `anet-client-gui`, `anet-mobile` и конфигах `anet-auth` (`pool_ids` / выдача подмножества аккаунтов).
 2. Проверить сборку `cargo check --workspace` и `cargo test`.
 3. Провести интеграционный прогон клиент ↔ сервер через реальный `TUN` на 1 аккаунте и на пуле из `2+` аккаунтов с `iperf3` + параллельными `ping`/DNS + одновременным подключением `N >= 3` клиентов.
 

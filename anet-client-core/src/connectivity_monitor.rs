@@ -163,6 +163,7 @@ impl NodeProbeMonitor {
                         "ssh" => 22,
                         "vnc" => 5900,
                         "imap" | "imaps" => 993,
+                        "maild" | "mailds" => 443,
                         _ => 443,
                     });
                     out.push((host.to_string(), port));
