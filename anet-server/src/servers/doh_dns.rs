@@ -13,7 +13,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use bytes::Bytes;
 use dashmap::DashMap;
-use log::{debug, info, warn};
+use log::{info, warn};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::net::SocketAddr;
@@ -624,7 +624,6 @@ async fn pop_downlink_payload(
                 } else if frame.raw_frame.len() <= max_wire_frame_len {
                     frame.sent_at = now;
                     frame.retries += 1;
-                    state.total_dl_retrans += 1;
                     retransmit_raw = Some(frame.raw_frame.clone());
                     break;
                 }
@@ -649,6 +648,7 @@ async fn pop_downlink_payload(
         }
 
         if let Some(raw_frame) = retransmit_raw {
+            state.total_dl_retrans += 1;
             if let Some(qhash) = qname_hash {
                 state.record_recent_query(qhash, Some(raw_frame.clone()), recent_cap);
             }
