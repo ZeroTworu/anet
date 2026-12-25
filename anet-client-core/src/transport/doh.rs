@@ -782,6 +782,7 @@ impl DohDownlinkState {
 struct DohPollPacer {
     last_activity_ms: AtomicU64,
     consecutive_empty: AtomicU32,
+    download_burst_epoch: AtomicU64,
     low_burst_notify: Notify,
     all_burst_notify: Notify,
     active_window_ms: u64,
@@ -797,6 +798,7 @@ impl DohPollPacer {
         Self {
             last_activity_ms: AtomicU64::new(now_epoch_ms()),
             consecutive_empty: AtomicU32::new(0),
+            download_burst_epoch: AtomicU64::new(0),
             low_burst_notify: Notify::new(),
             all_burst_notify: Notify::new(),
             active_window_ms: cfg.poll_active_window_ms.max(100),
@@ -810,7 +812,7 @@ impl DohPollPacer {
     fn mark_uplink_activity(&self) {
         self.last_activity_ms.store(now_epoch_ms(), Ordering::Release);
         self.consecutive_empty.store(0, Ordering::Release);
-        // Only wake the lower-index poll workers during upload activity to avoid 250-QPS empty poll floods.
+        // Only wake the lower-index poll workers during upload activity to avoid empty poll floods.
         self.low_burst_notify.notify_waiters();
     }
 
@@ -818,9 +820,15 @@ impl DohPollPacer {
         self.last_activity_ms.store(now_epoch_ms(), Ordering::Release);
         self.consecutive_empty.store(0, Ordering::Release);
         if more_data_pending {
+            // Publish the epoch before notifying so poll workers cannot miss a wakeup.
+            self.download_burst_epoch.fetch_add(1, Ordering::AcqRel);
             self.low_burst_notify.notify_waiters();
             self.all_burst_notify.notify_waiters();
         }
+    }
+
+    fn download_burst_epoch(&self) -> u64 {
+        self.download_burst_epoch.load(Ordering::Acquire)
     }
 
     fn is_within_active_window(&self) -> bool {
@@ -846,6 +854,80 @@ impl DohPollPacer {
                 .min(self.idle_max_ms);
             Duration::from_millis(delay)
         }
+    }
+}
+
+/// Per-worker burst gate for high-concurrency poll workers.
+///
+/// High-burst workers stay parked on `all_burst_notify` unless the server has
+/// signalled `MORE_DATA_PENDING`. `seen_epoch` lets a worker detect a burst
+/// epoch bump that raced with its own completed poll, closing the lost-wakeup
+/// window between finishing a response and parking.
+struct HighBurstGate {
+    active: bool,
+    seen_epoch: u64,
+}
+
+impl HighBurstGate {
+    fn new(pacer: &DohPollPacer) -> Self {
+        Self {
+            active: false,
+            seen_epoch: pacer.download_burst_epoch(),
+        }
+    }
+
+    fn observe_epoch(&mut self, epoch: u64) -> bool {
+        if epoch != self.seen_epoch {
+            self.seen_epoch = epoch;
+            self.active = true;
+        }
+        self.active
+    }
+
+    /// Record the result of this worker's last poll. A final/empty response
+    /// deactivates the worker; if another worker concurrently saw
+    /// `MORE_DATA_PENDING`, the next `wait_for_burst` observes the newer epoch
+    /// and keeps this worker hot.
+    fn on_poll_result(&mut self, more_data_pending: bool) {
+        self.active = more_data_pending;
+    }
+
+    /// Wait until a downlink burst is pending. Returns `false` when shutdown
+    /// was requested before any burst arrived.
+    async fn wait_for_burst(
+        &mut self,
+        pacer: &DohPollPacer,
+        shutdown_flag: &AtomicBool,
+        shutdown_notify: &Notify,
+    ) -> bool {
+        if self.observe_epoch(pacer.download_burst_epoch()) {
+            return true;
+        }
+
+        let wake = pacer.all_burst_notify.notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
+
+        let shutdown = shutdown_notify.notified();
+        tokio::pin!(shutdown);
+        shutdown.as_mut().enable();
+
+        // Re-check after registering to close the lost-wakeup race.
+        if self.observe_epoch(pacer.download_burst_epoch()) {
+            return true;
+        }
+        if shutdown_flag.load(Ordering::Acquire) {
+            return false;
+        }
+
+        tokio::select! {
+            _ = &mut wake => {
+                self.seen_epoch = pacer.download_burst_epoch();
+                self.active = true;
+            }
+            _ = &mut shutdown => return false,
+        }
+        !shutdown_flag.load(Ordering::Acquire)
     }
 }
 
@@ -1108,7 +1190,8 @@ impl UplinkArqState {
 }
 
 /// Processes a DNS response body (from either a `poll.` query or a piggybacked Uplink chunk query).
-/// Returns `Ok(true)` if downlink tunnel packet(s) were received (including buffered out-of-order frames).
+/// Returns `Ok(true)` when the server flagged MORE_DATA_PENDING (the poll worker should
+/// immediately issue the next poll), or `Ok(false)` for a final/empty/ACK-only response.
 #[allow(clippy::too_many_arguments)]
 async fn process_downlink_dns_body(
     body: &[u8],
@@ -1214,7 +1297,9 @@ async fn process_downlink_dns_body(
             .map_err(|_| anyhow::anyhow!("Tunnel writer stream closed"))?;
     }
 
-    Ok(true)
+    // Return the server's MORE_DATA_PENDING flag so poll workers know whether
+    // they should immediately issue another poll or park/wait for new activity.
+    Ok(more_data_pending)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2288,7 +2373,7 @@ async fn probe_single_resolver(
 
     let max_dl_bytes = passed_dl
         .saturating_sub(DNS_PROBE_DL_QNAME_MARGIN)
-        .clamp(200, 1024);
+        .clamp(200, 1100);
     let avg_rtt = ((dl_rtt + ul_rtt) / 2).clamp(5, 2000);
 
     Some((
@@ -3162,31 +3247,34 @@ impl ClientTransport for DohTransport {
                     let mut err_backoff_ms = err_min_ms;
                     let is_burst_worker = worker_id >= poll_idle_concurrency;
                     let is_high_burst_worker = worker_id >= pacer.uplink_wake_workers;
+                    // High concurrency workers only stay hot while the server has a
+                    // downlink backlog (MORE_DATA_PENDING). Epoch tracking prevents lost
+                    // notifications between a worker finishing a poll and parking on Notify.
+                    let mut high_burst_gate = HighBurstGate::new(&pacer);
 
                     loop {
                         if rx_shutdown_flag.load(Ordering::Acquire) {
                             break;
                         }
 
-                        if (is_burst_worker && !pacer.is_within_active_window())
-                            || is_high_burst_worker
-                        {
-                            let wake = if is_high_burst_worker {
-                                pacer.all_burst_notify.notified()
-                            } else {
-                                pacer.low_burst_notify.notified()
-                            };
-                            if is_high_burst_worker || !pacer.is_within_active_window() {
-                                tokio::pin!(wake);
-                                wake.as_mut().enable();
-                                if is_high_burst_worker || !pacer.is_within_active_window() {
-                                    tokio::select! {
-                                        _ = &mut wake => {}
-                                        _ = rx_shutdown_notify.notified() => break,
-                                    }
-                                    if rx_shutdown_flag.load(Ordering::Acquire) {
-                                        break;
-                                    }
+                        if is_high_burst_worker {
+                            if !high_burst_gate
+                                .wait_for_burst(&pacer, &rx_shutdown_flag, &rx_shutdown_notify)
+                                .await
+                            {
+                                break;
+                            }
+                        } else if is_burst_worker && !pacer.is_within_active_window() {
+                            let wake = pacer.low_burst_notify.notified();
+                            tokio::pin!(wake);
+                            wake.as_mut().enable();
+                            if !pacer.is_within_active_window() {
+                                tokio::select! {
+                                    _ = &mut wake => {}
+                                    _ = rx_shutdown_notify.notified() => break,
+                                }
+                                if rx_shutdown_flag.load(Ordering::Acquire) {
+                                    break;
                                 }
                             }
                         }
@@ -3233,24 +3321,18 @@ impl ClientTransport for DohTransport {
                                 )
                                 .await
                                 {
-                                    Ok(true) => {
-                                        // Received data or MORE_DATA_PENDING: immediately poll again
-                                    }
-                                    Ok(false) => {
-                                        if is_high_burst_worker
-                                            || (is_burst_worker && !pacer.is_within_active_window())
+                                    Ok(more_data_pending) => {
+                                        if is_high_burst_worker {
+                                            high_burst_gate.on_poll_result(more_data_pending);
+                                        }
+                                        if more_data_pending {
+                                            // Server still has queued downlink frames: immediately poll again
+                                        } else if is_high_burst_worker {
+                                            // Park on all_burst_notify (top of loop) until MORE_DATA_PENDING
+                                        } else if is_burst_worker
+                                            && !pacer.is_within_active_window()
                                         {
-                                            let wake = if is_high_burst_worker {
-                                                pacer.all_burst_notify.notified()
-                                            } else {
-                                                pacer.low_burst_notify.notified()
-                                            };
-                                            tokio::pin!(wake);
-                                            wake.as_mut().enable();
-                                            tokio::select! {
-                                                _ = &mut wake => {}
-                                                _ = rx_shutdown_notify.notified() => break,
-                                            }
+                                            // Park on low_burst_notify (top of loop)
                                         } else {
                                             let delay = pacer.on_empty_poll(is_burst_worker);
                                             tokio::select! {
@@ -3414,6 +3496,13 @@ mod tests {
 
         let pacer = DohPollPacer::new(&cfg);
         assert!(pacer.is_within_active_window());
+        assert_eq!(pacer.download_burst_epoch(), 0);
+        pacer.mark_uplink_activity();
+        assert_eq!(pacer.download_burst_epoch(), 0);
+        pacer.mark_downlink_activity(true);
+        assert_eq!(pacer.download_burst_epoch(), 1);
+        pacer.mark_downlink_activity(false);
+        assert_eq!(pacer.download_burst_epoch(), 1);
         assert_eq!(
             pacer.on_empty_poll(false),
             Duration::from_millis(cfg.poll_idle_min_interval_ms)
@@ -3422,6 +3511,114 @@ mod tests {
             pacer.on_empty_poll(true),
             Duration::from_millis(cfg.poll_burst_empty_interval_ms)
         );
+    }
+
+    #[tokio::test]
+    async fn test_high_burst_gate_wakeup_race_and_parking() {
+        let pacer = DohPollPacer::new(&DohConfig::default());
+        let shutdown_flag = AtomicBool::new(false);
+        let shutdown_notify = Notify::new();
+        let mut gate = HighBurstGate::new(&pacer);
+        assert!(!gate.active);
+
+        // Idle high-burst workers stay parked on a non-burst activity update.
+        assert!(tokio::time::timeout(
+            Duration::from_millis(30),
+            gate.wait_for_burst(&pacer, &shutdown_flag, &shutdown_notify),
+        )
+        .await
+        .is_err());
+        pacer.mark_downlink_activity(false);
+        assert!(tokio::time::timeout(
+            Duration::from_millis(30),
+            gate.wait_for_burst(&pacer, &shutdown_flag, &shutdown_notify),
+        )
+        .await
+        .is_err());
+
+        // Race: this worker's poll returned empty (final), but another worker
+        // concurrently saw MORE_DATA_PENDING and bumped the burst epoch.
+        gate.on_poll_result(false);
+        assert!(!gate.active);
+        pacer.mark_downlink_activity(true);
+        assert!(
+            gate.wait_for_burst(&pacer, &shutdown_flag, &shutdown_notify)
+                .await
+        );
+        assert!(gate.active);
+
+        // Sustained burst: while more data is pending this worker stays hot.
+        gate.on_poll_result(true);
+        assert!(
+            gate.wait_for_burst(&pacer, &shutdown_flag, &shutdown_notify)
+                .await
+        );
+        assert!(gate.active);
+
+        // Final empty response without a concurrent epoch bump parks the worker
+        // again instead of spinning empty polls.
+        gate.on_poll_result(false);
+        assert!(!gate.active);
+        assert!(tokio::time::timeout(
+            Duration::from_millis(30),
+            gate.wait_for_burst(&pacer, &shutdown_flag, &shutdown_notify),
+        )
+        .await
+        .is_err());
+
+        // Shutdown unblocks a parked worker.
+        let mut parked = HighBurstGate::new(&pacer);
+        shutdown_flag.store(true, Ordering::Release);
+        assert!(
+            !parked
+                .wait_for_burst(&pacer, &shutdown_flag, &shutdown_notify)
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn test_high_burst_gate_wakes_all_waiting_workers_on_burst() {
+        let pacer = Arc::new(DohPollPacer::new(&DohConfig::default()));
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let shutdown_notify = Arc::new(Notify::new());
+        let worker_count = 16usize;
+        let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut handles = Vec::new();
+
+        for _ in 0..worker_count {
+            let p = pacer.clone();
+            let f = shutdown_flag.clone();
+            let n = shutdown_notify.clone();
+            let w = woken.clone();
+            handles.push(tokio::spawn(async move {
+                let mut gate = HighBurstGate::new(&p);
+                assert!(gate.wait_for_burst(&p, &f, &n).await);
+                w.fetch_add(1, Ordering::AcqRel);
+            }));
+        }
+
+        // Give every worker time to register on all_burst_notify.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(woken.load(Ordering::Acquire), 0);
+
+        // A non-burst downlink packet must not wake parked high-burst workers.
+        pacer.mark_downlink_activity(false);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(woken.load(Ordering::Acquire), 0);
+
+        pacer.mark_downlink_activity(true);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while woken.load(Ordering::Acquire) < worker_count {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("all high-burst workers must wake on MORE_DATA_PENDING");
+        assert_eq!(woken.load(Ordering::Acquire), worker_count);
+
+        for handle in handles {
+            handle.await.unwrap();
+        }
     }
 
     #[test]

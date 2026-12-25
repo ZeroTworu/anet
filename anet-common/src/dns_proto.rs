@@ -11,7 +11,7 @@ pub const DNS_QCLASS_IN: u16 = 1;
 pub const EDNS0_UDP_SIZE: u16 = 1232;
 
 pub const DNS_PROBE_MIN_DL_RAW: usize = 320;
-pub const DNS_PROBE_MAX_DL_RAW: usize = 1050;
+pub const DNS_PROBE_MAX_DL_RAW: usize = 1130;
 pub const DNS_PROBE_MIN_DL_B64: usize = 260;
 pub const DNS_PROBE_MAX_DL_B64: usize = 780;
 pub const DNS_PROBE_DL_QNAME_MARGIN: usize = 64;
