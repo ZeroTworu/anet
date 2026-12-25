@@ -29,6 +29,8 @@ rand = {workspace = true}
 x25519-dalek = {workspace = true}
 ed25519-dalek = {workspace = true}
 sha2 = {workspace = true}
+hkdf = {workspace = true}
+ml-kem = {workspace = true}
 webrtc = { workspace = true }
 rtc = { workspace = true }
 http = { workspace = true }

@@ -1,7 +1,7 @@
 # Roadmap нереализованных задач ANet
 
-> Актуально на коммит `e75d5c6` (`master`: Wave 1 маскировки `@4812c43..@41428ab`, стабилизация WRTC `@d8ff92a`, Wave 1 transport fixes & pacing `@4ff7816`/`@086115e`, Akamai HTTP/2 `SETTINGS` + `patches/h2` + `boring 5.7.2` `trust_anchors`/MTC `@b933253`/`@30c1988`/`@cec5d53`, форк `patches/rtc-dtls` + строгий DER PKCS#8 + тесты Wave 1 `@e75d5c6`).
-> Выполненные пункты отмечены `[x]` с указанием точных коммитов; оставшиеся `[ ]` (живая сверка браузерных отпечатков, апгрейд `boring` > `5.7.2`, плановое обновление криптозависимостей в §2.5 и PQC-переход в §3) ожидают реализации.
+> Актуально на коммит `480cde9` (`master`: Wave 1 маскировки `@4812c43..@41428ab`, стабилизация WRTC `@d8ff92a`, Wave 1 transport fixes & pacing `@4ff7816`/`@086115e`, Akamai HTTP/2 `SETTINGS` + `patches/h2` + `boring 5.7.2` `trust_anchors`/MTC `@b933253`/`@30c1988`/`@cec5d53`, форк `patches/rtc-dtls` + строгий DER PKCS#8 + тесты Wave 1 `@e75d5c6`, обновление зависимостей §2.5 `@5fb9c2e`/`@33b2d53`/`@b7c0886` + фиксы под `hybrid-array` `@075f2ad`/`@480cde9`, тесты crypto/auth `@d5e627f..@9846f5b`).
+> Выполненные пункты отмечены `[x]` с указанием точных коммитов и пометкой «рабочее дерево» для незакоммиченных изменений; оставшиеся `[ ]` (живая сверка браузерных отпечатков, апгрейд `boring` > `5.7.2`, QUIC/SSH/DTLS PQC в §3/§1) ожидают реализации. Внутренний гибридный PQC-хендшейк ANet (§3) реализован в рабочем дереве и проверен в локальной VM (26.12.2026).
 > В документ внесены замечания ревью по Wave 1 (`@4812c43..@e75d5c6`) — как inline под соответствующими пунктами, так и сводным чек-листом в §5.
 
 ---
@@ -76,18 +76,19 @@
 
 ---
 
-## 2.5. Плановое обновление зависимостей перед PQC (перенесено из `update.modules.md`)
+## 2.5. Плановое обновление зависимостей перед PQC (выполнено, перенесено из `update.modules.md`)
 
-> **Связь с §3 (PQC):** выполнение **Шага 3** до реализации §3 снимает дубликаты криптозависимостей (`rand_core`, `digest`, `sha2`, `ed25519-dalek`, `curve25519-dalek`, `getrandom`) и позволяет напрямую подключить единую экосистему `ml-kem 0.3` + `hkdf 0.13` поверх `digest ^0.11` / `rand_core ^0.10` / `getrandom ^0.4` для гибридного хендшейка ANet (`§3`). **Шаг 2** (`russh 0.66.2`) закрывает 6 CVE/GHSA и приносит актуальные KEX-константы без breaking changes `0.67.x` (`§3` SSH-мимикрия). **Шаг 1** (`base64 0.23.1`) изолирован и выравнивается с `patches/reqwest-boring`. Перевод QUIC `rustls`/`quinn` с `ring` на `aws-lc-rs` (`§3`) от этого раздела не зависит.
+> **Связь с §3 (PQC):** **Шаги 1–3 выполнены** (`@5fb9c2e`, `@33b2d53`, `@b7c0886`; доводка под `hybrid-array` — `@075f2ad`, `@480cde9`): крейты `anet-*` переведены на единую ветку (`rand 0.10.5` / `rand_core 0.10`, `sha2 0.11.3` / `digest 0.11`, `ed25519-dalek 3.0.0`, `curve25519-dalek 5`, `x25519-dalek 3.0.0`, `aead 0.6.1`, `aes-gcm 0.11.1`, `chacha20poly1305 0.11.0`, `getrandom 0.4`), что позволяет напрямую подключить единую экосистему `ml-kem 0.3` + `hkdf 0.13` поверх `digest ^0.11` / `rand_core ^0.10` / `getrandom ^0.4` для гибридного хендшейка ANet (`§3`). **Шаг 2** (`russh 0.66.2`) закрывает 6 CVE/GHSA и приносит актуальные KEX-константы без breaking changes `0.67.x` (`§3` SSH-мимикрия). **Шаг 1** (`base64 0.23.1`) изолирован и выровнен с `patches/reqwest-boring`. Перевод QUIC `rustls`/`quinn` с `ring` на `aws-lc-rs` (`§3`) от этого раздела не зависит.
 >
 > **Правила безопасности границ плана:**
 > - Все версии, фичи и места использования сверены с репозиторием `ZeroTworu/anet` и метаданными `crates.io` (декабрь 2026).
-> - В `webrtc`/`rtc` и локальные патчи (`patches/rtc-turn`, `patches/reqwest-boring`, `patches/h2`, `patches/rtc-dtls`) в рамках этого плана **не лезем**. При обновлении `Cargo.lock` обязательно учитывать CI-команду `cargo update -p rtc-turn -p reqwest-boring -p h2 -p rtc-dtls` (см. `.github/workflows/build-components.yaml`).
+> - В `webrtc`/`rtc` и локальные патчи (`patches/rtc-turn`, `patches/reqwest-boring`, `patches/h2`, `patches/rtc-dtls`) в рамках этого плана **не лезем**. При обновлении `Cargo.lock` обязательно учитывать CI-команду `cargo update -p rtc-turn -p reqwest-boring -p h2 -p rtc-dtls` (см. `.github/workflows/build-components.yaml`); в `@671ff30` патч-крейты исключены из корневого workspace (`exclude = [...]`) для standalone-тестов `rtc-dtls`.
 > - Перед выполнением шагов проверить актуальное состояние `Cargo.toml` в своей ветке.
 
-- [ ] **Шаг 1:** Обновление `base64` (`0.22.1` → `0.23.1`, изолированный шаг).
-- [ ] **Шаг 2:** Обновление `russh` (`0.65.0` → `0.66.2`, изолированный шаг + закрытие `GHSA-*`).
-- [ ] **Шаг 3:** Атомарная миграция крипто-связки (`rand`, `sha2`, `x25519-dalek`, `ed25519-dalek`, `aead`, `aes-gcm`, `chacha20poly1305`) + чистка хардкодов в `anet-common` / `anet-server`.
+- [x] **Шаг 1:** Обновление `base64` (`0.22.1` → `0.23.1`, изолированный шаг) — выполнено в `@5fb9c2e` (`Cargo.toml` + `anet-common/Cargo.toml` переведён на `{ workspace = true }`).
+- [x] **Шаг 2:** Обновление `russh` (`0.65.0` → `0.66.2`, изолированный шаг + закрытие `GHSA-*`) — выполнено в `@33b2d53` (с сохранением `default-features`).
+- [x] **Шаг 3:** Атомарная миграция крипто-связки (`rand`, `sha2`, `x25519-dalek`, `ed25519-dalek`, `aead`, `aes-gcm`, `chacha20poly1305`) + чистка хардкодов в `anet-common` / `anet-server` — выполнено в `@b7c0886`; доводка под `hybrid-array`: `@075f2ad` (`(&*tag_bytes).try_into()` в `anet-common/src/encryption.rs`) и `@480cde9` (`hex_encode` для SHA-256 ETag в `anet-auth/src/api/compiled_rules.rs`).
+- [x] **Сопутствующие тесты crypto/auth:** `@d5e627f` (baseline unit/e2e: `anet-auth/src/{crypto,keygen}.rs`, `anet-client-core/src/auth.rs`, `anet-common/src/{crypto_utils,encryption,http_help}.rs`, `anet-keygen/src/main.rs`, `anet-server/src/{auth_handler,utils}.rs`), `@9bafdc1` (классификация transient deny при пустом `auth_servers`), `@3579de0` (HTTP `AuthProvider`, socket/stream-каналы, replay/идентификация resume-хайджека и конкурентные хендшейки, jitter-мост), `@4da7ece` (сборка 2-байтных UDP-фрагментов в DTLS loopback-тесте), `@9846f5b` (удалены нерабочий мок HTTP `AuthProvider` и избыточный UDP/DTLS loopback-тест).
 
 ### 2.5.1. Целевой список обновлений
 
@@ -104,6 +105,8 @@
 | `chacha20poly1305` | `0.10.1` | `0.11.0` | Шаг 3 (крипто-связка) | 1.85 |
 
 **Минимальная версия Rust для сборки после обновления:** `>= 1.89` (требование `russh 0.66.2`). В CI везде используется `toolchain: "stable"`, локальный тулчейн тоже должен быть не ниже `1.89`.
+
+**Статус:** все 9 целевых крейтов закреплены в `[workspace.dependencies]` и перенесены в коде (`@5fb9c2e`, `@33b2d53`, `@b7c0886`, `@075f2ad`, `@480cde9`); старые версии в `Cargo.lock` остаются только у транзитивных зависимостей внешних крейтов (`webrtc`/`rtc` и др.).
 
 ### 2.5.2. Ключевые архитектурные рассуждения (почему именно так)
 
@@ -146,7 +149,7 @@
 
 ### 2.5.3. Пошаговый план миграции
 
-#### Шаг 1. Обновление `base64`: `0.22.1` → `0.23.1`
+#### Шаг 1. Обновление `base64`: `0.22.1` → `0.23.1` — выполнено в `@5fb9c2e`
 
 **Зачем отдельно:** API для `Engine`, `prelude::*`, `STANDARD`, `URL_SAFE_NO_PAD` не ломается; заодно `patches/reqwest-boring/Cargo.toml` уже использует `base64 = "0.23"` — версии сойдутся в одну `0.23.1`.
 
@@ -171,7 +174,7 @@ cargo update -p base64
 cargo test --package anet-common --package anet-filter-core --package anet-client-core --package anet-client-cli --package anet-server --package anet-auth --package anet-keygen --package anet-ebpf-common
 ```
 
-#### Шаг 2. Обновление `russh`: `0.65.0` → `0.66.2`
+#### Шаг 2. Обновление `russh`: `0.65.0` → `0.66.2` — выполнено в `@33b2d53`
 
 **Почему именно `0.66.2`, а не `0.67.1`:**
 - В `0.65.1..0.65.4` закрыты security-баги:
@@ -218,7 +221,7 @@ cargo update -p russh
 cargo test --package anet-common --package anet-client-core --package anet-server
 ```
 
-#### Шаг 3. Атомарная миграция крипто-связки
+#### Шаг 3. Атомарная миграция крипто-связки — выполнено в `@b7c0886` (+ фиксы `@075f2ad`, `@480cde9`)
 
 Затрагивает 7 крейтов: `rand`, `sha2`, `x25519-dalek`, `ed25519-dalek`, `aead`, `aes-gcm`, `chacha20poly1305`.
 
@@ -401,15 +404,17 @@ cargo test --package anet-common --package anet-client-core --package anet-serve
 
 Источник: `contrib/docs/fp_pqc_roadmap.draft.ru.md` (Этап D).
 
+> **Статус предусловия:** крипто-миграция §2.5 завершена (`@b7c0886` + фиксы `@075f2ad`/`@480cde9`); пункты ниже остаются открытыми.
+
 - [ ] **QUIC (`quinn 0.11.11` + `rustls 0.23.31`)**:
   - Перевести `rustls` и `quinn` с `ring` на криптопровайдер `aws-lc-rs` (поддержка `X25519MLKEM768` из коробки).
   - Перевести генерацию серверных `quic_cert` / `quic_key` на **ECDSA P-384** или **RSA-3072**.
 - [ ] **SSH-транспорт (`anet-common/src/ssh_stealth.rs`)**:
   - Обновить профиль мимикрии с `OpenSSH 9.6p1` до актуального `OpenSSH 9.9+ / 10.x` с включённым `mlkem768x25519-sha256` по умолчанию.
-- [ ] **Внутренний протокол ANet (`auth.rs`, `crypto_utils.rs`, `encryption.rs`)**:
-  - Заменить чистый `x25519-dalek` + `SHA-256(shared_secret)` на гибридный обмен ключами **`X25519 + ML-KEM-768`** в хендшейке (`DhClientExchange`).
-  - Выводить сессионный ключ через **HKDF-SHA256** (с возможностью примешивания опционального PSK).
-  - Добавить согласование версии хендшейка для обратной совместимости при раскатке.
+- [x] **Внутренний протокол ANet (`auth.rs`, `crypto_utils.rs`, `encryption.rs`)** *(рабочее дерево, без коммита; проверено unit/e2e-тестами и локальной VM 26.12.2026 — см. `## Local VM tests`)*:
+  - [x] Заменить чистый `x25519-dalek` + `SHA-256(shared_secret)` на гибридный обмен ключами **`X25519 + ML-KEM-768`** в хендшейке (`DhClientExchange`/`DhServerExchange` в `protocol.proto`/`generated/anet.rs`: `handshake_version`, `kem_public_key` 1184 Б, `kem_ciphertext` 1088 Б, `client_signed_hybrid_key`/`server_signed_hybrid_key`, подписи гибридных транскриптов, `TempDHInfo.handshake_version`).
+  - [x] Выводить сессионный ключ через **HKDF-SHA256** (с возможностью примешивания опционального `[stealth].handshake_psk`): `HKDF-SHA256(IKM = X25519_ss || ML-KEM_ss || PSK, salt = SHA-256(server_transcript), info = "anet-hybrid-handshake-v1 session-key")`; legacy v0 сохраняет `SHA-256(X25519_ss)`.
+  - [x] Добавить согласование версии хендшейка (`[stealth].handshake_mode`: `auto` по умолчанию, `hybrid_only`, `legacy_only`) и защиту от downgrade (при `handshake_psk` или `hybrid_only` fallback на legacy v0 запрещён) для обратной совместимости при раскатке.
 
 ---
 
@@ -439,3 +444,47 @@ cargo test --package anet-common --package anet-client-core --package anet-serve
   - Закрыто в `@e75d5c6`: поиск `.windows(...).position(...)` заменён на строгий ASN.1 DER-разбор (`parse_der_tlv` / `normalize_ed25519_pkcs8_to_v1`) с явной ошибкой и юнит-тестом `test_normalize_ed25519_pkcs8_strict_der`.
 - [ ] **[Процесс] Локальная проверка перед пушем:**
   - `4812c43` был запушен без компиляции (`[skip ci]` в `2f72069`, далее 4 фикс-коммита `a56155d..41428ab`). Для Wave 2 — прогонять `cargo test` локально или хотя бы не метить кодовые коммиты `[skip ci]`.
+
+---
+
+## Local VM tests
+
+### 26.12.2026 — Фаза 2: гибридный PQC-хендшейк на tier-1 транспортах (QUIC / SSH / VNC)
+
+Локальная проверка выполнена в QEMU/libvirt VM `debian13_x86_64` (Debian 13 trixie, kernel 6.12, адрес `192.168.122.95`), чтобы проверить реальные tier-1 транспорты без изменения удалённых серверов и без остановки текущего `anet-client` на хосте.
+
+**Сборка и подготовка стенда**
+
+- Собраны статические musl-бинарники с текущими правками Фазы 2:
+  - `target/x86_64-unknown-linux-musl/release/anet-server`
+  - `target/x86_64-unknown-linux-musl/release/anet-client`
+  - `target/x86_64-unknown-linux-musl/release/anet-keygen`
+- Бинарники и тестовые конфиги залиты в VM в `/root/anet-test`.
+- Для теста сгенерированы отдельные ключи клиента/сервера (`anet-keygen all`), самоподписанный QUIC-сертификат (`CN=alco`, `SAN=DNS:alco`) и отдельный Ed25519 host key для SSH.
+- Сервер запускался в корневом network namespace VM и слушал:
+  - QUIC/UDP `0.0.0.0:4519`
+  - SSH/TCP `0.0.0.0:822`
+  - VNC/TCP `0.0.0.0:56678`
+- Тестовый клиент запускался в изолированном network namespace `anet-test`, соединённом с VM через veth-пару:
+  - VM: `10.200.0.1/24`
+  - client netns: `10.200.0.2/24`
+- VPN-подсеть тестового сервера: `10.88.0.0/24` (`server self_ip = 10.88.0.2`); клиент получал `10.88.0.3` или `10.88.0.4`.
+
+**Результаты**
+
+| Режим | Транспорт | Handshake | TUN / данные | Результат |
+|---|---|---|---|---|
+| `hybrid_only` + PSK `anet-vm-phase2-psk` | QUIC | `Negotiated hybrid handshake v1 (X25519 + ML-KEM-768 + HKDF-SHA256)` | `10.88.0.3`; ping в обе стороны `client ↔ 10.88.0.2`, 3/3, 0% loss | OK |
+| `hybrid_only` + PSK `anet-vm-phase2-psk` | SSH | v1 hybrid | `10.88.0.4`; ping в обе стороны, 3/3, 0% loss | OK |
+| `hybrid_only` + PSK `anet-vm-phase2-psk` | VNC | v1 hybrid | `10.88.0.3`; ping в обе стороны, 3/3, 0% loss | OK |
+| `auto` без PSK (сервер и клиент) | QUIC | v1 hybrid (не legacy) | ping в обе стороны, 2/2, 0% loss | OK |
+| `auto` без PSK (сервер и клиент) | SSH | v1 hybrid (не legacy) | ping в обе стороны, 2/2, 0% loss | OK |
+| `auto` без PSK (сервер и клиент) | VNC | v1 hybrid (не legacy) | ping в обе стороны, 2/2, 0% loss | OK |
+| Сервер `legacy_only`, клиент `auto` | QUIC | `Negotiated legacy handshake v0 (X25519 + SHA-256)` | ping в обе стороны, 2/2, 0% loss | OK (fallback) |
+
+**Логи и состояние после теста**
+
+- Логи тестовых запусков сохранены в корне проекта: `anet-vm-test-logs/` (архив: `anet-vm-test-logs.tar.gz`; в git не добавлены).
+- Тестовые сервисы остановлены, netns `anet-test` и veth-пара удалены, `/etc/resolv.conf` в VM восстановлен, VM возвращена в исходное состояние `выключен`.
+- Процессы `anet-client` на хосте не перезапускались и не останавливались; их PID и интерфейс/маршруты не менялись.
+- Удалённые серверы не затрагивались; в git на момент теста ничего не коммитилось и не пушилось.

@@ -80,7 +80,16 @@ impl ANetServer {
             cfg_ref.crypto.quic_cert.clone(), cfg_ref.stealth.padding_spec(),
         )
         .with_wrtc_mtu_cap(wrtc_mtu_cap)
-        .with_resume_allow_fresh_fallback(cfg_ref.websocket.resume_allow_fresh_fallback);
+        .with_resume_allow_fresh_fallback(cfg_ref.websocket.resume_allow_fresh_fallback)
+        .with_handshake_mode(cfg_ref.stealth.handshake_mode)
+        .with_handshake_psk(
+            cfg_ref
+                .stealth
+                .handshake_psk
+                .as_ref()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.as_bytes().to_vec()),
+        );
 
         Ok(Self { cfg: Arc::new(cfg_ref.clone()), registry: reg, temp_dh_map: dh, tun_manager: TunManager::new(t_prm)?, auth_handler_core: ac })
     }

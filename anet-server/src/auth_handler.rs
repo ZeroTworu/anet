@@ -15,6 +15,7 @@ use rand::rngs::SysRng;
 use rand::Rng;
 use x25519_dalek::{PublicKey, StaticSecret};
 
+use anet_common::config::HandshakeMode;
 use anet_common::consts::{NONCE_LEN, PROTO_PAD_FIELD_OVERHEAD};
 use anet_common::crypto_utils;
 use anet_common::dto::BillingType as DtoBillingType;
@@ -42,6 +43,8 @@ pub struct ServerAuthHandler {
     padding_spec: PaddingSpec,
     wrtc_mtu_cap: Option<u16>,
     resume_allow_fresh_fallback: bool,
+    handshake_mode: HandshakeMode,
+    handshake_psk: Option<Vec<u8>>,
 }
 
 #[cfg(test)]
@@ -427,6 +430,7 @@ mod tests {
             client_signed_dh_key: bad_sig,
             client_public_key: client_sk.verifying_key().to_bytes().to_vec(),
             resume_session_id: String::new(),
+            ..Default::default()
         };
 
         assert!(server.handle_dh_exchange(bad_req, addr).await.is_err());
@@ -498,6 +502,7 @@ mod tests {
             client_signed_dh_key: sig,
             client_public_key: client_sk.verifying_key().to_bytes().to_vec(),
             resume_session_id: String::new(),
+            ..Default::default()
         };
         let dh_resp = server.handle_dh_exchange(dh_req, addr).await.unwrap();
         let server_dh_pk_bytes = match dh_resp.content {
@@ -608,6 +613,7 @@ mod tests {
             client_signed_dh_key: crypto_utils::sign_data(&client_a, dh_a_pk.as_bytes()),
             client_public_key: client_a.verifying_key().to_bytes().to_vec(),
             resume_session_id: String::new(),
+            ..Default::default()
         };
         let dh_resp = server.handle_dh_exchange(dh_req, addr_replay).await.unwrap();
         let server_dh_bytes = match dh_resp.content {
@@ -739,6 +745,139 @@ mod tests {
         assert_eq!(unwrap_packet(&info1.cipher, &pkt1).unwrap().as_ref(), b"client-1-only");
         assert!(unwrap_packet(&info2.cipher, &pkt1).is_err());
     }
+
+    #[tokio::test]
+    async fn hybrid_phase_i_negotiates_v1_and_binds_kem_and_psk() {
+        let (client_sk, server_sk, _registry, server, _config) = make_server_setup(true);
+        let server = server.with_handshake_psk(Some(b"shared-psk".to_vec()));
+        let addr = SocketAddr::from(([127, 0, 0, 1], 21050));
+
+        let client_dh = StaticSecret::from([0x81u8; 32]);
+        let client_dh_pub = PublicKey::from(&client_dh);
+        let kp = crypto_utils::generate_ml_kem_keypair();
+        let transcript = crypto_utils::encode_client_hybrid_transcript(
+            crypto_utils::HANDSHAKE_VERSION_HYBRID,
+            client_dh_pub.as_bytes(),
+            kp.encapsulation_key(),
+            "",
+        );
+        let req = DhClientExchange {
+            public_key: client_dh_pub.as_bytes().to_vec(),
+            client_signed_dh_key: vec![],
+            client_public_key: client_sk.verifying_key().to_bytes().to_vec(),
+            resume_session_id: String::new(),
+            handshake_version: crypto_utils::HANDSHAKE_VERSION_HYBRID,
+            kem_public_key: kp.encapsulation_key().to_vec(),
+            client_signed_hybrid_key: crypto_utils::sign_data(&client_sk, &transcript),
+        };
+
+        let response = server.handle_dh_exchange(req.clone(), addr).await.unwrap();
+        let payload = match response.content {
+            Some(Content::DhServerExchange(payload)) => payload,
+            _ => panic!("expected DhServerExchange"),
+        };
+        assert_eq!(payload.handshake_version, crypto_utils::HANDSHAKE_VERSION_HYBRID);
+        assert_eq!(
+            payload.kem_ciphertext.len(),
+            crypto_utils::ML_KEM_768_CIPHERTEXT_LEN
+        );
+        assert_eq!(payload.server_signed_hybrid_key.len(), 64);
+        assert!(payload.server_signed_dh_key.is_empty());
+
+        let server_transcript = crypto_utils::encode_server_hybrid_transcript(
+            crypto_utils::HANDSHAKE_VERSION_HYBRID,
+            &req.public_key,
+            &req.kem_public_key,
+            &payload.public_key,
+            &payload.kem_ciphertext,
+            &req.resume_session_id,
+        );
+        crypto_utils::verify_signature(
+            &server_sk.verifying_key(),
+            &server_transcript,
+            &payload.server_signed_hybrid_key,
+        )
+        .unwrap();
+
+        let server_dh_pub = PublicKey::from(<[u8; 32]>::try_from(payload.public_key).unwrap());
+        let x_shared = client_dh.diffie_hellman(&server_dh_pub);
+        let ml_shared = kp.decapsulate(&payload.kem_ciphertext).unwrap();
+        let expected_key = crypto_utils::derive_hybrid_shared_key(
+            &x_shared,
+            &ml_shared,
+            &server_transcript,
+            Some(b"shared-psk"),
+        )
+        .unwrap();
+        let temp = server.temp_dh_map.get(&addr).unwrap();
+        assert_eq!(temp.shared_key, expected_key);
+        assert_eq!(temp.handshake_version, crypto_utils::HANDSHAKE_VERSION_HYBRID);
+        drop(temp);
+
+        let mut tampered = req;
+        tampered.kem_public_key[0] ^= 0x01;
+        assert!(server.handle_dh_exchange(tampered, addr).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn hybrid_psk_and_negotiation_modes_work_end_to_end() {
+        let (_client_sk, _server_sk, _registry, server, mut config) = make_server_setup(true);
+        config.stealth.handshake_mode = HandshakeMode::HybridOnly;
+        config.stealth.handshake_psk = Some("e2e-psk".to_string());
+        let server = server.with_handshake_psk(Some(b"e2e-psk".to_vec()));
+
+        let ch = channel(server, 21051);
+        let auth = AuthHandler::new(&config, None).unwrap();
+        let (resp, key) = auth.authenticate_once(&ch).await.unwrap();
+        assert!(!resp.session_id.is_empty());
+        let info = ch.authenticated.lock().unwrap().take().unwrap();
+        let packet = Bytes::from_static(b"hybrid-psk-ok");
+        let single = packet.clone();
+        let cipher = Cipher::new(&key);
+        let wire = anet_common::transport::wrap_packet(&cipher, &info.nonce_prefix, 1, single, 0).unwrap();
+        assert_eq!(
+            anet_common::transport::unwrap_packet(&info.cipher, &wire)
+                .unwrap()
+                .as_ref(),
+            b"hybrid-psk-ok"
+        );
+    }
+
+    #[tokio::test]
+    async fn handshake_mode_negotiation_and_mismatches() {
+        // Auto-клиент + LegacyOnly-сервер: fallback на v0 и успешный хендшейк.
+        let (_client_sk, _server_sk, _registry, server, config) = make_server_setup(true);
+        let legacy_server = server.clone().with_handshake_mode(HandshakeMode::LegacyOnly);
+        let ch = channel(legacy_server, 21052);
+        let auth = AuthHandler::new(&config, None).unwrap();
+        auth.authenticate_once(&ch).await.expect("auto client must fall back to legacy server");
+
+        // Legacy-клиент + HybridOnly-сервер: отказ с AuthError, состояние не создаётся.
+        let (_client_sk, _server_sk, _registry, server, mut config) = make_server_setup(true);
+        config.stealth.handshake_mode = HandshakeMode::LegacyOnly;
+        let hybrid_server = server.with_handshake_mode(HandshakeMode::HybridOnly);
+        let ch = channel(hybrid_server.clone(), 21053);
+        let auth = AuthHandler::new(&config, None).unwrap();
+        let err = auth.authenticate_once(&ch).await.expect_err("legacy client must be denied");
+        assert!(err.downcast_ref::<anet_client_core::auth::AuthDenyError>().is_some());
+        assert!(hybrid_server.temp_dh_map.is_empty());
+
+        // HybridOnly-клиент + LegacyOnly-сервер: клиент не принимает downgrade.
+        let (_client_sk, _server_sk, _registry, server, mut config) = make_server_setup(true);
+        config.stealth.handshake_mode = HandshakeMode::HybridOnly;
+        let legacy_server = server.with_handshake_mode(HandshakeMode::LegacyOnly);
+        let ch = channel(legacy_server, 21054);
+        let auth = AuthHandler::new(&config, None).unwrap();
+        assert!(auth.authenticate_once(&ch).await.is_err());
+
+        // Разный PSK: фаза III не расшифровывается, хендшейк не завершается.
+        let (_client_sk, _server_sk, _registry, server, mut config) = make_server_setup(true);
+        config.stealth.handshake_psk = Some("client-psk".to_string());
+        let server = server.with_handshake_psk(Some(b"server-psk".to_vec()));
+        let ch = channel(server, 21055);
+        let auth = AuthHandler::new(&config, None).unwrap();
+        assert!(auth.authenticate_once(&ch).await.is_err());
+    }
 }
 
 impl ServerAuthHandler {
@@ -763,6 +902,8 @@ impl ServerAuthHandler {
             padding_spec: padding_spec.into(),
             wrtc_mtu_cap: None,
             resume_allow_fresh_fallback: true,
+            handshake_mode: HandshakeMode::Auto,
+            handshake_psk: None,
         }
     }
 
@@ -773,6 +914,18 @@ impl ServerAuthHandler {
 
     pub fn with_resume_allow_fresh_fallback(mut self, allow: bool) -> Self {
         self.resume_allow_fresh_fallback = allow;
+        self
+    }
+
+    /// Политика хендшейка ядра ANet (`auto` по умолчанию, `hybrid_only`, `legacy_only`).
+    pub fn with_handshake_mode(mut self, mode: HandshakeMode) -> Self {
+        self.handshake_mode = mode;
+        self
+    }
+
+    /// Опциональный PSK (UTF-8 байты), примешиваемый в HKDF гибридного хендшейка v1.
+    pub fn with_handshake_psk(mut self, psk: Option<Vec<u8>>) -> Self {
+        self.handshake_psk = psk.filter(|p| !p.is_empty());
         self
     }
 
@@ -813,7 +966,7 @@ impl ServerAuthHandler {
 
         match message.content {
             Some(Content::DhClientExchange(req)) => {
-                let resp_msg = self.handle_dh_exchange(req, remote_addr).await.unwrap();
+                let resp_msg = self.handle_dh_exchange(req, remote_addr).await?;
                 let resp_bytes = self.encode_obfuscated_packet(resp_msg)?;
                 Ok((Some(resp_bytes), None))
             }
@@ -867,6 +1020,17 @@ impl ServerAuthHandler {
         packet.put_slice(&nonce);
         packet.put(ciphertext);
         Ok(packet.freeze())
+    }
+
+    fn build_auth_error_message(&self, reason: String) -> AnetMessage {
+        let mut response_message = AnetMessage {
+            content: Some(Content::AuthError(AuthDenyNotification { message: reason })),
+            padding: vec![],
+        };
+        let wire_len = response_message.encoded_len() + 16;
+        response_message.padding =
+            generate_random_padding(self.padding_spec.calculate_unbounded(wire_len));
+        response_message
     }
 
     async fn handle_dh_exchange(
@@ -923,29 +1087,142 @@ impl ServerAuthHandler {
 
         match access {
             Ok(grant) => {
-                let mut signed_handshake = req.public_key.clone();
-                if !req.resume_session_id.is_empty() {
-                    signed_handshake.extend_from_slice(req.resume_session_id.as_bytes());
+                if req.public_key.len() != 32 {
+                    return Err(anyhow!("Invalid client X25519 public key length"));
                 }
-                crypto_utils::verify_signature(
-                    &client_public_key,
-                    &signed_handshake,
-                    &req.client_signed_dh_key,
-                )?;
 
-                info!("[AUTH] Auth Phase 1 success: {}", remote_addr);
+                let requested_version = req.handshake_version;
+                let selected_version = match (self.handshake_mode, requested_version) {
+                    (
+                        HandshakeMode::LegacyOnly,
+                        crypto_utils::HANDSHAKE_VERSION_LEGACY
+                        | crypto_utils::HANDSHAKE_VERSION_HYBRID,
+                    )
+                    | (HandshakeMode::Auto, crypto_utils::HANDSHAKE_VERSION_LEGACY) => {
+                        crypto_utils::HANDSHAKE_VERSION_LEGACY
+                    }
+                    (
+                        HandshakeMode::Auto | HandshakeMode::HybridOnly,
+                        crypto_utils::HANDSHAKE_VERSION_HYBRID,
+                    ) => crypto_utils::HANDSHAKE_VERSION_HYBRID,
+                    (
+                        HandshakeMode::HybridOnly,
+                        crypto_utils::HANDSHAKE_VERSION_LEGACY,
+                    ) => {
+                        return Ok(self.build_auth_error_message(
+                            "Hybrid handshake is required by server policy".to_string(),
+                        ));
+                    }
+                    (_, other) => {
+                        return Err(anyhow!("Unsupported handshake version {}", other));
+                    }
+                };
+
+                if selected_version == crypto_utils::HANDSHAKE_VERSION_LEGACY
+                    && self.handshake_psk.is_some()
+                {
+                    return Ok(self.build_auth_error_message(
+                        "Hybrid handshake v1 is required when handshake_psk is configured"
+                            .to_string(),
+                    ));
+                }
 
                 let server_ephemeral_secret = StaticSecret::random_from_rng(&mut UnwrapErr(SysRng));
                 let server_pub_key = PublicKey::from(&server_ephemeral_secret);
-
-                let client_dh_pub_array: [u8; 32] = req.public_key.as_slice().try_into().unwrap();
+                let client_dh_pub_array: [u8; 32] = req.public_key.as_slice().try_into()?;
                 let client_dh_pub = PublicKey::from(client_dh_pub_array);
+                let x25519_shared_secret =
+                    server_ephemeral_secret.diffie_hellman(&client_dh_pub);
 
-                let shared_secret = server_ephemeral_secret.diffie_hellman(&client_dh_pub);
+                let (
+                    shared_key,
+                    response_public_key,
+                    response_legacy_sig,
+                    response_kem_ciphertext,
+                    response_hybrid_sig,
+                ) = if selected_version == crypto_utils::HANDSHAKE_VERSION_HYBRID {
+                    if req.kem_public_key.len()
+                        != crypto_utils::ML_KEM_768_ENCAPSULATION_KEY_LEN
+                    {
+                        return Err(anyhow!(
+                            "Invalid ML-KEM-768 encapsulation key length: expected {}, got {}",
+                            crypto_utils::ML_KEM_768_ENCAPSULATION_KEY_LEN,
+                            req.kem_public_key.len()
+                        ));
+                    }
+
+                    let client_transcript =
+                        crypto_utils::encode_client_hybrid_transcript(
+                            requested_version,
+                            &req.public_key,
+                            &req.kem_public_key,
+                            &req.resume_session_id,
+                        );
+                    crypto_utils::verify_signature(
+                        &client_public_key,
+                        &client_transcript,
+                        &req.client_signed_hybrid_key,
+                    )?;
+
+                    let (kem_ciphertext, mlkem_shared_secret) =
+                        crypto_utils::encapsulate_ml_kem(&req.kem_public_key)?;
+                    let server_transcript =
+                        crypto_utils::encode_server_hybrid_transcript(
+                            selected_version,
+                            &req.public_key,
+                            &req.kem_public_key,
+                            server_pub_key.as_bytes(),
+                            &kem_ciphertext,
+                            &req.resume_session_id,
+                        );
+                    let session_key = crypto_utils::derive_hybrid_shared_key(
+                        &x25519_shared_secret,
+                        &mlkem_shared_secret,
+                        &server_transcript,
+                        self.handshake_psk.as_deref(),
+                    )?;
+                    let hybrid_sig = crypto_utils::sign_data(
+                        &self.server_signing_key,
+                        &server_transcript,
+                    );
+                    (
+                        session_key,
+                        server_pub_key.as_bytes().to_vec(),
+                        Vec::new(),
+                        kem_ciphertext,
+                        hybrid_sig,
+                    )
+                } else {
+                    let mut signed_handshake = req.public_key.clone();
+                    if !req.resume_session_id.is_empty() {
+                        signed_handshake
+                            .extend_from_slice(req.resume_session_id.as_bytes());
+                    }
+                    crypto_utils::verify_signature(
+                        &client_public_key,
+                        &signed_handshake,
+                        &req.client_signed_dh_key,
+                    )?;
+                    let legacy_sig = crypto_utils::sign_data(
+                        &self.server_signing_key,
+                        server_pub_key.as_bytes(),
+                    );
+                    (
+                        crypto_utils::derive_shared_key(&x25519_shared_secret),
+                        server_pub_key.as_bytes().to_vec(),
+                        legacy_sig,
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                };
+
+                info!("[AUTH] Auth Phase 1 success: {}", remote_addr);
+
                 self.temp_dh_map.insert(
                     remote_addr,
                     TempDHInfo {
-                        shared_key: crypto_utils::derive_shared_key(&shared_secret),
+                        shared_key,
+                        handshake_version: selected_version,
                         client_fingerprint,
                         static_ip: grant.static_ip,
                         user_id: grant.user_id,
@@ -964,11 +1241,11 @@ impl ServerAuthHandler {
                 );
 
                 let response_payload = DhServerExchange {
-                    public_key: server_pub_key.as_bytes().to_vec(),
-                    server_signed_dh_key: crypto_utils::sign_data(
-                        &self.server_signing_key,
-                        server_pub_key.as_bytes(),
-                    ),
+                    public_key: response_public_key,
+                    server_signed_dh_key: response_legacy_sig,
+                    handshake_version: selected_version,
+                    kem_ciphertext: response_kem_ciphertext,
+                    server_signed_hybrid_key: response_hybrid_sig,
                 };
 
                 let mut response_message = AnetMessage {

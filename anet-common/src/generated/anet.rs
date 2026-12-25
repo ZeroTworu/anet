@@ -3,7 +3,7 @@
 pub struct DhClientExchange {
     #[prost(bytes = "vec", tag = "1")]
     pub public_key: ::prost::alloc::vec::Vec<u8>,
-    /// Подпись клиентом своего DH ключа
+    /// Подпись клиентом своего DH ключа (legacy-подпись X25519)
     #[prost(bytes = "vec", tag = "2")]
     pub client_signed_dh_key: ::prost::alloc::vec::Vec<u8>,
     /// Публичный ключ клиента для верификации
@@ -11,6 +11,15 @@ pub struct DhClientExchange {
     pub client_public_key: ::prost::alloc::vec::Vec<u8>,
     #[prost(string, tag = "4")]
     pub resume_session_id: ::prost::alloc::string::String,
+    /// Версия хендшейка: 0/omitted — legacy X25519 + SHA-256, 1 — гибрид X25519 + ML-KEM-768 + HKDF-SHA256.
+    #[prost(uint32, tag = "5")]
+    pub handshake_version: u32,
+    /// ML-KEM-768 encapsulation key (1184 bytes) для v1
+    #[prost(bytes = "vec", tag = "6")]
+    pub kem_public_key: ::prost::alloc::vec::Vec<u8>,
+    /// Подпись клиентом гибридного транскрипта v1
+    #[prost(bytes = "vec", tag = "7")]
+    pub client_signed_hybrid_key: ::prost::alloc::vec::Vec<u8>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct DhServerExchange {
@@ -18,6 +27,15 @@ pub struct DhServerExchange {
     pub public_key: ::prost::alloc::vec::Vec<u8>,
     #[prost(bytes = "vec", tag = "2")]
     pub server_signed_dh_key: ::prost::alloc::vec::Vec<u8>,
+    /// Версия выбранного сервером хендшейка (0 — legacy, 1 — гибрид).
+    #[prost(uint32, tag = "3")]
+    pub handshake_version: u32,
+    /// ML-KEM-768 ciphertext (1088 bytes) для v1
+    #[prost(bytes = "vec", tag = "4")]
+    pub kem_ciphertext: ::prost::alloc::vec::Vec<u8>,
+    /// Подпись сервером гибридного транскрипта v1
+    #[prost(bytes = "vec", tag = "5")]
+    pub server_signed_hybrid_key: ::prost::alloc::vec::Vec<u8>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct EncryptedAuthRequest {

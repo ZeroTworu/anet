@@ -35,6 +35,8 @@ toml = "0.9.8"
 x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
 ed25519-dalek = { version = "3.0.0", features = ["alloc", "rand_core"] }
 sha2 = "0.11.3"
+hkdf = "0.13.0"
+ml-kem = "0.3.4"
 async-trait = "0.1.89"
 netdev = { version = "0.48.1", features = ["gateway"] }
 ipnet = "2.12.0"

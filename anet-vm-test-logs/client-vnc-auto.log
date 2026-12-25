@@ -1,0 +1,56 @@
+
+                    ╔═══════════════════════════════════════════════════════════════╗
+                    ║                                                               ║
+                    ║                 █████╗ ███╗   ██╗███████╗████████╗            ║
+                    ║                 ██╔══██╗████╗  ██║██╔════╝╚══██╔══╝           ║
+                    ║                 ███████║██╔██╗ ██║█████╗     ██║              ║
+                    ║                 ██╔══██║██║╚██╗██║██╔══╝     ██║              ║
+                    ║                 ██║  ██║██║ ╚████║███████╗   ██║              ║
+                    ║                 ╚═╝  ╚═╝╚═╝  ╚═══╝╚══════╝   ╚═╝              ║
+                    ╠═══════════════════════════════════════════════════════════════╣
+                    ║                                                               ║
+                    ║                   Version:     v0.7.2-672-g480cde9            ║
+                    ║                   Build Type:  Local dev                      ║
+                    ║                   Commit Hash: 480cde9                        ║
+                    ║                   Build Time:  2026-12-26 03:32:24            ║
+                    ║                                                               ║
+                    ╚═══════════════════════════════════════════════════════════════╝
+
+[2026-12-25T22:39:54Z INFO  anet_client_core::platform] Enabled auto routing
+[2026-12-25T22:39:54Z INFO  anet_client_core::rule_updater] [RuleCache] Local cache file not found at /root/anet-test/rules.abc (will download from server if rules_url is configured)
+[2026-12-25T22:39:54Z INFO  anet_client] VPN Running. Press Ctrl+C to stop.
+[2026-12-25T22:39:54Z WARN  anet_client_core::client] [RuleCache] Server URL for rules.abc is not configured (set [routing] rules_url in client.toml)
+[2026-12-25T22:39:54Z INFO  anet_client_core::client] [Core] Starting failover connection loop...
+[2026-12-25T22:39:54Z INFO  anet_client_core::client] [Core] Connecting to server 'VM VNC-AUTO' (vnc://10.200.0.1:56678)
+[2026-12-25T22:39:54Z INFO  anet_client_core::transport::vnc] [VNC] Connecting to RFB endpoint 10.200.0.1:56678
+[2026-12-25T22:39:54Z INFO  anet_client_core::transport::vnc] [VNC] TCP socket connected to 10.200.0.1:56678 (local: Some(10.200.0.2:53778), nodelay: true)
+[2026-12-25T22:39:54Z INFO  anet_client_core::transport::vnc] [VNC] RFB VNC Auth handshake complete; starting ASTP authentication
+[2026-12-25T22:39:54Z INFO  anet_client_core::auth] [AUTH] Phase I: Sending DH exchange request (Obfuscated).
+[2026-12-25T22:39:54Z INFO  anet_client_core::auth] [AUTH] Negotiated hybrid handshake v1 (X25519 + ML-KEM-768 + HKDF-SHA256).
+[2026-12-25T22:39:54Z INFO  anet_client_core::auth] [AUTH] Phase II complete. Shared secret derived.
+[2026-12-25T22:39:54Z INFO  anet_client_core::auth] [AUTH] Phase III: Sending Encrypted Auth Request (90 bytes).
+[2026-12-25T22:39:54Z INFO  anet_client_core::auth] [AUTH] Phase IV complete.
+[2026-12-25T22:39:54Z INFO  anet_client_core::transport::vnc] [VNC] ASTP authenticated; assigned IP 10.88.0.3
+[2026-12-25T22:39:54Z INFO  anet_client_core::client] [Core] Authentication successful. Configuring tunnel interface...
+[2026-12-25T22:39:54Z INFO  anet_client_core::router::desktop] Backup: Gateway 10.200.0.1 on iface Some(3)
+[2026-12-25T22:39:54Z INFO  anet_client_core::router::desktop] Adding BYPASS route for 10.200.0.1/32 via physical gateway 10.200.0.1
+[2026-12-25T22:39:54Z INFO  anet_common::atun] Created TUN with: [Address: 10.88.0.3, Netmask: 255.255.255.0, Destination: 10.88.0.1, Name: anet-test0, MTU: 1400] (actual name: anet-test0)
+[2026-12-25T22:39:54Z INFO  anet_common::atun] TUN actor loop started.
+[2026-12-25T22:39:54Z INFO  anet_client_core::router::desktop] Redirecting ALL traffic to TUN (index: 8)
+[2026-12-25T22:39:54Z INFO  anet_client_core::dns] Configuring DNS for interface 'anet-test0'. Servers: ["1.1.1.1"]
+[2026-12-25T22:39:54Z INFO  anet_client_core::dns] Strategy 1 skipped: 'resolvectl' not found.
+[2026-12-25T22:39:54Z INFO  anet_client_core::dns] Try change DNS from conf file /etc/resolv.conf
+[2026-12-25T22:39:54Z INFO  anet_client_core::dns] Successfully wrote DNS to /etc/resolv.conf
+[2026-12-25T22:39:54Z INFO  anet_client_core::client] 
+                ╔═══════════════════════════════════════════════════════════════════════╗
+                 ║                         ACCOUNT & TARIFF INFO                         ║
+                 ╠═══════════════════════════════════════════════════════════════════════╣
+                 ║  Тарификация:      Без тарифа и группы                                ║
+                 ║  Группа:           —                                                  ║
+                 ║  Сессии:           1 / Безлимит                                       ║
+                 ║  Скорость:         Безлимит                                           ║
+                 ║  Трафик за период: 0 B                                                ║
+                 ║  Лимит трафика:    Безлимит                                           ║
+                 ║  Действует до:     Бессрочно                                          ║
+                 ╚═══════════════════════════════════════════════════════════════════════╝
+[2026-12-25T22:39:54Z INFO  anet_client_core::client] [Core] VPN interface configured. Tunnel UP. Active node: VM VNC-AUTO

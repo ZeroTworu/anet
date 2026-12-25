@@ -1,0 +1,19 @@
+[2026-12-25T22:40:13Z INFO  anet_common::atun] Created TUN with: [Address: 10.88.0.2, Netmask: 255.255.255.0, Destination: 10.88.0.1, Name: anet-srv-test, MTU: 1420] (actual name: anet-srv-test)
+[2026-12-25T22:40:13Z INFO  anet_common::atun] TUN actor loop started.
+[2026-12-25T22:40:13Z INFO  anet_server::server] [IMAP Server] IMAP transport is not configured (no imap_dsn in [server] or [imap])
+[2026-12-25T22:40:13Z INFO  anet_server::control_plane] [ControlPlane] Heartbeat disabled: node_id or url is empty
+[2026-12-25T22:40:13Z INFO  anet_server::servers::vnc] [VNC] Listening on 0.0.0.0:56678 (SecurityType=2 VNC Auth, custom_password=false)
+[2026-12-25T22:40:13Z INFO  anet_server::servers::ssh] [SSH] Listening on 0.0.0.0:822 (auth: publickey gate, handshake_frag: false)
+[2026-12-25T22:40:13Z INFO  anet_common::quic_settings] QUIC Transport using BBR Congestion Control.
+[2026-12-25T22:40:13Z INFO  anet_common::quic_settings] QUIC GSO disabled: the encrypted UDP adapter requires per-datagram nonces.
+[2026-12-25T22:40:13Z INFO  anet_common::quic_settings] QUIC Transport Windows: Recv (Conn/Stream) = 3750000 / 3750000 bytes. Send = 1875000 bytes. RTT = 60
+[2026-12-25T22:40:13Z INFO  anet_common::quic_settings] QUIC MTU: initial 1400, discovery ceiling 1412 (wire max_mtu 1500, 38 bytes mask + 0 bytes pad headroom for 'none').
+[2026-12-25T22:40:13Z INFO  anet_common::quic_settings] QUIC Transport: Max Idle Timeout set to 3600 seconds.
+[2026-12-25T22:40:13Z INFO  anet_common::quic_settings] QUIC Transport: Keep-Alive Interval set to 20 seconds.
+[2026-12-25T22:40:13Z INFO  anet_common::quic_settings] [QUIC UDP] Tuned UDP socket buffers: SO_RCVBUF=416 KiB, SO_SNDBUF=416 KiB
+[2026-12-25T22:40:13Z INFO  anet_server::servers::quic] Starting ASTP[Crypted QUIC] Proxy Layer on 0.0.0.0:4519
+[2026-12-25T22:40:13Z INFO  anet_server::servers::quic] [QUIC Auth Worker] Running isolated UDP DHCP acceptor
+[2026-12-25T22:40:16Z INFO  anet_server::auth_handler] [AUTH] Auth Phase 1 success: 10.200.0.2:38042
+[2026-12-25T22:40:16Z INFO  anet_server::client_registry] [Registry] Pre-registered client 10.88.0.3 for address 10.200.0.2:38042
+[2026-12-25T22:40:16Z INFO  anet_server::servers::quic] QUIC Connected. Routed IP: 10.88.0.3
+[2026-12-25T22:40:17Z INFO  anet_server::client_registry] [Registry] Finalized client 10.88.0.3. Total active clients: 1

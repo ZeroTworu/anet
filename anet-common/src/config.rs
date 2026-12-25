@@ -28,6 +28,22 @@ fn default_tls_frag_delay_ms() -> String {
     "0".to_string()
 }
 
+/// Политика гибридного (X25519 + ML-KEM-768) хендшейка ядра ANet.
+///
+/// - `auto` — клиент предлагает гибридный v1 и допускает fallback на legacy v0
+///   для старых серверов; сервер принимает и v1, и legacy v0.
+/// - `hybrid_only` — гибрид обязателен (защита от downgrade; несовместим со
+///   старыми клиентами/серверами).
+/// - `legacy_only` — принудительный legacy-хендшейк (аварийный откат).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HandshakeMode {
+    #[default]
+    Auto,
+    HybridOnly,
+    LegacyOnly,
+}
+
 fn default_padding_step() -> String {
     "0".to_string()
 }
@@ -193,6 +209,15 @@ pub struct StealthConfig {
 
     /// Опциональный путь к PEM-файлу корневого/серверного сертификата или сам PEM-текст.
     pub tls_ca_cert: Option<String>,
+
+    /// Политика хендшейка ядра ANet (`auto` по умолчанию, `hybrid_only`, `legacy_only`).
+    #[serde(default)]
+    pub handshake_mode: HandshakeMode,
+
+    /// Опциональный PSK (строка, байты UTF-8), примешиваемый в HKDF гибридного
+    /// хендшейка v1. Должен совпадать на клиенте и сервере.
+    #[serde(default)]
+    pub handshake_psk: Option<String>,
 }
 
 impl Default for StealthConfig {
@@ -214,6 +239,8 @@ impl Default for StealthConfig {
             verify_mtc_certs: true,
             tls_pin_sha256: None,
             tls_ca_cert: None,
+            handshake_mode: HandshakeMode::Auto,
+            handshake_psk: None,
         }
     }
 }

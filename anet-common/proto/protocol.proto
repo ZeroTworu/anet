@@ -12,14 +12,22 @@ enum BillingType {
 
 message DHClientExchange {
     bytes public_key = 1;
-    bytes client_signed_dh_key = 2;  // Подпись клиентом своего DH ключа
+    bytes client_signed_dh_key = 2;  // Подпись клиентом своего DH ключа (legacy-подпись X25519)
     bytes client_public_key = 3;     // Публичный ключ клиента для верификации
     string resume_session_id = 4;
+    // Версия хендшейка: 0/omitted — legacy X25519 + SHA-256, 1 — гибрид X25519 + ML-KEM-768 + HKDF-SHA256.
+    uint32 handshake_version = 5;
+    bytes kem_public_key = 6;        // ML-KEM-768 encapsulation key (1184 bytes) для v1
+    bytes client_signed_hybrid_key = 7; // Подпись клиентом гибридного транскрипта v1
 }
 
 message DHServerExchange {
     bytes public_key = 1;
     bytes server_signed_dh_key = 2;
+    // Версия выбранного сервером хендшейка (0 — legacy, 1 — гибрид).
+    uint32 handshake_version = 3;
+    bytes kem_ciphertext = 4;        // ML-KEM-768 ciphertext (1088 bytes) для v1
+    bytes server_signed_hybrid_key = 5; // Подпись сервером гибридного транскрипта v1
 }
 
 message EncryptedAuthRequest {

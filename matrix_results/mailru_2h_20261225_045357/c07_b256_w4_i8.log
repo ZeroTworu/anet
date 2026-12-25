@@ -1,0 +1,142 @@
+2026-12-25 05:44:08,507 [INFO] [MAILRU-CLOUD-SOAK] Запуск Mail.ru Cloud Soak Test | Аккаунтов N=1 | Ring K=16 | Чанк=256 KiB | Воркеров/напр=4 | max-inflight=8 | 480s
+2026-12-25 05:44:08,539 [INFO] [MAILRU-CLOUD-SOAK] [Acc#0] Preflight OAuth + dispatcher + m1 (furude.hanyuu@mail.ru)...
+2026-12-25 05:44:09,875 [INFO] [MAILRU-CLOUD-SOAK] [Acc#0] Shards OK | meta=https://cloud.mail.ru/api/m1/ | up=https://uploader.cloud.mail.ru/upload/ | dl=https://cloclo62.datacloudmail.ru/oauth-get/
+2026-12-25 05:44:13,018 [INFO] [MAILRU-CLOUD-SOAK] [Acc#0] Preflight PASS (up_mode=put_bearer, dl_mode=bearer) | list_items=1 | PUT 4KiB=519.3ms | file/add=221.3ms
+2026-12-25 05:44:19,061 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #1 Acc#0] RTT=6042.2ms | RX=0.25 MiB (0.20 Mbps) | InFlight=7
+2026-12-25 05:44:26,616 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #13 Acc#0] RTT=5474.5ms | RX=2.50 MiB (1.16 Mbps) | InFlight=7
+2026-12-25 05:44:28,067 [INFO] [MAILRU-CLOUD-SOAK] [Acc#0 @ 20/480s] Up=1.82 Mbps (17) | Dn=1.07 Mbps (10) | 429=0 | Captcha=0 | Polls=36 (hits=14)
+2026-12-25 05:44:33,056 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #18 Acc#0] RTT=6440.4ms | RX=5.00 MiB (1.71 Mbps) | InFlight=8
+2026-12-25 05:44:38,784 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #32 Acc#0] RTT=3783.9ms | RX=7.50 MiB (2.08 Mbps) | InFlight=6
+2026-12-25 05:44:43,068 [INFO] [MAILRU-CLOUD-SOAK] [Acc#0 @ 35/480s] Up=2.49 Mbps (41) | Dn=2.12 Mbps (35) | 429=0 | Captcha=0 | Polls=84 (hits=46)
+2026-12-25 05:44:45,699 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #37 Acc#0] RTT=6915.7ms | RX=10.00 MiB (2.26 Mbps) | InFlight=9
+2026-12-25 05:44:51,406 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #52 Acc#0] RTT=3423.7ms | RX=12.50 MiB (2.44 Mbps) | InFlight=8
+2026-12-25 05:44:55,862 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #61 Acc#0] RTT=4455.8ms | RX=15.00 MiB (2.66 Mbps) | InFlight=6
+2026-12-25 05:44:58,069 [INFO] [MAILRU-CLOUD-SOAK] [Acc#0 @ 50/480s] Up=2.92 Mbps (69) | Dn=2.67 Mbps (63) | 429=0 | Captcha=0 | Polls=147 (hits=85)
+2026-12-25 05:45:01,941 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #70 Acc#0] RTT=4205.0ms | RX=17.50 MiB (2.75 Mbps) | InFlight=7
+2026-12-25 05:45:08,701 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #79 Acc#0] RTT=6219.2ms | RX=20.00 MiB (2.79 Mbps) | InFlight=8
+2026-12-25 05:45:13,070 [INFO] [MAILRU-CLOUD-SOAK] [Acc#0 @ 65/480s] Up=2.92 Mbps (90) | Dn=2.76 Mbps (85) | 429=0 | Captcha=0 | Polls=215 (hits=118)
+2026-12-25 05:45:15,181 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #91 Acc#0] RTT=5144.7ms | RX=22.50 MiB (2.83 Mbps) | InFlight=3
+2026-12-25 05:45:21,489 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #101 Acc#0] RTT=5024.1ms | RX=25.00 MiB (2.87 Mbps) | InFlight=5
+2026-12-25 05:45:28,070 [INFO] [MAILRU-CLOUD-SOAK] [Acc#0 @ 80/480s] Up=2.98 Mbps (113) | Dn=2.87 Mbps (109) | 429=0 | Captcha=0 | Polls=280 (hits=148)
+2026-12-25 05:45:29,314 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #111 Acc#0] RTT=5061.5ms | RX=27.50 MiB (2.85 Mbps) | InFlight=7
+2026-12-25 05:45:35,668 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #118 Acc#0] RTT=6353.8ms | RX=30.00 MiB (2.89 Mbps) | InFlight=9
+2026-12-25 05:45:42,101 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #130 Acc#0] RTT=4337.0ms | RX=32.50 MiB (2.91 Mbps) | InFlight=7
+2026-12-25 05:45:43,071 [INFO] [MAILRU-CLOUD-SOAK] [Acc#0 @ 95/480s] Up=3.04 Mbps (137) | Dn=2.95 Mbps (133) | 429=0 | Captcha=0 | Polls=347 (hits=180)
+2026-12-25 05:45:47,261 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #139 Acc#0] RTT=4237.5ms | RX=35.00 MiB (2.97 Mbps) | InFlight=6
+2026-12-25 05:45:53,572 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #152 Acc#0] RTT=4448.7ms | RX=37.50 MiB (2.99 Mbps) | InFlight=7
+2026-12-25 05:45:58,072 [INFO] [MAILRU-CLOUD-SOAK] [Acc#0 @ 110/480s] Up=3.12 Mbps (163) | Dn=3.01 Mbps (157) | 429=0 | Captcha=0 | Polls=411 (hits=217)
+2026-12-25 05:46:00,255 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #159 Acc#0] RTT=5655.0ms | RX=40.00 MiB (3.00 Mbps) | InFlight=6
+2026-12-25 05:46:05,703 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #171 Acc#0] RTT=3609.7ms | RX=42.50 MiB (3.04 Mbps) | InFlight=7
+2026-12-25 05:46:11,255 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #180 Acc#0] RTT=4322.1ms | RX=45.00 MiB (3.08 Mbps) | InFlight=7
+2026-12-25 05:46:13,073 [INFO] [MAILRU-CLOUD-SOAK] [Acc#0 @ 125/480s] Up=3.18 Mbps (189) | Dn=3.08 Mbps (183) | 429=0 | Captcha=0 | Polls=475 (hits=254)
+2026-12-25 05:46:17,423 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #191 Acc#0] RTT=4863.3ms | RX=47.50 MiB (3.09 Mbps) | InFlight=6
+2026-12-25 05:46:22,569 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #200 Acc#0] RTT=5145.2ms | RX=50.00 MiB (3.13 Mbps) | InFlight=4
+2026-12-25 05:46:28,074 [INFO] [MAILRU-CLOUD-SOAK] [Acc#0 @ 140/480s] Up=3.19 Mbps (212) | Dn=3.11 Mbps (207) | 429=0 | Captcha=0 | Polls=537 (hits=287)
+2026-12-25 05:46:29,053 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #210 Acc#0] RTT=6005.9ms | RX=52.50 MiB (3.13 Mbps) | InFlight=6
+2026-12-25 05:46:35,740 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #220 Acc#0] RTT=5281.4ms | RX=55.00 MiB (3.13 Mbps) | InFlight=7
+2026-12-25 05:46:41,943 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #229 Acc#0] RTT=4941.5ms | RX=57.50 MiB (3.14 Mbps) | InFlight=6
+2026-12-25 05:46:43,076 [INFO] [MAILRU-CLOUD-SOAK] [Acc#0 @ 155/480s] Up=3.20 Mbps (236) | Dn=3.15 Mbps (232) | 429=0 | Captcha=0 | Polls=604 (hits=323)
+2026-12-25 05:46:46,978 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #241 Acc#0] RTT=3620.8ms | RX=60.00 MiB (3.18 Mbps) | InFlight=5
+2026-12-25 05:46:53,528 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #251 Acc#0] RTT=4646.2ms | RX=62.50 MiB (3.18 Mbps) | InFlight=5
+2026-12-25 05:46:58,077 [INFO] [MAILRU-CLOUD-SOAK] [Acc#0 @ 170/480s] Up=3.23 Mbps (261) | Dn=3.17 Mbps (256) | 429=0 | Captcha=0 | Polls=670 (hits=362)
+2026-12-25 05:46:58,552 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #260 Acc#0] RTT=5022.9ms | RX=65.00 MiB (3.21 Mbps) | InFlight=7
+2026-12-25 05:47:06,051 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #270 Acc#0] RTT=4337.1ms | RX=67.50 MiB (3.19 Mbps) | InFlight=7
+2026-12-25 05:47:11,280 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #280 Acc#0] RTT=4224.9ms | RX=70.00 MiB (3.21 Mbps) | InFlight=6
+2026-12-25 05:47:13,078 [INFO] [MAILRU-CLOUD-SOAK] [Acc#0 @ 185/480s] Up=3.26 Mbps (287) | Dn=3.23 Mbps (284) | 429=0 | Captcha=0 | Polls=735 (hits=400)
+2026-12-25 05:47:17,066 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #291 Acc#0] RTT=4279.2ms | RX=72.50 MiB (3.23 Mbps) | InFlight=7
+2026-12-25 05:47:23,869 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #299 Acc#0] RTT=5158.7ms | RX=75.00 MiB (3.22 Mbps) | InFlight=9
+2026-12-25 05:47:28,079 [INFO] [MAILRU-CLOUD-SOAK] [Acc#0 @ 200/480s] Up=3.28 Mbps (312) | Dn=3.23 Mbps (307) | 429=0 | Captcha=0 | Polls=801 (hits=436)
+2026-12-25 05:47:29,264 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #310 Acc#0] RTT=5395.7ms | RX=77.50 MiB (3.24 Mbps) | InFlight=5
+2026-12-25 05:47:34,726 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #322 Acc#0] RTT=3322.7ms | RX=80.00 MiB (3.25 Mbps) | InFlight=6
+2026-12-25 05:47:41,241 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #330 Acc#0] RTT=5618.0ms | RX=82.50 MiB (3.25 Mbps) | InFlight=7
+2026-12-25 05:47:43,080 [INFO] [MAILRU-CLOUD-SOAK] [Acc#0 @ 215/480s] Up=3.31 Mbps (339) | Dn=3.26 Mbps (334) | 429=0 | Captcha=0 | Polls=866 (hits=474)
+2026-12-25 05:47:46,414 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #338 Acc#0] RTT=5172.7ms | RX=85.00 MiB (3.27 Mbps) | InFlight=5
+2026-12-25 05:47:53,115 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #349 Acc#0] RTT=6220.3ms | RX=87.50 MiB (3.27 Mbps) | InFlight=8
+2026-12-25 05:47:58,081 [INFO] [MAILRU-CLOUD-SOAK] [Acc#0 @ 230/480s] Up=3.33 Mbps (364) | Dn=3.27 Mbps (358) | 429=0 | Captcha=0 | Polls=925 (hits=513)
+2026-12-25 05:47:58,807 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #359 Acc#0] RTT=5181.1ms | RX=90.00 MiB (3.28 Mbps) | InFlight=6
+2026-12-25 05:48:04,580 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #370 Acc#0] RTT=5146.4ms | RX=92.50 MiB (3.29 Mbps) | InFlight=7
+2026-12-25 05:48:10,346 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #380 Acc#0] RTT=4928.5ms | RX=95.00 MiB (3.30 Mbps) | InFlight=7
+2026-12-25 05:48:13,081 [INFO] [MAILRU-CLOUD-SOAK] [Acc#0 @ 245/480s] Up=3.34 Mbps (390) | Dn=3.30 Mbps (385) | 429=0 | Captcha=0 | Polls=990 (hits=552)
+2026-12-25 05:48:16,079 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #389 Acc#0] RTT=4810.9ms | RX=97.50 MiB (3.30 Mbps) | InFlight=6
+2026-12-25 05:48:21,880 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #399 Acc#0] RTT=5257.6ms | RX=100.00 MiB (3.31 Mbps) | InFlight=6
+2026-12-25 05:48:27,292 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #411 Acc#0] RTT=3486.7ms | RX=102.50 MiB (3.32 Mbps) | InFlight=7
+2026-12-25 05:48:28,083 [INFO] [MAILRU-CLOUD-SOAK] [Acc#0 @ 260/480s] Up=3.35 Mbps (415) | Dn=3.31 Mbps (410) | 429=0 | Captcha=0 | Polls=1056 (hits=591)
+2026-12-25 05:48:34,375 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #418 Acc#0] RTT=5821.1ms | RX=105.00 MiB (3.31 Mbps) | InFlight=9
+2026-12-25 05:48:39,983 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #431 Acc#0] RTT=3744.3ms | RX=107.50 MiB (3.32 Mbps) | InFlight=7
+2026-12-25 05:48:43,084 [INFO] [MAILRU-CLOUD-SOAK] [Acc#0 @ 275/480s] Up=3.35 Mbps (439) | Dn=3.31 Mbps (433) | 429=0 | Captcha=0 | Polls=1117 (hits=627)
+2026-12-25 05:48:46,322 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #439 Acc#0] RTT=5825.1ms | RX=110.00 MiB (3.32 Mbps) | InFlight=6
+2026-12-25 05:48:58,085 [INFO] [MAILRU-CLOUD-SOAK] [Acc#0 @ 290/480s] Up=3.30 Mbps (456) | Dn=3.25 Mbps (449) | 429=0 | Captcha=0 | Polls=1159 (hits=652)
+2026-12-25 05:48:58,085 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #450 Acc#0] RTT=10378.5ms | RX=112.50 MiB (3.26 Mbps) | InFlight=7
+2026-12-25 05:49:03,699 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #460 Acc#0] RTT=4257.5ms | RX=115.00 MiB (3.27 Mbps) | InFlight=6
+2026-12-25 05:49:08,917 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #470 Acc#0] RTT=4314.4ms | RX=117.50 MiB (3.28 Mbps) | InFlight=7
+2026-12-25 05:49:13,086 [INFO] [MAILRU-CLOUD-SOAK] [Acc#0 @ 305/480s] Up=3.31 Mbps (480) | Dn=3.25 Mbps (472) | 429=0 | Captcha=0 | Polls=1216 (hits=689)
+2026-12-25 05:49:16,661 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #480 Acc#0] RTT=6875.3ms | RX=120.00 MiB (3.27 Mbps) | InFlight=5
+2026-12-25 05:49:25,090 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #489 Acc#0] RTT=5232.6ms | RX=122.50 MiB (3.25 Mbps) | InFlight=8
+2026-12-25 05:49:28,087 [INFO] [MAILRU-CLOUD-SOAK] [Acc#0 @ 320/480s] Up=3.28 Mbps (500) | Dn=3.24 Mbps (494) | 429=0 | Captcha=0 | Polls=1259 (hits=714)
+2026-12-25 05:49:31,413 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #500 Acc#0] RTT=5488.9ms | RX=125.00 MiB (3.25 Mbps) | InFlight=6
+2026-12-25 05:49:38,491 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #509 Acc#0] RTT=6446.7ms | RX=127.50 MiB (3.24 Mbps) | InFlight=8
+2026-12-25 05:49:43,088 [INFO] [MAILRU-CLOUD-SOAK] [Acc#0 @ 335/480s] Up=3.28 Mbps (523) | Dn=3.25 Mbps (518) | 429=0 | Captcha=0 | Polls=1317 (hits=747)
+2026-12-25 05:49:44,040 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #519 Acc#0] RTT=4704.0ms | RX=130.00 MiB (3.25 Mbps) | InFlight=6
+2026-12-25 05:49:50,287 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #531 Acc#0] RTT=4617.9ms | RX=132.50 MiB (3.25 Mbps) | InFlight=8
+2026-12-25 05:49:56,768 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #542 Acc#0] RTT=3432.9ms | RX=135.00 MiB (3.25 Mbps) | InFlight=7
+2026-12-25 05:49:58,088 [INFO] [MAILRU-CLOUD-SOAK] [Acc#0 @ 350/480s] Up=3.29 Mbps (548) | Dn=3.26 Mbps (543) | 429=0 | Captcha=0 | Polls=1380 (hits=785)
+2026-12-25 05:50:02,738 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #552 Acc#0] RTT=4123.1ms | RX=137.50 MiB (3.26 Mbps) | InFlight=6
+2026-12-25 05:50:08,903 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #560 Acc#0] RTT=4792.6ms | RX=140.00 MiB (3.26 Mbps) | InFlight=7
+2026-12-25 05:50:13,089 [INFO] [MAILRU-CLOUD-SOAK] [Acc#0 @ 365/480s] Up=3.29 Mbps (572) | Dn=3.26 Mbps (566) | 429=0 | Captcha=0 | Polls=1442 (hits=820)
+2026-12-25 05:50:15,379 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #569 Acc#0] RTT=5892.2ms | RX=142.50 MiB (3.26 Mbps) | InFlight=6
+2026-12-25 05:50:21,905 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #581 Acc#0] RTT=6049.0ms | RX=145.00 MiB (3.26 Mbps) | InFlight=6
+2026-12-25 05:50:28,091 [INFO] [MAILRU-CLOUD-SOAK] [Acc#0 @ 380/480s] Up=3.25 Mbps (589) | Dn=3.24 Mbps (587) | 429=0 | Captcha=0 | Polls=1503 (hits=850)
+2026-12-25 05:50:32,639 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #592 Acc#0] RTT=3690.6ms | RX=147.50 MiB (3.22 Mbps) | InFlight=7
+2026-12-25 05:50:38,086 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #601 Acc#0] RTT=4289.0ms | RX=150.00 MiB (3.23 Mbps) | InFlight=7
+2026-12-25 05:50:43,091 [INFO] [MAILRU-CLOUD-SOAK] [Acc#0 @ 395/480s] Up=3.25 Mbps (612) | Dn=3.23 Mbps (608) | 429=0 | Captcha=0 | Polls=1567 (hits=882)
+2026-12-25 05:50:44,067 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #610 Acc#0] RTT=4961.5ms | RX=152.50 MiB (3.23 Mbps) | InFlight=7
+2026-12-25 05:50:50,117 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #620 Acc#0] RTT=5142.9ms | RX=155.00 MiB (3.24 Mbps) | InFlight=7
+2026-12-25 05:50:57,068 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #631 Acc#0] RTT=4659.6ms | RX=157.50 MiB (3.23 Mbps) | InFlight=6
+2026-12-25 05:50:58,092 [INFO] [MAILRU-CLOUD-SOAK] [Acc#0 @ 410/480s] Up=3.26 Mbps (636) | Dn=3.23 Mbps (631) | 429=0 | Captcha=0 | Polls=1635 (hits=916)
+2026-12-25 05:51:03,154 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #641 Acc#0] RTT=4400.1ms | RX=160.00 MiB (3.24 Mbps) | InFlight=7
+2026-12-25 05:51:08,326 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #650 Acc#0] RTT=4615.6ms | RX=162.50 MiB (3.25 Mbps) | InFlight=7
+2026-12-25 05:51:13,093 [INFO] [MAILRU-CLOUD-SOAK] [Acc#0 @ 425/480s] Up=3.25 Mbps (658) | Dn=3.24 Mbps (656) | 429=0 | Captcha=0 | Polls=1700 (hits=947)
+2026-12-25 05:51:16,693 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #661 Acc#0] RTT=3773.9ms | RX=165.00 MiB (3.23 Mbps) | InFlight=6
+2026-12-25 05:51:22,802 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #670 Acc#0] RTT=4925.7ms | RX=167.50 MiB (3.24 Mbps) | InFlight=4
+2026-12-25 05:51:28,093 [INFO] [MAILRU-CLOUD-SOAK] [Acc#0 @ 440/480s] Up=3.25 Mbps (681) | Dn=3.23 Mbps (677) | 429=0 | Captcha=0 | Polls=1763 (hits=981)
+2026-12-25 05:51:29,272 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #680 Acc#0] RTT=4150.4ms | RX=170.00 MiB (3.24 Mbps) | InFlight=7
+2026-12-25 05:51:36,483 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #690 Acc#0] RTT=4930.5ms | RX=172.50 MiB (3.23 Mbps) | InFlight=7
+2026-12-25 05:51:43,094 [INFO] [MAILRU-CLOUD-SOAK] [Acc#0 @ 455/480s] Up=3.25 Mbps (704) | Dn=3.22 Mbps (699) | 429=0 | Captcha=0 | Polls=1829 (hits=1014)
+2026-12-25 05:51:43,224 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #701 Acc#0] RTT=4156.7ms | RX=175.00 MiB (3.23 Mbps) | InFlight=6
+2026-12-25 05:51:50,020 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #713 Acc#0] RTT=3900.9ms | RX=177.50 MiB (3.23 Mbps) | InFlight=6
+2026-12-25 05:51:58,095 [INFO] [MAILRU-CLOUD-SOAK] [Acc#0 @ 470/480s] Up=3.22 Mbps (722) | Dn=3.21 Mbps (718) | 429=0 | Captcha=0 | Polls=1878 (hits=1037)
+2026-12-25 05:52:01,921 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #721 Acc#0] RTT=10859.9ms | RX=180.00 MiB (3.19 Mbps) | InFlight=7
+2026-12-25 05:52:08,411 [INFO] [MAILRU-CLOUD-SOAK] [ECHO #730 Acc#0] RTT=5415.6ms | RX=182.50 MiB (3.19 Mbps) | InFlight=2
+2026-12-25 05:52:13,591 [INFO] [MAILRU-CLOUD-SOAK] [Acc#0] Cleaned up /anet_matrix/c07_b256_w4_i8/acc_0
+2026-12-25 05:52:13,617 [INFO] [MAILRU-CLOUD-SOAK] 
+================================================================================
+  ИТОГОВЫЙ ОТЧЕТ SOAK-ТЕСТА: MAIL.RU CLOUD (N=1, Ring K=16)
+================================================================================
+Конфигурация:     Батч=256 KiB | Воркеров/напр=4 | Режим=raw
+Время теста:      485.1 сек (8.09 мин)
+Суммарный RPS:    13.10 req/s (m1 meta + uploader + oauth-get)
+
+ТРАФИК (Goodput):
+- Uplink  (CLI -> Cloud): 740 чанков (185.00 MiB | 3.199 Mbps)
+- Server RX:              740 чанков (185.00 MiB)
+- Server TX (Downlink):   736 чанков (184.00 MiB)
+- Downlink(Cloud -> CLI): 732 чанков (183.00 MiB | 3.164 Mbps)
+- Недоставлено за тест:   Uplink=0, Downlink=4
+
+ЗАДЕРЖКИ DATA PLANE (мс):
+- End-to-End RTT (Echo):  p50=4796.2 | p95=7744.1 | p99=11178.2 | max=14284.7 (N=732)
+- 1) PUT upload shard:    p50=1326.5 | p95=2414.4 (поток p50=1.58 Mbps)
+- 2) POST /file/add:      p50=250.6 | p95=640.5
+- 3) POST /folder (poll): p50=268.6 | p95=395.0
+- 4) GET /oauth-get:      p50=226.5 | p95=387.7 (поток p50=9.26 Mbps)
+
+ЛИМИТЫ, КАПЧА, ПОЛЛИНГ И ОШИБКИ:
+- Поллинг (листинги):     всего=1929 | с новыми чанками=1055 | пустых=874
+- HTTP 429 (Throttle):    0
+- HTML Captcha/WAF блок:  0
+- HTTP 5xx ошибки:        0
+- Прочие HTTP/TLS сбои:   0 (переподключений: 0, ретраев: 0, refresh=0)
+- Out-of-order чанков:    221
+================================================================================
+
+2026-12-25 05:52:13,619 [INFO] [MAILRU-CLOUD-SOAK] JSON-метрики сохранены в matrix_results/mailru_2h_20261225_045357/c07_b256_w4_i8_stats.json

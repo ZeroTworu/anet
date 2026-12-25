@@ -1,5 +1,5 @@
 pub use anet_common::config::{
-    BrowserProfileConfig, ConnectivityConfig, StealthConfig, WrtcConfig,
+    BrowserProfileConfig, ConnectivityConfig, HandshakeMode, StealthConfig, WrtcConfig,
 };
 use anet_common::quic_settings::QuicConfig;
 use serde::{Deserialize, Serialize};

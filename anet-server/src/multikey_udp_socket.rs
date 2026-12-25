@@ -37,6 +37,8 @@ pub type StreamSender = Sender<Bytes>;
 #[derive(Clone)]
 pub struct TempDHInfo {
     pub shared_key: [u8; 32],
+    /// Версия согласованного хендшейка (`0` — legacy X25519, `1` — гибрид X25519 + ML-KEM-768).
+    pub handshake_version: u32,
     pub created_at: Instant,
     pub client_fingerprint: String,
     pub static_ip: Option<String>,

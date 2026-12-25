@@ -412,6 +412,9 @@ pub fn build_dh_probe_packet(server_pub_key_b64: &str) -> Result<Bytes> {
             client_signed_dh_key,
             client_public_key: client_verifying_key.to_bytes().to_vec(),
             resume_session_id: String::new(),
+            handshake_version: 0,
+            kem_public_key: Vec::new(),
+            client_signed_hybrid_key: Vec::new(),
         })),
     };
 
