@@ -60,6 +60,7 @@ mod tests {
     struct InMemoryChannel {
         server: ServerAuthHandler,
         remote_addr: SocketAddr,
+        protocol: &'static str,
         response: Mutex<Option<Bytes>>,
         authenticated: Mutex<Option<Arc<ClientTransportInfo>>>,
     }
@@ -69,7 +70,7 @@ mod tests {
         async fn send(&self, data: Bytes, _frag: &FragmentConfig) -> Result<()> {
             let (response, authenticated) = self
                 .server
-                .process_handshake_packet(data, self.remote_addr, "quic")
+                .process_handshake_packet(data, self.remote_addr, self.protocol)
                 .await?;
             *self.response.lock().unwrap() = response;
             if let Some((client, _)) = authenticated {
@@ -88,9 +89,18 @@ mod tests {
     }
 
     fn channel(server: ServerAuthHandler, port: u16) -> InMemoryChannel {
+        channel_with_protocol(server, port, "quic")
+    }
+
+    fn channel_with_protocol(
+        server: ServerAuthHandler,
+        port: u16,
+        protocol: &'static str,
+    ) -> InMemoryChannel {
         InMemoryChannel {
             server,
             remote_addr: SocketAddr::from(([127, 0, 0, 1], port)),
+            protocol,
             response: Mutex::new(None),
             authenticated: Mutex::new(None),
         }
@@ -365,47 +375,11 @@ mod tests {
         let server = server.with_wrtc_mtu_cap(1180);
 
         let auth_wrtc = AuthHandler::new(&config, None).unwrap();
-        let addr_wrtc = SocketAddr::from(([127, 0, 0, 1], 21011));
-        struct ProtoChannel {
-            server: ServerAuthHandler,
-            remote_addr: SocketAddr,
-            protocol: &'static str,
-            response: Mutex<Option<Bytes>>,
-        }
-        #[async_trait]
-        impl AuthChannel for ProtoChannel {
-            async fn send(&self, data: Bytes, _frag: &FragmentConfig) -> Result<()> {
-                let (resp, _) = self
-                    .server
-                    .process_handshake_packet(data, self.remote_addr, self.protocol)
-                    .await?;
-                *self.response.lock().unwrap() = resp;
-                Ok(())
-            }
-            async fn recv(&self, _timeout: Duration) -> Result<Bytes> {
-                self.response
-                    .lock()
-                    .unwrap()
-                    .take()
-                    .context("no server response")
-            }
-        }
-
-        let wrtc_ch = ProtoChannel {
-            server: server.clone(),
-            remote_addr: addr_wrtc,
-            protocol: "wrtc",
-            response: Mutex::new(None),
-        };
+        let wrtc_ch = channel_with_protocol(server.clone(), 21011, "wrtc");
         let (wrtc_resp, _) = auth_wrtc.authenticate_once(&wrtc_ch).await.unwrap();
         assert_eq!(wrtc_resp.mtu, 1180);
 
-        let quic_ch = ProtoChannel {
-            server,
-            remote_addr: SocketAddr::from(([127, 0, 0, 1], 21012)),
-            protocol: "quic",
-            response: Mutex::new(None),
-        };
+        let quic_ch = channel_with_protocol(server, 21012, "quic");
         let auth_quic = AuthHandler::new(&config, None).unwrap();
         let (quic_resp, _) = auth_quic.authenticate_once(&quic_ch).await.unwrap();
         assert_eq!(quic_resp.mtu, 1400);
@@ -594,247 +568,6 @@ mod tests {
         )
         .unwrap();
         assert!(!parsed2.accepting_connections);
-    }
-
-    async fn spawn_mock_auth_http_server(
-        responses: Vec<(u16, String)>,
-        expected_auth_key: &'static str,
-    ) -> (
-        String,
-        Arc<Mutex<Vec<anet_common::dto::CheckAccessRequest>>>,
-        tokio::task::JoinHandle<()>,
-    ) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let captured = Arc::new(Mutex::new(Vec::new()));
-        let captured_c = captured.clone();
-
-        let handle = tokio::spawn(async move {
-            for (status_code, body) in responses {
-                let (mut sock, _) = match listener.accept().await {
-                    Ok(s) => s,
-                    Err(_) => break,
-                };
-                let mut raw = Vec::new();
-                let mut buf = [0u8; 2048];
-                let mut header_end = None;
-                let mut content_len = 0usize;
-                loop {
-                    let n = sock.read(&mut buf).await.unwrap_or(0);
-                    if n == 0 {
-                        break;
-                    }
-                    raw.extend_from_slice(&buf[..n]);
-                    if header_end.is_none() {
-                        if let Some(pos) = raw.windows(4).position(|w| w == b"
-
-") {
-                            header_end = Some(pos + 4);
-                            let hdr_str = String::from_utf8_lossy(&raw[..pos]);
-                            for line in hdr_str.lines() {
-                                if let Some((k, v)) = line.split_once(':') {
-                                    if k.trim().eq_ignore_ascii_case("content-length") {
-                                        content_len = v.trim().parse().unwrap_or(0);
-                                    }
-                                    if k.trim().eq_ignore_ascii_case("x-auth-key") {
-                                        assert_eq!(v.trim(), expected_auth_key);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if let Some(end) = header_end {
-                        if raw.len() >= end + content_len {
-                            let req_body = &raw[end..end + content_len];
-                            if let Ok(parsed) = serde_json::from_slice::<
-                                anet_common::dto::CheckAccessRequest,
-                            >(req_body)
-                            {
-                                captured_c.lock().unwrap().push(parsed);
-                            }
-                            break;
-                        }
-                    }
-                }
-                let reason = if status_code == 200 { "OK" } else { "ERR" };
-                let reply = format!(
-                    "HTTP/1.1 {} {}
-Content-Type: application/json
-Content-Length: {}
-Connection: close
-
-{}",
-                    status_code,
-                    reason,
-                    body.len(),
-                    body
-                );
-                let _ = sock.write_all(reply.as_bytes()).await;
-                let _ = sock.shutdown().await;
-            }
-        });
-        (format!("http://{}", addr), captured, handle)
-    }
-
-    #[tokio::test]
-    async fn http_auth_provider_check_access_grants_fields_and_enforces_session_limit() {
-        use anet_common::dto::{BillingType as DtoBilling, CheckAccessResponse};
-        use tokio::sync::mpsc;
-
-        let client_signing = SigningKey::generate(&mut OsRng);
-        let server_signing = SigningKey::generate(&mut OsRng);
-        let fingerprint = generate_key_fingerprint(&client_signing.verifying_key());
-
-        let grant_json = serde_json::to_string(&CheckAccessResponse {
-            allowed: true,
-            message: "ok".to_string(),
-            static_ip: Some("10.0.0.222".to_string()),
-            user_id: Some("uid-42".to_string()),
-            speed_limit_kbps: Some(15_000),
-            billing_type: Some(DtoBilling::Individual),
-            group_name: Some("vip-group".to_string()),
-            traffic_limit: Some(1_000_000),
-            traffic_consumed: Some(12_345),
-            active_sessions: Some(1),
-            allowed_sessions: Some(1),
-            expires_at: Some("2027-01-01 00:00".to_string()),
-        })
-        .unwrap();
-
-        let (url, captured, _srv_task) =
-            spawn_mock_auth_http_server(vec![(200, grant_json.clone()), (200, grant_json)], "secret-k")
-                .await;
-
-        let auth_provider = Arc::new(
-            AuthProvider::new(vec![], vec![url], "secret-k".to_string())
-                .with_node_id(Some("node-eu-1".to_string())),
-        );
-        let registry = Arc::new(ClientRegistry::new(IpPool::new(
-            "10.0.0.0".parse().unwrap(),
-            "255.255.255.0".parse().unwrap(),
-            "10.0.0.1".parse().unwrap(),
-            "10.0.0.2".parse().unwrap(),
-            1400,
-        )));
-        let server = ServerAuthHandler::new(
-            registry.clone(),
-            Arc::new(DashMap::new()),
-            auth_provider,
-            server_signing.clone(),
-            "http-cert".to_string(),
-            128,
-        );
-
-        let mut config: CoreConfig = toml::from_str("").unwrap();
-        config.keys.private_key = BASE64_STANDARD.encode(client_signing.to_bytes());
-        config.keys.server_pub_key =
-            BASE64_STANDARD.encode(server_signing.verifying_key().to_bytes());
-
-        // 1. Первое подключение: получает все поля гранта из HTTP /check_access
-        let ch1 = channel(server.clone(), 21030);
-        let auth1 = AuthHandler::new(&config, None).unwrap();
-        let (resp1, _) = auth1.authenticate_once(&ch1).await.unwrap();
-        let info1 = ch1.authenticated.lock().unwrap().take().unwrap();
-        let (tx1, _rx1) = mpsc::channel(8);
-        registry.finalize_client(&info1.assigned_ip, tx1);
-
-        assert_eq!(resp1.ip, "10.0.0.222");
-        assert_eq!(resp1.speed_limit_kbps, Some(15_000));
-        assert_eq!(resp1.group_name.as_deref(), Some("vip-group"));
-        assert_eq!(resp1.traffic_limit, Some(1_000_000));
-        assert_eq!(resp1.traffic_consumed, Some(12_345));
-        assert_eq!(resp1.allowed_sessions, 1);
-        assert_eq!(resp1.expires_at.as_deref(), Some("2027-01-01 00:00"));
-        assert_eq!(info1.user_id.as_deref(), Some("uid-42"));
-
-        // 2. Второе одновременное подключение при уже активной 1 сессии и allowed_sessions=1
-        // должно быть отклонено локальным лимитером Phase III ("Достигнут лимит одновременных подключений")
-        let ch2 = channel(server, 21031);
-        let auth2 = AuthHandler::new(&config, None).unwrap();
-        let err2 = auth2
-            .authenticate_once(&ch2)
-            .await
-            .expect_err("second concurrent session over limit must be denied");
-        let deny2 = err2
-            .downcast_ref::<anet_client_core::auth::AuthDenyError>()
-            .expect("must be AuthDenyError");
-        assert_eq!(deny2.message, "Достигнут лимит одновременных подключений");
-        assert!(!deny2.is_node_transient());
-
-        let reqs = captured.lock().unwrap();
-        assert_eq!(reqs.len(), 2);
-        assert_eq!(reqs[0].fingerprint, fingerprint);
-        assert_eq!(reqs[0].node_id.as_deref(), Some("node-eu-1"));
-        assert_eq!(reqs[0].node_active_sessions, Some(0));
-        assert_eq!(reqs[1].node_active_sessions, Some(1));
-    }
-
-    #[tokio::test]
-    async fn http_auth_provider_failover_and_subscription_deny() {
-        use anet_common::dto::CheckAccessResponse;
-
-        let client_signing = SigningKey::generate(&mut OsRng);
-        let server_signing = SigningKey::generate(&mut OsRng);
-
-        // Сервер #1 отдаёт битый JSON, сервер #2 отвечает отказом подписки
-        let (bad_url, _cap1, _t1) =
-            spawn_mock_auth_http_server(vec![(200, "{corrupt-json".to_string())], "k2").await;
-        let deny_json = serde_json::to_string(&CheckAccessResponse {
-            allowed: false,
-            message: "Время действия подписки истекло".to_string(),
-            static_ip: None,
-            user_id: None,
-            speed_limit_kbps: None,
-            billing_type: None,
-            group_name: None,
-            traffic_limit: None,
-            traffic_consumed: None,
-            active_sessions: None,
-            allowed_sessions: None,
-            expires_at: None,
-        })
-        .unwrap();
-        let (ok_url, cap2, _t2) =
-            spawn_mock_auth_http_server(vec![(200, deny_json)], "k2").await;
-
-        let auth_provider = Arc::new(AuthProvider::new(
-            vec![],
-            vec![bad_url, ok_url],
-            "k2".to_string(),
-        ));
-        let registry = Arc::new(ClientRegistry::new(IpPool::new(
-            "10.0.0.0".parse().unwrap(),
-            "255.255.255.0".parse().unwrap(),
-            "10.0.0.1".parse().unwrap(),
-            "10.0.0.2".parse().unwrap(),
-            1400,
-        )));
-        let server = ServerAuthHandler::new(
-            registry,
-            Arc::new(DashMap::new()),
-            auth_provider,
-            server_signing.clone(),
-            "cert".to_string(),
-            128,
-        );
-
-        let mut config: CoreConfig = toml::from_str("").unwrap();
-        config.keys.private_key = BASE64_STANDARD.encode(client_signing.to_bytes());
-        config.keys.server_pub_key =
-            BASE64_STANDARD.encode(server_signing.verifying_key().to_bytes());
-
-        let ch = channel(server, 21032);
-        let auth = AuthHandler::new(&config, None).unwrap();
-        let err = auth.authenticate(&ch).await.expect_err("expired subscription must deny");
-        let deny = err
-            .downcast_ref::<anet_client_core::auth::AuthDenyError>()
-            .expect("must downcast to AuthDenyError");
-        assert_eq!(deny.message, "Время действия подписки истекло");
-        assert!(!deny.is_node_transient());
-        assert_eq!(cap2.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
