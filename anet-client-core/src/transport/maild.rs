@@ -7,7 +7,8 @@ use anet_common::encryption::Cipher;
 use anet_common::handshake_fragmentation::FragmentConfig;
 use anet_common::maild::{
     derive_handshake_eph_secret, derive_hs_filename, derive_ring_dir_name, format_slot_filename,
-    parse_maild_accounts_from_dsn, parse_padding_buckets, percent_decode_str, random_hs_filename,
+    parse_dsn_query_pairs, parse_maild_accounts_from_dsn, parse_padding_buckets,
+    percent_decode_str, random_hs_filename,
     MaildAccount, MaildApiError, MaildCloudClient, MaildPathNaming, RingEnvelope, RxRingWindow,
     TxRingWindow, RING_FLAG_ACK_ONLY, RING_FLAG_BIND_ONLY,
 };
@@ -186,8 +187,7 @@ impl MaildCloudTransport {
 
     fn effective_maild_config(&self) -> MaildConfig {
         let mut cfg = self.config.maild.clone();
-        if let Ok(parsed) = url::Url::parse(&self.server.dsn) {
-            for (k, v) in parsed.query_pairs() {
+        for (k, v) in parse_dsn_query_pairs(&self.server.dsn) {
                 let val = v.trim();
                 match k.trim().to_ascii_lowercase().as_str() {
                     "root_dir" | "dir" => {
@@ -274,7 +274,6 @@ impl MaildCloudTransport {
                         cfg.padding_buckets = val.to_string();
                     }
                     _ => {}
-                }
             }
         }
         cfg

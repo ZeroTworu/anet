@@ -467,6 +467,16 @@ pub fn percent_encode_path_segments(path: &str) -> String {
     out
 }
 
+pub fn parse_dsn_query_pairs(dsn: &str) -> Vec<(String, String)> {
+    let Ok(parsed) = url::Url::parse(dsn) else {
+        return Vec::new();
+    };
+    parsed
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect()
+}
+
 /// Parses one or more Mail.ru accounts from DSN (`maild://user:pass@cloud.mail.ru?acc=u2:p2`).
 pub fn parse_maild_accounts_from_dsn(dsn: &str) -> Result<Vec<MaildAccount>> {
     let mut accounts = Vec::new();

@@ -155,6 +155,7 @@ pub enum TransportMode {
     Ahttp,
     Wrtc,
     Imap,
+    Maild,
 }
 
 impl Default for TransportMode {
