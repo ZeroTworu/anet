@@ -703,13 +703,24 @@ async fn run_account_scheduler_loop(
     active_sessions: Arc<DashMap<String, Arc<ServerSessionEntry>>>,
 ) {
     let acc_email = scheduler.account.email.clone();
+    let mut ensure_backoff = throttle_backoff;
     loop {
         if let Err(e) = scheduler.client.ensure_dir_recursive(&root_dir).await {
+            let wait = if e.is_rate_limit_or_captcha() {
+                let d = ensure_backoff;
+                ensure_backoff = (ensure_backoff * 2).min(Duration::from_secs(60));
+                d
+            } else {
+                Duration::from_secs(3)
+            };
             warn!(
-                "[Maild Server][Acc #{} ({})] Failed to ensure root_dir {}: {e}",
-                scheduler.account_idx, acc_email, root_dir
+                "[Maild Server][Acc #{} ({})] Failed to ensure root_dir {} (retry in {}s): {e:#}",
+                scheduler.account_idx,
+                acc_email,
+                root_dir,
+                wait.as_secs()
             );
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            tokio::time::sleep(wait).await;
             continue;
         }
         info!(

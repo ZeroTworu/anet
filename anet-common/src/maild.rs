@@ -19,7 +19,7 @@ use tokio::sync::Mutex;
 
 pub const MAILD_OAUTH_TOKEN_URL: &str = "https://o2.mail.ru/token";
 pub const MAILD_DISPATCHER_BASE: &str = "https://dispatcher.cloud.mail.ru";
-pub const MAILD_DEFAULT_META_BASE: &str = "https://cloud.mail.ru/api/v2/";
+pub const MAILD_DEFAULT_META_BASE: &str = "https://cloud.mail.ru/api/m1/";
 pub const MAILD_OAUTH_CLIENT_ID: &str = "cloud-win";
 pub const MAILD_SHARD_USER_AGENT: &str = "rclone/v1.68.0";
 pub const MAILD_SHARD_CACHE_TTL_SECS: u64 = 3600;
@@ -727,7 +727,6 @@ impl reqwest::dns::Resolve for MaildDnsResolver {
 pub struct MaildCloudClient {
     account: MaildAccount,
     http: Client,
-    profile: BrowserProfile,
     dns_resolver: Arc<MaildDnsResolver>,
     token_state: Arc<Mutex<Option<OAuthTokenCache>>>,
     shard_state: Arc<Mutex<Option<ShardEndpoints>>>,
@@ -763,6 +762,10 @@ impl MaildCloudClient {
         let profile = BrowserProfile::with_tls_config(tls_config);
         let builder = profile
             .build_reqwest_builder(profile.cookie_jar.clone())?
+            .cookie_store(false)
+            .http1_only()
+            .tls_alps_h2(false)
+            .tls_ech_grease(false)
             .dns_resolver(dns_resolver.clone())
             .user_agent(MAILD_SHARD_USER_AGENT)
             .timeout(request_timeout)
@@ -777,7 +780,6 @@ impl MaildCloudClient {
         Ok(Self {
             account,
             http,
-            profile,
             dns_resolver,
             token_state: Arc::new(Mutex::new(None)),
             shard_state: Arc::new(Mutex::new(None)),
@@ -905,18 +907,10 @@ impl MaildCloudClient {
         self.prewarm_for_bypass(1).await
     }
 
-    fn apply_browser_headers(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        self.profile.apply_to_reqwest(
-            req,
-            Some("https://cloud.mail.ru"),
-            Some("https://cloud.mail.ru/"),
-        )
-    }
-
-    fn apply_shard_headers(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        // cloclo*.datacloudmail.ru/oauth-get/ returns 404 nginx HTML for Mozilla/5.0 browser UAs.
+    fn apply_api_headers(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        // Mail.ru Cloud API (/api/m1/, o2, dispatcher, uploader, cloclo*) behaves cleanly with a
+        // non-browser User-Agent and without Origin/Referer/Sec-Fetch-* or cookies that trigger web SmartCaptcha WAF.
         req.header("User-Agent", MAILD_SHARD_USER_AGENT)
-            .header("Accept-Language", &self.profile.accept_language)
     }
 
     fn detect_html_captcha(headers: &reqwest::header::HeaderMap, body: &[u8]) -> bool {
@@ -1019,7 +1013,7 @@ impl MaildCloudClient {
 
     async fn execute_oauth_request(&self, body: String) -> std::result::Result<OAuthTokenCache, MaildApiError> {
         let req = self
-            .apply_browser_headers(self.http.post(MAILD_OAUTH_TOKEN_URL))
+            .apply_api_headers(self.http.post(MAILD_OAUTH_TOKEN_URL))
             .header("Content-Type", "application/x-www-form-urlencoded")
             .header("Accept", "application/json")
             .body(body);
@@ -1038,7 +1032,10 @@ impl MaildCloudClient {
             return Err(MaildApiError::RateLimited {
                 status: status.as_u16(),
                 is_captcha: true,
-                message: "HTML challenge returned by OAuth endpoint".to_string(),
+                message: format!(
+                    "HTML challenge returned by OAuth endpoint ({})",
+                    Self::html_preview(&raw)
+                ),
             });
         }
         if status == StatusCode::TOO_MANY_REQUESTS {
@@ -1121,7 +1118,7 @@ impl MaildCloudClient {
 
     async fn fetch_single_shard(&self, endpoint: &str) -> std::result::Result<String, MaildApiError> {
         let url = format!("{MAILD_DISPATCHER_BASE}/{endpoint}");
-        let req = self.apply_browser_headers(self.http.get(&url));
+        let req = self.apply_api_headers(self.http.get(&url));
         let resp = req
             .send()
             .await
@@ -1136,7 +1133,10 @@ impl MaildCloudClient {
             return Err(MaildApiError::RateLimited {
                 status: status.as_u16(),
                 is_captcha: true,
-                message: format!("dispatcher/{endpoint} HTML challenge"),
+                message: format!(
+                    "dispatcher/{endpoint} HTML challenge ({})",
+                    Self::html_preview(&raw)
+                ),
             });
         }
         if !status.is_success() {
@@ -1188,7 +1188,7 @@ impl MaildCloudClient {
             let query = encode_form_pairs(&[("access_token", &token)]);
             let url = format!("{meta_base}{method}?{query}");
             let req = self
-                .apply_browser_headers(self.http.post(&url))
+                .apply_api_headers(self.http.post(&url))
                 .header("Content-Type", "application/x-www-form-urlencoded")
                 .header("Accept", "application/json")
                 .body(form_body.clone());
@@ -1211,7 +1211,7 @@ impl MaildCloudClient {
                 return Err(MaildApiError::RateLimited {
                     status: status.as_u16(),
                     is_captcha: true,
-                    message: format!("{method} HTML challenge"),
+                    message: format!("{method} HTML challenge ({})", Self::html_preview(&raw)),
                 });
             }
             if status == StatusCode::TOO_MANY_REQUESTS {
@@ -1445,7 +1445,7 @@ impl MaildCloudClient {
             }
         };
         req = self
-            .apply_shard_headers(req)
+            .apply_api_headers(req)
             .header("Accept", "*/*")
             .header("Content-Type", "application/octet-stream")
             .body(payload);
@@ -1484,7 +1484,7 @@ impl MaildCloudClient {
                 return Err(MaildApiError::RateLimited {
                     status: status.as_u16(),
                     is_captcha: true,
-                    message: "upload shard HTML challenge".to_string(),
+                    message: format!("upload shard HTML challenge ({})", Self::html_preview(&raw)),
                 });
             }
             if status == StatusCode::TOO_MANY_REQUESTS {
@@ -1586,7 +1586,7 @@ impl MaildCloudClient {
                 .header("Authorization", format!("Bearer {token}")),
         };
         let req = self
-            .apply_shard_headers(req)
+            .apply_api_headers(req)
             .header("Accept", "*/*")
             .header("Content-Type", "application/octet-stream");
         let resp = req
