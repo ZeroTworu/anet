@@ -24,7 +24,7 @@ prost = "0.14.1"
 clap = { version = "4.5.47", default-features = false, features = ["std", "derive"] }
 rustls-pemfile = "2.2.0"
 rustls-native-certs = "0.8"
-base64 = "0.22.1"
+base64 = "0.23.1"
 rand = "0.10.5"
 chacha20poly1305 = "0.11.0"
 aes-gcm = "0.11.1"
