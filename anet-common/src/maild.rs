@@ -20,6 +20,7 @@ pub const MAILD_OAUTH_TOKEN_URL: &str = "https://o2.mail.ru/token";
 pub const MAILD_DISPATCHER_BASE: &str = "https://dispatcher.cloud.mail.ru";
 pub const MAILD_DEFAULT_META_BASE: &str = "https://cloud.mail.ru/api/v2/";
 pub const MAILD_OAUTH_CLIENT_ID: &str = "cloud-win";
+pub const MAILD_SHARD_USER_AGENT: &str = "rclone/v1.68.0";
 pub const MAILD_SHARD_CACHE_TTL_SECS: u64 = 300;
 
 pub const DEFAULT_MAILD_ROOT_DIR: &str = "/Archive/Sync";
@@ -635,6 +636,8 @@ const DOWNLOAD_MODE_QUERY_CLIENT_TOKEN_FLAT: u8 = 1;
 const DOWNLOAD_MODE_QUERY_ACCESS_TOKEN: u8 = 2;
 const DOWNLOAD_MODE_BEARER: u8 = 3;
 const DOWNLOAD_MODE_BEARER_FLAT: u8 = 4;
+const DOWNLOAD_MODE_QUERY_TOKEN: u8 = 5;
+const DOWNLOAD_MODE_COUNT: u8 = 6;
 
 #[derive(Clone)]
 pub struct MaildCloudClient {
@@ -657,6 +660,7 @@ impl MaildCloudClient {
         let profile = BrowserProfile::with_tls_config(tls_config);
         let builder = profile
             .build_reqwest_builder(profile.cookie_jar.clone())?
+            .user_agent(MAILD_SHARD_USER_AGENT)
             .timeout(request_timeout)
             .connect_timeout(Duration::from_secs(12))
             .pool_max_idle_per_host(pool_max_idle.max(4))
@@ -673,7 +677,7 @@ impl MaildCloudClient {
             token_state: Arc::new(Mutex::new(None)),
             shard_state: Arc::new(Mutex::new(None)),
             upload_mode: Arc::new(AtomicU8::new(UPLOAD_MODE_QUERY_TOKEN)),
-            download_mode: Arc::new(AtomicU8::new(DOWNLOAD_MODE_QUERY_CLIENT_TOKEN)),
+            download_mode: Arc::new(AtomicU8::new(DOWNLOAD_MODE_BEARER)),
         })
     }
 
@@ -729,7 +733,8 @@ impl MaildCloudClient {
     }
 
     fn apply_shard_headers(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        req.header("User-Agent", &self.profile.user_agent)
+        // cloclo*.datacloudmail.ru/oauth-get/ returns 404 nginx HTML for Mozilla/5.0 browser UAs.
+        req.header("User-Agent", MAILD_SHARD_USER_AGENT)
             .header("Accept-Language", &self.profile.accept_language)
     }
 
@@ -1355,6 +1360,10 @@ impl MaildCloudClient {
                 let q = encode_form_pairs(&[("access_token", token)]);
                 self.http.get(format!("{download_base}{rel_segments}?{q}"))
             }
+            DOWNLOAD_MODE_QUERY_TOKEN => {
+                let q = encode_form_pairs(&[("token", token)]);
+                self.http.get(format!("{download_base}{rel_segments}?{q}"))
+            }
             DOWNLOAD_MODE_BEARER_FLAT => self
                 .http
                 .get(format!("{download_base}{rel_flat}"))
@@ -1390,7 +1399,7 @@ impl MaildCloudClient {
         let mut cur_mode = start_mode;
         let mut refreshed = false;
         let mut last_not_found_preview = String::new();
-        for attempt in 0..6u8 {
+        for attempt in 0..=DOWNLOAD_MODE_COUNT {
             let (status, headers, raw) = self
                 .get_download_raw(&download_base, &rel_segments, &rel_flat, cur_mode, &token)
                 .await?;
@@ -1424,12 +1433,12 @@ impl MaildCloudClient {
                 if status == StatusCode::NOT_FOUND {
                     last_not_found_preview = Self::html_preview(&raw);
                 }
-                if attempt < 5 {
+                if attempt < DOWNLOAD_MODE_COUNT {
                     if status == StatusCode::UNAUTHORIZED && !refreshed {
                         refreshed = true;
                         token = self.get_access_token(true).await?;
                     } else {
-                        cur_mode = (cur_mode + 1) % 5;
+                        cur_mode = (cur_mode + 1) % DOWNLOAD_MODE_COUNT;
                     }
                     continue;
                 }
@@ -1616,5 +1625,6 @@ mod tests {
             &headers,
             b"<html><body>showcaptcha</body></html>"
         ));
+        assert!(!MAILD_SHARD_USER_AGENT.starts_with("Mozilla/"));
     }
 }
