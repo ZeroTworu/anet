@@ -280,3 +280,63 @@ where
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[tokio::test]
+    async fn bridge_crypto_stream_with_jitter_and_receive_roundtrip() {
+        let mut cfg = StealthConfig::default();
+        cfg.min_jitter_ns = 1_000;
+        cfg.max_jitter_ns = 25_000;
+        cfg.padding_step = "16..64".to_string();
+
+        let key = [0x6Bu8; 32];
+        let nonce_prefix = [0x11, 0x22, 0x33, 0x44];
+        let cipher_tx = Arc::new(Cipher::new(&key));
+        let cipher_rx = Arc::new(Cipher::new(&key));
+        let seq = Arc::new(AtomicU64::new(1));
+
+        let (tx_in, rx_in) = mpsc::channel(16);
+        let (tx_out, mut rx_out) = mpsc::channel(16);
+        let (writer, reader) = tokio::io::duplex(8192);
+
+        let writer_task = tokio::spawn(bridge_crypto_stream_with_jitter(
+            rx_in,
+            writer,
+            cfg,
+            cipher_tx,
+            seq,
+            nonce_prefix,
+        ));
+        let reader_task = tokio::spawn(receive_crypto_stream(reader, tx_out, cipher_rx));
+
+        let valid_packets: Vec<Bytes> = vec![
+            Bytes::from(vec![0x45u8; 24]),
+            Bytes::from(vec![0x45u8; 64]),
+            Bytes::from(vec![0x45u8; 256]),
+            Bytes::from(vec![0x45u8; 512]),
+        ];
+        // Пакет короче 20 байт должен отбрасываться bridge_crypto_stream_with_jitter
+        tx_in.send(Bytes::from_static(b"short-10b!")).await.unwrap();
+        for pkt in &valid_packets {
+            tx_in.send(pkt.clone()).await.unwrap();
+        }
+        drop(tx_in);
+
+        let mut received = Vec::new();
+        while let Some(pkt) = rx_out.recv().await {
+            received.push(pkt);
+        }
+
+        writer_task.await.unwrap().expect("writer must finish cleanly");
+        reader_task.await.unwrap().expect("reader must finish cleanly");
+
+        let expected_set: BTreeSet<Vec<u8>> = valid_packets.iter().map(|b| b.to_vec()).collect();
+        let got_set: BTreeSet<Vec<u8>> = received.iter().map(|b| b.to_vec()).collect();
+        assert_eq!(received.len(), valid_packets.len());
+        assert_eq!(got_set, expected_set);
+    }
+}

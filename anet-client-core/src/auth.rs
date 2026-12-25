@@ -1008,5 +1008,224 @@ TEST
         assert_eq!(client_key, channel.shared_key.lock().await.unwrap());
         assert_eq!(channel.send_count.load(Ordering::SeqCst), 3);
     }
+
+    #[tokio::test]
+    async fn test_stream_auth_channel_duplex_roundtrip() {
+        let (handler, server_signing, server_pub_bytes) = make_test_handler_and_server_key();
+        let (client_io, mut server_io) = tokio::io::duplex(16 * 1024);
+        let channel = StreamAuthChannel::new(Arc::new(Mutex::new(client_io)));
+
+        let expected_resp = AuthResponse {
+            ip: "10.77.0.8".to_string(),
+            netmask: "255.255.255.0".to_string(),
+            gateway: "10.77.0.1".to_string(),
+            mtu: 1360,
+            session_id: "sess-stream-duplex".to_string(),
+            nonce_prefix: vec![1, 2, 3, 4],
+            quic_cert: b"STREAM-CERT".to_vec(),
+            ..Default::default()
+        };
+        let expected_clone = expected_resp.clone();
+
+        let server_task = tokio::spawn(async move {
+            let hs_cipher = crypto_utils::create_handshake_cipher(&server_pub_bytes);
+            let server_dh_secret = StaticSecret::from([0x71u8; 32]);
+
+            // Phase I -> II
+            let pkt1 = read_next_packet(&mut server_io).await.unwrap().unwrap();
+            let (n1, c1) = pkt1.split_at(NONCE_LEN);
+            let msg1: AnetMessage =
+                Message::decode(hs_cipher.decrypt(n1, Bytes::copy_from_slice(c1)).unwrap()).unwrap();
+            let client_dh_pk = match msg1.content {
+                Some(Content::DhClientExchange(dh)) => {
+                    let vk = VerifyingKey::from_bytes(&dh.client_public_key.try_into().unwrap()).unwrap();
+                    crypto_utils::verify_signature(&vk, &dh.public_key, &dh.client_signed_dh_key).unwrap();
+                    let arr: [u8; 32] = dh.public_key.try_into().unwrap();
+                    PublicKey::from(arr)
+                }
+                _ => panic!("expected DhClientExchange"),
+            };
+            let shared_key = derive_shared_key(&server_dh_secret.diffie_hellman(&client_dh_pk));
+            let server_dh_pk = PublicKey::from(&server_dh_secret);
+            let msg2 = AnetMessage {
+                content: Some(Content::DhServerExchange(DhServerExchange {
+                    public_key: server_dh_pk.as_bytes().to_vec(),
+                    server_signed_dh_key: sign_data(&server_signing, server_dh_pk.as_bytes()),
+                })),
+                padding: vec![],
+            };
+            let wired2 = frame_packet(encrypt_handshake_msg(&server_pub_bytes, &msg2));
+            server_io.write_all(&wired2).await.unwrap();
+            server_io.flush().await.unwrap();
+
+            // Phase III -> IV
+            let pkt3 = read_next_packet(&mut server_io).await.unwrap().unwrap();
+            let (n3, c3) = pkt3.split_at(NONCE_LEN);
+            let msg3: AnetMessage =
+                Message::decode(hs_cipher.decrypt(n3, Bytes::copy_from_slice(c3)).unwrap()).unwrap();
+            let req_cipher = Cipher::new(&shared_key);
+            if let Some(Content::EncryptedAuthRequest(enc_req)) = msg3.content {
+                let inner = req_cipher
+                    .decrypt(&enc_req.nonce, Bytes::from(enc_req.ciphertext))
+                    .unwrap();
+                let auth_msg: AnetMessage = Message::decode(inner).unwrap();
+                assert!(matches!(auth_msg.content, Some(Content::AuthRequest(_))));
+            } else {
+                panic!("expected EncryptedAuthRequest");
+            }
+            let inner_resp = AnetMessage {
+                content: Some(Content::AuthResponse(expected_clone)),
+                padding: vec![],
+            };
+            let mut raw_resp = Vec::new();
+            inner_resp.encode(&mut raw_resp).unwrap();
+            let rn = [0x33u8; NONCE_LEN];
+            let ct = req_cipher.encrypt(&rn, Bytes::from(raw_resp)).unwrap();
+            let outer_resp = AnetMessage {
+                content: Some(Content::EncryptedAuthResponse(EncryptedAuthResponse {
+                    ciphertext: ct.to_vec(),
+                    nonce: rn.to_vec(),
+                })),
+                padding: vec![],
+            };
+            let wired4 = frame_packet(encrypt_handshake_msg(&server_pub_bytes, &outer_resp));
+            server_io.write_all(&wired4).await.unwrap();
+            server_io.flush().await.unwrap();
+            shared_key
+        });
+
+        let (resp, client_key) = tokio::time::timeout(
+            Duration::from_secs(3),
+            handler.authenticate_once(&channel),
+        )
+        .await
+        .expect("stream handshake timed out")
+        .expect("stream handshake must succeed");
+        let server_key = server_task.await.unwrap();
+        assert_eq!(client_key, server_key);
+        assert_eq!(resp.ip, expected_resp.ip);
+        assert_eq!(resp.session_id, expected_resp.session_id);
+        assert_eq!(resp.quic_cert, expected_resp.quic_cert);
+    }
+
+    #[tokio::test]
+    async fn test_udp_auth_channel_dtls_stun_warmup_and_handshake_over_loopback() {
+        use anet_common::udp_finalmask::{
+            build_stun_binding_response, parse_valid_stun_binding_request,
+        };
+
+        let (handler, server_signing, server_pub_bytes) = make_test_handler_and_server_key();
+        let server_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server_sock.local_addr().unwrap();
+        let client_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let channel = UdpAuthChannel::new(client_sock, server_addr).with_udp_mask(UdpMask::RtpVp8);
+
+        let expected_resp = AuthResponse {
+            ip: "10.88.0.9".to_string(),
+            netmask: "255.255.255.0".to_string(),
+            gateway: "10.88.0.1".to_string(),
+            mtu: 1180,
+            session_id: "sess-udp-dtls".to_string(),
+            nonce_prefix: vec![9, 8, 7, 6],
+            quic_cert: b"DTLS-UDP-CERT".to_vec(),
+            ..Default::default()
+        };
+        let expected_clone = expected_resp.clone();
+
+        let server_task = tokio::spawn(async move {
+            let hs_cipher = crypto_utils::create_handshake_cipher(&server_pub_bytes);
+            let server_dh_secret = StaticSecret::from([0x82u8; 32]);
+            let mut shared_key: Option<[u8; 32]> = None;
+            let mut seen_stun = false;
+            let mut dtls_seq = 0u64;
+            let mut buf = [0u8; 4096];
+
+            loop {
+                let (n, peer) = server_sock.recv_from(&mut buf).await.unwrap();
+                let raw = &buf[..n];
+                if let Some(tx_id) = parse_valid_stun_binding_request(raw) {
+                    seen_stun = true;
+                    let stun_resp = build_stun_binding_response(&tx_id, peer);
+                    server_sock.send_to(&stun_resp, peer).await.unwrap();
+                    continue;
+                }
+                let (_epoch, _seq, payload) =
+                    parse_dtls_handshake_record(raw).expect("expected DTLS handshake record");
+                let (nonce, ct) = payload.split_at(NONCE_LEN);
+                let plain = hs_cipher.decrypt(nonce, Bytes::copy_from_slice(ct)).unwrap();
+                let msg: AnetMessage = Message::decode(plain).unwrap();
+                match msg.content {
+                    Some(Content::DhClientExchange(dh)) => {
+                        let arr: [u8; 32] = dh.public_key.try_into().unwrap();
+                        let sk = derive_shared_key(
+                            &server_dh_secret.diffie_hellman(&PublicKey::from(arr)),
+                        );
+                        shared_key = Some(sk);
+                        let server_dh_pk = PublicKey::from(&server_dh_secret);
+                        let msg2 = AnetMessage {
+                            content: Some(Content::DhServerExchange(DhServerExchange {
+                                public_key: server_dh_pk.as_bytes().to_vec(),
+                                server_signed_dh_key: sign_data(
+                                    &server_signing,
+                                    server_dh_pk.as_bytes(),
+                                ),
+                            })),
+                            padding: vec![],
+                        };
+                        let dtls = wrap_dtls_handshake_record(
+                            0,
+                            dtls_seq,
+                            &encrypt_handshake_msg(&server_pub_bytes, &msg2),
+                        );
+                        dtls_seq += 1;
+                        server_sock.send_to(&dtls, peer).await.unwrap();
+                    }
+                    Some(Content::EncryptedAuthRequest(enc_req)) => {
+                        let sk = shared_key.unwrap();
+                        let req_cipher = Cipher::new(&sk);
+                        let _ = req_cipher
+                            .decrypt(&enc_req.nonce, Bytes::from(enc_req.ciphertext))
+                            .unwrap();
+                        let inner_resp = AnetMessage {
+                            content: Some(Content::AuthResponse(expected_clone)),
+                            padding: vec![],
+                        };
+                        let mut raw_resp = Vec::new();
+                        inner_resp.encode(&mut raw_resp).unwrap();
+                        let rn = [0x55u8; NONCE_LEN];
+                        let ct = req_cipher.encrypt(&rn, Bytes::from(raw_resp)).unwrap();
+                        let outer_resp = AnetMessage {
+                            content: Some(Content::EncryptedAuthResponse(EncryptedAuthResponse {
+                                ciphertext: ct.to_vec(),
+                                nonce: rn.to_vec(),
+                            })),
+                            padding: vec![],
+                        };
+                        let dtls = wrap_dtls_handshake_record(
+                            0,
+                            dtls_seq,
+                            &encrypt_handshake_msg(&server_pub_bytes, &outer_resp),
+                        );
+                        server_sock.send_to(&dtls, peer).await.unwrap();
+                        return (sk, seen_stun);
+                    }
+                    _ => panic!("unexpected UDP auth message"),
+                }
+            }
+        });
+
+        let (resp, client_key) = tokio::time::timeout(
+            Duration::from_secs(3),
+            handler.authenticate_once(&channel),
+        )
+        .await
+        .expect("UDP DTLS handshake timed out")
+        .expect("UDP DTLS handshake must succeed");
+        let (server_key, seen_stun) = server_task.await.unwrap();
+        assert!(seen_stun, "STUN warmup must precede DTLS handshake");
+        assert_eq!(client_key, server_key);
+        assert_eq!(resp.session_id, "sess-udp-dtls");
+        assert_eq!(resp.ip, "10.88.0.9");
+    }
 }
 
