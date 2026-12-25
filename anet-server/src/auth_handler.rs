@@ -425,7 +425,8 @@ mod tests {
         let deny = err
             .downcast_ref::<anet_client_core::auth::AuthDenyError>()
             .expect("must return AuthDenyError");
-        assert!(!deny.is_node_transient());
+        assert_eq!(deny.message, "Все сервера авторизации недоступны");
+        assert!(deny.is_node_transient());
         assert!(server.temp_dh_map.is_empty());
         assert_eq!(registry.active_session_count_for_fingerprint(&fp), 0);
     }
