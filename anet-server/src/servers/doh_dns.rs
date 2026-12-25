@@ -523,7 +523,7 @@ async fn pop_downlink_payload(
 
         for (&seq, frame) in state.inflight_dl.iter_mut() {
             let elapsed = now.duration_since(frame.sent_at);
-            let fast_nack = seq < highest_sacked && elapsed >= fast_rto;
+            let fast_nack = highest_sacked >= seq.saturating_add(3) && elapsed >= fast_rto;
             let shift = frame.retries.min(2) as u32;
             let eff_rto = base_rto.saturating_mul(1u32 << shift).min(max_rto);
             let rto_expired = elapsed >= eff_rto;

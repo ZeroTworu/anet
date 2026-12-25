@@ -1271,7 +1271,7 @@ throttle_backoff_ms = 30000
 # Raw 8-bit TXT / Base64 пробинг MTU на старте и адаптивный PingManager.
 [doh]
 # --- Общие параметры очередей и кодирования ---
-tcp_max_mss = 260
+tcp_max_mss = 212
 codel_max_sojourn_ms = 15000
 max_bulk_queue_len = 1024
 max_prio_queue_len = 256
@@ -1303,7 +1303,7 @@ resolver_score_band_ms = 25
 resolver_seed_rtt_ms = 120
 resolver_rtt_min_ms = 5
 resolver_rtt_max_ms = 2000
-max_pooled_udp_sockets_per_resolver = 32
+max_pooled_udp_sockets_per_resolver = 96
 udp_socket_max_age_secs = 90
 udp_rx_buf_size = 4096
 # Возвращать UDP-сокет обратно в пул при таймауте ответа (исключает утечку эфемерных портов при потерях)
@@ -1313,7 +1313,7 @@ staggered_backup_delay_ms = 220
 cooldown_fallback_delay_ms = 40
 # Множитель адаптивного таймаута относительно медианного RTT здоровых резолверов (в сотых долях: 250 = 2.5x)
 adaptive_timeout_rtt_mult_x100 = 250
-probe_attempt_timeout_ms = 750
+probe_attempt_timeout_ms = 1500
 probe_retries_per_step = 2
 
 # --- Таймауты рукопожатия ---
@@ -1324,16 +1324,16 @@ hs_max_payload_margin = 24
 
 # --- Uplink диспатчер, AIMD congestion control и адаптивный ARQ (SRTT / RTTVAR) ---
 uplink_attempt_timeout_ms = 650
-tx_concurrency = 24
-prio_concurrency = 8
+tx_concurrency = 64
+prio_concurrency = 12
 # Жёсткий лимит параллельных ARQ-ретрансмитов и число дубликатов на ретрансмит (защита от шторма повторов)
-retransmit_concurrency = 6
+retransmit_concurrency = 8
 retransmit_dup_count = 1
 # Глобальный потолок одновременно активных DNS-запросов (uplink + retransmit + poll)
-max_total_inflight_queries = 36
+max_total_inflight_queries = 160
 # Параметры AIMD-окна для bulk-трафика (снижает окно при потерях и плавно расширяет при чистых ACK)
-aimd_min_inflight = 8
-aimd_initial_inflight = 20
+aimd_min_inflight = 16
+aimd_initial_inflight = 48
 aimd_backoff_permille = 700
 aimd_recovery_interval_ms = 250
 uplink_batch_max_packets = 6
@@ -1342,21 +1342,21 @@ uplink_arq_rto_min_ms = 450
 uplink_arq_rto_max_ms = 2500
 uplink_nack_fast_delay_ms = 160
 uplink_rto_tick_ms = 60
-uplink_max_inflight_pkts = 256
+uplink_max_inflight_pkts = 512
 uplink_max_chunk_retries = 6
-uplink_max_retransmit_queue = 128
-uplink_retransmit_batch_limit = 8
+uplink_max_retransmit_queue = 256
+uplink_retransmit_batch_limit = 16
 
-# --- Downlink Reorder и сборка фрагментов ---
-reorder_gap_timeout_ms = 2400
+# --- Downlink ARQ (трекинг дыр без HoL-блокировки TUN) и сборка фрагментов ---
+reorder_gap_timeout_ms = 1200
 reorder_max_window = 512
 dl_partial_ttl_secs = 8
 dl_seen_seq_window = 1024
 
 # --- Адаптивный Downlink Poller (PingManager) ---
 # В покое активны `poll_idle_concurrency` воркеров с экспоненциальным backoff (`poll_idle_min_interval_ms..poll_idle_max_interval_ms`),
-# при uplink-активности просыпаются `poll_uplink_wake_workers`, а при `MORE_DATA_PENDING` — все `poll_max_concurrency`.
-poll_max_concurrency = 6
+# при uplink-активности просыпаются `poll_uplink_wake_workers`, а при `MORE_DATA_PENDING` — `poll_max_concurrency` (плавный stagger).
+poll_max_concurrency = 24
 poll_idle_concurrency = 1
 poll_uplink_wake_workers = 2
 poll_attempt_timeout_ms = 750

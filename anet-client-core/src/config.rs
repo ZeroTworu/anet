@@ -1517,7 +1517,7 @@ impl DohConfig {
     }
 
     pub fn effective_reorder_gap_timeout(&self) -> std::time::Duration {
-        std::time::Duration::from_millis(self.reorder_gap_timeout_ms.max(200))
+        std::time::Duration::from_millis(self.reorder_gap_timeout_ms.max(50))
     }
 
     pub fn effective_dl_partial_ttl(&self) -> std::time::Duration {
@@ -1525,7 +1525,7 @@ impl DohConfig {
     }
 
     pub fn effective_poll_concurrency(&self) -> (usize, usize) {
-        let max_c = self.poll_max_concurrency.clamp(1, 32);
+        let max_c = self.poll_max_concurrency.clamp(1, 64);
         let idle_c = self.poll_idle_concurrency.clamp(1, max_c);
         (idle_c, max_c)
     }
@@ -2353,7 +2353,7 @@ dsn = "vnc://10.0.0.4:5900"
         assert!(!default_cfg.doh.dup_single_chunk_data);
         assert!(!default_cfg.doh.dup_pure_tcp_acks);
         assert!(default_cfg.doh.coalesce_pure_tcp_acks);
-        assert_eq!(default_cfg.doh.effective_aimd_bounds(), (36, 8, 20));
+        assert_eq!(default_cfg.doh.effective_aimd_bounds(), (160, 16, 48));
         assert_eq!(default_cfg.doh.effective_poll_uplink_wake_workers(), 2);
 
         let custom_cfg: CoreConfig = toml::from_str(

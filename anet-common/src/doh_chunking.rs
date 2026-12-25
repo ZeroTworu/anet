@@ -466,7 +466,7 @@ impl DohReassemblyQueue {
                     // Completely missing sequence (e.g. lost 1-chunk packet while higher seq arrived): mask = 0
                     nacks.push((seq, 0));
                 }
-                if nacks.len() >= 4 {
+                if nacks.len() >= 12 {
                     break;
                 }
             }

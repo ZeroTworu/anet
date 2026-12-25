@@ -105,7 +105,7 @@ domain = "t1.anet-vpn.com"
 poll_hold_timeout_ms = 150
 poll_hold_max_ms = 250
 # Максимум одновременно ожидающих idle poll-запросов на одну сессию (предотвращает холостой spin burst-поллеров)
-max_waiting_polls = 2
+max_waiting_polls = 4
 # Максимум параллельно обрабатываемых входящих DNS-дейтаграмм (ограничение против flood-шторма)
 max_concurrent_datagrams = 2048
 
@@ -113,7 +113,7 @@ max_concurrent_datagrams = 2048
 rx_lock_timeout_ms = 200
 
 # Ограничение TCP MSS и лимиты фрагментации/батчинга downlink-ответов (байт)
-tcp_max_mss = 260
+tcp_max_mss = 212
 max_single_downlink_pkt = 310
 max_negotiated_downlink_raw = 1150
 downlink_frag_data_len = 260
@@ -138,7 +138,7 @@ recent_dns_cache_ttl_secs = 8
 recent_dns_cache_max = 512
 uplink_reassembly_ttl_secs = 10
 handshake_reassembly_ttl_secs = 15
-uplink_gap_skip_timeout_ms = 2600
+uplink_gap_skip_timeout_ms = 1200
 handshake_cache_ttl_secs = 30
 gc_interval_secs = 10
 zone_ttl_secs = 60

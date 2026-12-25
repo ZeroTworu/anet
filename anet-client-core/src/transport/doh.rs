@@ -23,7 +23,7 @@ use base64::Engine;
 use bytes::{Bytes, BytesMut};
 use log::{debug, info, warn};
 use reqwest::{Client, Url};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -607,7 +607,9 @@ struct DohDownlinkState {
     seen_seqs: VecDeque<u32>,
     partials: HashMap<u16, PartialDownlinkPacket>,
     cum_ack_seq: u32,
-    reorder_buf: std::collections::BTreeMap<u32, (BytesMut, Instant)>,
+    highest_rx_seq: u32,
+    missing_gaps: BTreeMap<u32, Instant>,
+    received_ahead: BTreeSet<u32>,
     dl_feedback: Arc<AtomicU64>,
     reorder_gap_timeout: Duration,
     reorder_max_window: usize,
@@ -622,7 +624,9 @@ impl DohDownlinkState {
             seen_seqs: VecDeque::with_capacity(seen_seq_window),
             partials: HashMap::new(),
             cum_ack_seq: 0,
-            reorder_buf: std::collections::BTreeMap::new(),
+            highest_rx_seq: 0,
+            missing_gaps: BTreeMap::new(),
+            received_ahead: BTreeSet::new(),
             dl_feedback,
             reorder_gap_timeout: cfg.effective_reorder_gap_timeout(),
             reorder_max_window: cfg.reorder_max_window.max(16),
@@ -649,7 +653,7 @@ impl DohDownlinkState {
         let mut sack_bitmap = 0u16;
         for bit in 0..16u32 {
             let target = self.cum_ack_seq.wrapping_add(1 + bit);
-            if self.reorder_buf.contains_key(&target) || self.seen_seqs.contains(&target) {
+            if self.received_ahead.contains(&target) || self.seen_seqs.contains(&target) {
                 sack_bitmap |= 1u16 << bit;
             }
         }
@@ -657,89 +661,80 @@ impl DohDownlinkState {
         self.dl_feedback.store(packed, Ordering::Release);
     }
 
+    /// Delivers every decrypted TUN IP frame immediately (zero cross-flow head-of-line blocking)
+    /// while maintaining `cum_ack_seq`, `missing_gaps`, and `sack_bitmap` for server Downlink ARQ.
     fn insert_and_drain_ordered(&mut self, seq: u32, framed_bytes: BytesMut) -> BytesMut {
         let now = Instant::now();
-        // If a late frame arrives after a gap flush (`seq <= self.cum_ack_seq`) and was not in `seen_seqs`,
-        // deliver it immediately rather than buffering or discarding it!
         if self.cum_ack_seq > 0 && seq <= self.cum_ack_seq {
             self.update_feedback_atomic();
             return framed_bytes;
         }
 
-        if self.cum_ack_seq == 0 && seq == 1 {
-            self.cum_ack_seq = 1;
-            let mut out = framed_bytes;
-            while let Some((&next_seq, _)) = self.reorder_buf.iter().next() {
-                if next_seq == self.cum_ack_seq + 1 {
-                    let (buf, _) = self.reorder_buf.remove(&next_seq).unwrap();
-                    out.extend_from_slice(&buf);
-                    self.cum_ack_seq = next_seq;
-                } else {
-                    break;
-                }
-            }
-            self.update_feedback_atomic();
-            return out;
-        }
-
-        if seq == self.cum_ack_seq + 1 {
+        if (self.cum_ack_seq == 0 && seq == 1) || seq == self.cum_ack_seq + 1 {
             self.cum_ack_seq = seq;
-            let mut out = framed_bytes;
-            while let Some((&next_seq, _)) = self.reorder_buf.iter().next() {
-                if next_seq == self.cum_ack_seq + 1 {
-                    let (buf, _) = self.reorder_buf.remove(&next_seq).unwrap();
-                    out.extend_from_slice(&buf);
-                    self.cum_ack_seq = next_seq;
-                } else {
-                    break;
-                }
+            self.missing_gaps.remove(&seq);
+            while self.received_ahead.remove(&(self.cum_ack_seq + 1)) {
+                self.cum_ack_seq += 1;
             }
+            if self.cum_ack_seq > self.highest_rx_seq {
+                self.highest_rx_seq = self.cum_ack_seq;
+            }
+            self.missing_gaps.retain(|&s, _| s > self.cum_ack_seq);
             self.update_feedback_atomic();
-            return out;
+            return framed_bytes;
         }
 
-        // Out-of-order frame (seq > cum_ack_seq + 1): store in reorder_buf
-        self.reorder_buf.insert(seq, (framed_bytes, now));
+        // Out-of-order frame (`seq > cum_ack_seq + 1`): bound gap window, record missing holes for ARQ,
+        // and still return `framed_bytes` immediately so other TCP/UDP flows never stall on a single gap.
+        let max_win = self.reorder_max_window as u32;
+        if seq.saturating_sub(self.cum_ack_seq) > max_win {
+            let target_cum = seq.saturating_sub(max_win);
+            if target_cum > self.cum_ack_seq {
+                self.cum_ack_seq = target_cum;
+            }
+            self.missing_gaps.retain(|&s, _| s > self.cum_ack_seq);
+            self.received_ahead.retain(|&s| s > self.cum_ack_seq);
+            while self.received_ahead.remove(&(self.cum_ack_seq + 1)) {
+                self.cum_ack_seq += 1;
+            }
+            self.missing_gaps.retain(|&s, _| s > self.cum_ack_seq);
+        }
 
-        // If any gap is older than reorder_gap_timeout or buffer exceeds reorder_max_window, flush past the gap
-        let mut out = BytesMut::new();
+        if seq > self.highest_rx_seq {
+            let start_gap = self.highest_rx_seq.max(self.cum_ack_seq).saturating_add(1);
+            for gap_s in start_gap..seq {
+                self.missing_gaps.entry(gap_s).or_insert(now);
+            }
+            self.highest_rx_seq = seq;
+        } else {
+            self.missing_gaps.remove(&seq);
+        }
+
+        if seq > self.cum_ack_seq {
+            self.received_ahead.insert(seq);
+        }
+
         loop {
-            let should_flush_gap = if self.reorder_buf.len() >= self.reorder_max_window {
-                true
-            } else if let Some((_, (_, first_ts))) = self.reorder_buf.iter().next() {
-                now.duration_since(*first_ts) >= self.reorder_gap_timeout
-            } else {
-                false
-            };
-
-            if !should_flush_gap {
-                break;
-            }
-
-            let Some((&first_seq, _)) = self.reorder_buf.iter().next() else {
+            let Some((&first_gap, &first_ts)) = self.missing_gaps.iter().next() else {
                 break;
             };
-            let (buf, _) = self.reorder_buf.remove(&first_seq).unwrap();
-            out.extend_from_slice(&buf);
-            if first_seq > self.cum_ack_seq {
-                self.cum_ack_seq = first_seq;
+            if self.missing_gaps.len() < self.reorder_max_window
+                && now.duration_since(first_ts) < self.reorder_gap_timeout
+            {
+                break;
             }
-
-            while let Some((&next_seq, _)) = self.reorder_buf.iter().next() {
-                if next_seq <= self.cum_ack_seq + 1 {
-                    let (nbuf, _) = self.reorder_buf.remove(&next_seq).unwrap();
-                    out.extend_from_slice(&nbuf);
-                    if next_seq > self.cum_ack_seq {
-                        self.cum_ack_seq = next_seq;
-                    }
-                } else {
-                    break;
-                }
+            self.missing_gaps.remove(&first_gap);
+            if first_gap > self.cum_ack_seq {
+                self.cum_ack_seq = first_gap;
             }
+            while self.received_ahead.remove(&(self.cum_ack_seq + 1)) {
+                self.cum_ack_seq += 1;
+            }
+            self.missing_gaps.retain(|&s, _| s > self.cum_ack_seq);
         }
 
         self.update_feedback_atomic();
-        out
+        framed_bytes
     }
 
     fn feed_fragment(&mut self, pkt_id: u16, frag_idx: u8, total_frags: u8, data: &[u8]) -> Option<Bytes> {
@@ -782,6 +777,7 @@ impl DohDownlinkState {
 struct DohPollPacer {
     last_activity_ms: AtomicU64,
     consecutive_empty: AtomicU32,
+    download_burst_epoch: AtomicU64,
     low_burst_notify: Notify,
     all_burst_notify: Notify,
     active_window_ms: u64,
@@ -797,6 +793,7 @@ impl DohPollPacer {
         Self {
             last_activity_ms: AtomicU64::new(now_epoch_ms()),
             consecutive_empty: AtomicU32::new(0),
+            download_burst_epoch: AtomicU64::new(0),
             low_burst_notify: Notify::new(),
             all_burst_notify: Notify::new(),
             active_window_ms: cfg.poll_active_window_ms.max(100),
@@ -818,9 +815,14 @@ impl DohPollPacer {
         self.last_activity_ms.store(now_epoch_ms(), Ordering::Release);
         self.consecutive_empty.store(0, Ordering::Release);
         if more_data_pending {
+            self.download_burst_epoch.fetch_add(1, Ordering::AcqRel);
             self.low_burst_notify.notify_waiters();
             self.all_burst_notify.notify_waiters();
         }
+    }
+
+    fn download_burst_epoch(&self) -> u64 {
+        self.download_burst_epoch.load(Ordering::Acquire)
     }
 
     fn is_within_active_window(&self) -> bool {
@@ -849,6 +851,80 @@ impl DohPollPacer {
     }
 }
 
+/// Per-worker burst gate for high-concurrency poll workers.
+///
+/// High-burst workers stay parked on `all_burst_notify` unless the server has
+/// signalled `MORE_DATA_PENDING`. `seen_epoch` lets a worker detect a burst
+/// epoch bump that raced with its own completed poll, closing the lost-wakeup
+/// window between finishing a response and parking.
+struct HighBurstGate {
+    active: bool,
+    seen_epoch: u64,
+}
+
+impl HighBurstGate {
+    fn new(pacer: &DohPollPacer) -> Self {
+        Self {
+            active: false,
+            seen_epoch: pacer.download_burst_epoch(),
+        }
+    }
+
+    fn observe_epoch(&mut self, epoch: u64) -> bool {
+        if epoch != self.seen_epoch {
+            self.seen_epoch = epoch;
+            self.active = true;
+        }
+        self.active
+    }
+
+    /// Record the result of this worker's last poll. A final/empty response
+    /// deactivates the worker; if another worker concurrently saw
+    /// `MORE_DATA_PENDING`, the next `wait_for_burst` observes the newer epoch
+    /// and keeps this worker hot.
+    fn on_poll_result(&mut self, more_data_pending: bool) {
+        self.active = more_data_pending;
+    }
+
+    /// Wait until a downlink burst is pending. Returns `false` when shutdown
+    /// was requested before any burst arrived.
+    async fn wait_for_burst(
+        &mut self,
+        pacer: &DohPollPacer,
+        shutdown_flag: &AtomicBool,
+        shutdown_notify: &Notify,
+    ) -> bool {
+        if self.observe_epoch(pacer.download_burst_epoch()) {
+            return true;
+        }
+
+        let wake = pacer.all_burst_notify.notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
+
+        let shutdown = shutdown_notify.notified();
+        tokio::pin!(shutdown);
+        shutdown.as_mut().enable();
+
+        // Re-check after registering to close the lost-wakeup race.
+        if self.observe_epoch(pacer.download_burst_epoch()) {
+            return true;
+        }
+        if shutdown_flag.load(Ordering::Acquire) {
+            return false;
+        }
+
+        tokio::select! {
+            _ = &mut wake => {
+                self.seen_epoch = pacer.download_burst_epoch();
+                self.active = true;
+            }
+            _ = &mut shutdown => return false,
+        }
+        !shutdown_flag.load(Ordering::Acquire)
+    }
+}
+
 struct InflightUplinkPacket {
     chunks: Vec<Vec<u8>>,
     acked_mask: u16,
@@ -874,6 +950,7 @@ struct UplinkArqState {
     max_chunk_retries: u8,
     max_retransmit_queue: usize,
     retransmit_batch_limit: usize,
+    ack_notify: Arc<Notify>,
 }
 
 impl UplinkArqState {
@@ -902,7 +979,16 @@ impl UplinkArqState {
             max_chunk_retries: cfg.uplink_max_chunk_retries.max(1),
             max_retransmit_queue: cfg.uplink_max_retransmit_queue.max(16),
             retransmit_batch_limit: cfg.uplink_retransmit_batch_limit.max(1),
+            ack_notify: Arc::new(Notify::new()),
         }
+    }
+
+    fn ack_notify(&self) -> Arc<Notify> {
+        self.ack_notify.clone()
+    }
+
+    fn is_inflight_full(&self) -> bool {
+        self.enabled && self.inflight.len() >= self.max_inflight_pkts
     }
 
     fn observe_rtt_sample(&mut self, sample_ms: f64) {
@@ -992,8 +1078,12 @@ impl UplinkArqState {
                     }
                 }
             }
+            let before = self.inflight.len();
             self.inflight
                 .retain(|&seq, _| uplink_seq_is_ahead(seq, c_ack));
+            if self.inflight.len() < before {
+                self.ack_notify.notify_waiters();
+            }
         }
         for sample in rtt_samples {
             self.observe_rtt_sample(sample);
@@ -1042,8 +1132,8 @@ impl UplinkArqState {
                         }
                     }
                 }
-                if remove_pkt {
-                    self.inflight.remove(&pkt_seq);
+                if remove_pkt && self.inflight.remove(&pkt_seq).is_some() {
+                    self.ack_notify.notify_waiters();
                 }
                 if let Some(sample) = completed_rtt {
                     self.observe_rtt_sample(sample);
@@ -1091,8 +1181,12 @@ impl UplinkArqState {
             }
         }
 
+        let had_expired = !expired_pkts.is_empty();
         for seq in expired_pkts {
             self.inflight.remove(&seq);
+        }
+        if had_expired {
+            self.ack_notify.notify_waiters();
         }
 
         let batch_limit = self.retransmit_batch_limit;
@@ -1108,7 +1202,7 @@ impl UplinkArqState {
 }
 
 /// Processes a DNS response body (from either a `poll.` query or a piggybacked Uplink chunk query).
-/// Returns `Ok(true)` if downlink tunnel packet(s) were received (including buffered out-of-order frames).
+/// Returns `Ok(true)` when the server signaled `MORE_DATA_PENDING` (bit 31 on `wire_seq`).
 #[allow(clippy::too_many_arguments)]
 async fn process_downlink_dns_body(
     body: &[u8],
@@ -1214,7 +1308,7 @@ async fn process_downlink_dns_body(
             .map_err(|_| anyhow::anyhow!("Tunnel writer stream closed"))?;
     }
 
-    Ok(true)
+    Ok(more_data_pending)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1544,10 +1638,23 @@ impl ResolverPool {
         self.loss_ewma_permille[idx].store(next_loss, Ordering::Relaxed);
 
         let now = now_epoch_ms();
+        let threshold = self.cfg.resolver_cooldown_fail_threshold.max(1);
         let streak = self.consec_failures[idx].fetch_add(1, Ordering::Relaxed) + 1;
-        if streak >= self.cfg.resolver_cooldown_fail_threshold.max(1) {
-            let until = now + self.cfg.resolver_cooldown_ms;
+        if streak >= threshold {
+            let shift = (streak - threshold).min(3);
+            let backoff_ms = self
+                .cfg
+                .resolver_cooldown_ms
+                .saturating_mul(1u64 << shift)
+                .min(15_000);
+            let until = now + backoff_ms;
             self.cooldown_until_ms[idx].store(until, Ordering::Relaxed);
+            if streak == threshold || streak % 10 == 0 {
+                warn!(
+                    "[DoH] Resolver {} entered {}ms cooldown ({} consecutive failures)",
+                    self.urls[idx], backoff_ms, streak
+                );
+            }
         }
 
         // AIMD multiplicative decrease (at most once per recovery interval)
@@ -1899,6 +2006,7 @@ impl ResolverPool {
         dup_count: usize,
         initial_salt: bool,
         allow_staggered_backup: bool,
+        allow_inline_retry: bool,
         cipher: &Arc<AstpLiteCipher>,
         session_id: u32,
         dl_state: &Arc<Mutex<DohDownlinkState>>,
@@ -2020,33 +2128,35 @@ impl ResolverPool {
             }
         }
 
-        // All initial attempts failed: retry sequentially across healthy resolvers with fresh salt
-        let max_attempts = self.urls.len().clamp(1, 2);
-        for _ in 0..max_attempts {
-            let (res_idx, resolver_url) = self.next_healthy();
-            let salt = rand::random::<u16>() | 1;
-            let q = build_salted_data_query(chunk, domain_zone, salt);
-            match self
-                .send_once_to_resolver(client, res_idx, resolver_url, &q, eff_timeout)
-                .await
-            {
-                Ok(body) => {
-                    let _ = process_downlink_dns_body(
-                        &body,
-                        cipher,
-                        session_id,
-                        tcp_max_mss,
-                        dl_state,
-                        ul_arq,
-                        tun_dl_tx,
-                        pacer,
-                    )
-                    .await;
-                    return Ok(());
-                }
-                Err(e) => {
-                    debug!("[DoH] Resolver {} failed on retry: {}", resolver_url, e);
-                    last_err = Some(e);
+        // Inline sequential fallback is used only when ARQ isn't already covering retries (or for priority/retransmits)
+        if allow_inline_retry {
+            let max_attempts = self.urls.len().clamp(1, 2);
+            for _ in 0..max_attempts {
+                let (res_idx, resolver_url) = self.next_healthy();
+                let salt = rand::random::<u16>() | 1;
+                let q = build_salted_data_query(chunk, domain_zone, salt);
+                match self
+                    .send_once_to_resolver(client, res_idx, resolver_url, &q, eff_timeout)
+                    .await
+                {
+                    Ok(body) => {
+                        let _ = process_downlink_dns_body(
+                            &body,
+                            cipher,
+                            session_id,
+                            tcp_max_mss,
+                            dl_state,
+                            ul_arq,
+                            tun_dl_tx,
+                            pacer,
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        debug!("[DoH] Resolver {} failed on retry: {}", resolver_url, e);
+                        last_err = Some(e);
+                    }
                 }
             }
         }
@@ -2288,7 +2398,7 @@ async fn probe_single_resolver(
 
     let max_dl_bytes = passed_dl
         .saturating_sub(DNS_PROBE_DL_QNAME_MARGIN)
-        .clamp(200, 1024);
+        .clamp(200, 1100);
     let avg_rtt = ((dl_rtt + ul_rtt) / 2).clamp(5, 2000);
 
     Some((
@@ -2353,7 +2463,7 @@ async fn probe_resolvers_startup(
                 rtt_ms,
             });
         } else {
-            debug!(
+            warn!(
                 "[DoH] Startup probe failed for resolver {} (will be excluded if others passed)",
                 resolvers[idx]
             );
@@ -2451,29 +2561,31 @@ fn build_salted_hs_query(
     build_doh_query(&qname, rand::random::<u16>())
 }
 
-/// Converts any DoH/HTTPS/DNS resolver URL into a `dns://host:port` string when the outer DSN scheme is `dns://`.
-fn coerce_resolver_to_dns(raw_url: &str) -> String {
+/// Normalizes a `resolver=` entry while preserving explicit `doh://`/`https://` and `dns://` schemes
+/// so hybrid DoH + DNS-53 pools work under either outer DSN scheme (`doh://` or `dns://`).
+fn normalize_resolver_for_dsn(raw_url: &str, is_dns_dsn: bool) -> String {
     let trimmed = raw_url.trim();
-    if trimmed.starts_with("dns://") {
+    if trimmed.starts_with("dns://")
+        || trimmed.starts_with("doh://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("http://")
+    {
         return trimmed.to_string();
     }
-    let normalized = if let Some(rest) = trimmed.strip_prefix("doh://") {
-        format!("https://{}", rest)
-    } else if !trimmed.contains("://") {
-        format!("http://{}", trimmed)
-    } else {
-        trimmed.to_string()
-    };
-    if let Ok(parsed) = Url::parse(&normalized) {
-        if let Some(host) = parsed.host_str() {
-            let port = match parsed.port() {
-                Some(p) if p != 443 && p != 80 => p,
-                _ => 53,
-            };
-            return format!("dns://{}:{}", host, port);
+    if is_dns_dsn {
+        if let Ok(parsed) = Url::parse(&format!("http://{}", trimmed)) {
+            if let Some(host) = parsed.host_str() {
+                let port = match parsed.port() {
+                    Some(p) if p != 443 && p != 80 => p,
+                    _ => 53,
+                };
+                return format!("dns://{}:{}", host, port);
+            }
         }
+        format!("dns://{}", trimmed)
+    } else {
+        format!("doh://{}", trimmed)
     }
-    trimmed.to_string()
 }
 
 struct DohAuthChannel {
@@ -2634,16 +2746,23 @@ impl ClientTransport for DohTransport {
                 resolvers.push("doh://77.88.8.7/dns-query".to_string());
                 resolvers.push("doh://common.dot.dns.yandex.net/dns-query".to_string());
             }
-        } else if is_dns_dsn {
+        } else {
             resolvers = resolvers
                 .into_iter()
-                .map(|r| coerce_resolver_to_dns(&r))
+                .map(|r| normalize_resolver_for_dsn(&r, is_dns_dsn))
                 .collect();
         }
 
+        let has_dns = resolvers.iter().any(|r| r.starts_with("dns://"));
+        let has_doh = resolvers.iter().any(|r| !r.starts_with("dns://"));
+        let mode_label = match (has_doh, has_dns) {
+            (true, true) => "Hybrid DoH+DNS",
+            (false, true) => "DNS-53",
+            _ => "DoH-HTTPS",
+        };
         info!(
             "[DoH] Initializing transport ({}) for domain '{}' via {} resolvers (ARQ: {}, Hold: {}ms)",
-            if is_dns_dsn { "DNS-53" } else { "DoH-HTTPS" },
+            mode_label,
             domain_zone,
             resolvers.len(),
             arq_enabled,
@@ -2932,6 +3051,7 @@ impl ClientTransport for DohTransport {
                                     retrans_dup_count,
                                     true, // always salt retransmissions to bypass cached SERVFAIL
                                     true, // allow staggered backup on retransmissions
+                                    true, // inline fallback retry on retransmit
                                     &cip,
                                     session_id,
                                     &dl,
@@ -3011,6 +3131,7 @@ impl ClientTransport for DohTransport {
                                     pkt_dup,
                                     false,
                                     allow_staggered,
+                                    true,
                                     &cipher_c,
                                     session_id,
                                     &dl_state_c,
@@ -3028,7 +3149,7 @@ impl ClientTransport for DohTransport {
             });
         }
 
-        // 2b. Bulk Dispatcher (AIMD-paced + bounded by tx_concurrency)
+        // 2b. Bulk Dispatcher (AIMD-paced + ARQ backpressured + bounded by tx_concurrency)
         {
             let http_client = tx_http_client.clone();
             let cipher = cipher.clone();
@@ -3038,6 +3159,7 @@ impl ClientTransport for DohTransport {
             let uplink_q = uplink_queue.clone();
             let dl_state = downlink_state.clone();
             let ul_arq = uplink_arq.clone();
+            let ul_ack_notify = ul_arq.lock().unwrap().ack_notify();
             let dl_tx = tun_dl_tx.clone();
             let pacer = poll_pacer.clone();
             let tx_sem = Arc::new(Semaphore::new(doh_cfg.tx_concurrency.max(1)));
@@ -3052,7 +3174,32 @@ impl ClientTransport for DohTransport {
                     pool.aimd_max,
                     doh_cfg.max_total_inflight_queries
                 );
-                while let Some(mut packet_buf) = uplink_q.pop_bulk_batch(max_payload).await {
+                loop {
+                    if arq_enabled {
+                        let mut wait_steps = 0u8;
+                        while ul_arq.lock().unwrap().is_inflight_full() && wait_steps < 25 {
+                            wait_steps += 1;
+                            let notified = ul_ack_notify.notified();
+                            tokio::pin!(notified);
+                            notified.as_mut().enable();
+                            if !ul_arq.lock().unwrap().is_inflight_full()
+                                || tx_shutdown_flag.load(Ordering::Acquire)
+                            {
+                                break;
+                            }
+                            tokio::select! {
+                                _ = &mut notified => {}
+                                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                                _ = tx_shutdown_notify.notified() => break,
+                            }
+                        }
+                    }
+                    if tx_shutdown_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Some(mut packet_buf) = uplink_q.pop_bulk_batch(max_payload).await else {
+                        break;
+                    };
                     if tx_shutdown_flag.load(Ordering::Acquire) {
                         break;
                     }
@@ -3109,6 +3256,7 @@ impl ClientTransport for DohTransport {
                                     pkt_dup,
                                     false,
                                     false,
+                                    !arq_enabled,
                                     &cipher_c,
                                     session_id,
                                     &dl_state_c,
@@ -3162,31 +3310,43 @@ impl ClientTransport for DohTransport {
                     let mut err_backoff_ms = err_min_ms;
                     let is_burst_worker = worker_id >= poll_idle_concurrency;
                     let is_high_burst_worker = worker_id >= pacer.uplink_wake_workers;
+                    let mut high_burst_gate = HighBurstGate::new(&pacer);
 
                     loop {
                         if rx_shutdown_flag.load(Ordering::Acquire) {
                             break;
                         }
 
-                        if (is_burst_worker && !pacer.is_within_active_window())
-                            || is_high_burst_worker
-                        {
-                            let wake = if is_high_burst_worker {
-                                pacer.all_burst_notify.notified()
-                            } else {
-                                pacer.low_burst_notify.notified()
-                            };
-                            if is_high_burst_worker || !pacer.is_within_active_window() {
-                                tokio::pin!(wake);
-                                wake.as_mut().enable();
-                                if is_high_burst_worker || !pacer.is_within_active_window() {
+                        if is_high_burst_worker {
+                            let was_active = high_burst_gate.active;
+                            if !high_burst_gate
+                                .wait_for_burst(&pacer, &rx_shutdown_flag, &rx_shutdown_notify)
+                                .await
+                            {
+                                break;
+                            }
+                            if !was_active {
+                                // Smooth cold burst wakeups over 0..14ms so 24+ pollers don't slam resolvers in 1us.
+                                let stagger_ms =
+                                    (((worker_id - pacer.uplink_wake_workers) / 4) as u64 * 2).min(14);
+                                if stagger_ms > 0 {
                                     tokio::select! {
-                                        _ = &mut wake => {}
+                                        _ = tokio::time::sleep(Duration::from_millis(stagger_ms)) => {}
                                         _ = rx_shutdown_notify.notified() => break,
                                     }
-                                    if rx_shutdown_flag.load(Ordering::Acquire) {
-                                        break;
-                                    }
+                                }
+                            }
+                        } else if is_burst_worker && !pacer.is_within_active_window() {
+                            let wake = pacer.low_burst_notify.notified();
+                            tokio::pin!(wake);
+                            wake.as_mut().enable();
+                            if !pacer.is_within_active_window() {
+                                tokio::select! {
+                                    _ = &mut wake => {}
+                                    _ = rx_shutdown_notify.notified() => break,
+                                }
+                                if rx_shutdown_flag.load(Ordering::Acquire) {
+                                    break;
                                 }
                             }
                         }
@@ -3233,24 +3393,16 @@ impl ClientTransport for DohTransport {
                                 )
                                 .await
                                 {
-                                    Ok(true) => {
-                                        // Received data or MORE_DATA_PENDING: immediately poll again
-                                    }
-                                    Ok(false) => {
-                                        if is_high_burst_worker
-                                            || (is_burst_worker && !pacer.is_within_active_window())
-                                        {
-                                            let wake = if is_high_burst_worker {
-                                                pacer.all_burst_notify.notified()
-                                            } else {
-                                                pacer.low_burst_notify.notified()
-                                            };
-                                            tokio::pin!(wake);
-                                            wake.as_mut().enable();
-                                            tokio::select! {
-                                                _ = &mut wake => {}
-                                                _ = rx_shutdown_notify.notified() => break,
-                                            }
+                                    Ok(more_data_pending) => {
+                                        if is_high_burst_worker {
+                                            high_burst_gate.on_poll_result(more_data_pending);
+                                        }
+                                        if more_data_pending {
+                                            // Server still has queued downlink frames: immediately poll again
+                                        } else if is_high_burst_worker {
+                                            // Park on HighBurstGate (top of loop) until MORE_DATA_PENDING
+                                        } else if is_burst_worker && !pacer.is_within_active_window() {
+                                            // Park on low_burst_notify (top of loop)
                                         } else {
                                             let delay = pacer.on_empty_poll(is_burst_worker);
                                             tokio::select! {
@@ -3414,6 +3566,13 @@ mod tests {
 
         let pacer = DohPollPacer::new(&cfg);
         assert!(pacer.is_within_active_window());
+        assert_eq!(pacer.download_burst_epoch(), 0);
+        pacer.mark_uplink_activity();
+        assert_eq!(pacer.download_burst_epoch(), 0);
+        pacer.mark_downlink_activity(true);
+        assert_eq!(pacer.download_burst_epoch(), 1);
+        pacer.mark_downlink_activity(false);
+        assert_eq!(pacer.download_burst_epoch(), 1);
         assert_eq!(
             pacer.on_empty_poll(false),
             Duration::from_millis(cfg.poll_idle_min_interval_ms)
@@ -3421,6 +3580,145 @@ mod tests {
         assert_eq!(
             pacer.on_empty_poll(true),
             Duration::from_millis(cfg.poll_burst_empty_interval_ms)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_high_burst_gate_wakeup_race_and_parking() {
+        let pacer = DohPollPacer::new(&DohConfig::default());
+        let shutdown_flag = AtomicBool::new(false);
+        let shutdown_notify = Notify::new();
+        let mut gate = HighBurstGate::new(&pacer);
+        assert!(!gate.active);
+
+        assert!(tokio::time::timeout(
+            Duration::from_millis(30),
+            gate.wait_for_burst(&pacer, &shutdown_flag, &shutdown_notify),
+        )
+        .await
+        .is_err());
+        pacer.mark_downlink_activity(false);
+        assert!(tokio::time::timeout(
+            Duration::from_millis(30),
+            gate.wait_for_burst(&pacer, &shutdown_flag, &shutdown_notify),
+        )
+        .await
+        .is_err());
+
+        gate.on_poll_result(false);
+        assert!(!gate.active);
+        pacer.mark_downlink_activity(true);
+        assert!(
+            gate.wait_for_burst(&pacer, &shutdown_flag, &shutdown_notify)
+                .await
+        );
+        assert!(gate.active);
+
+        gate.on_poll_result(true);
+        assert!(
+            gate.wait_for_burst(&pacer, &shutdown_flag, &shutdown_notify)
+                .await
+        );
+        assert!(gate.active);
+
+        gate.on_poll_result(false);
+        assert!(!gate.active);
+        assert!(tokio::time::timeout(
+            Duration::from_millis(30),
+            gate.wait_for_burst(&pacer, &shutdown_flag, &shutdown_notify),
+        )
+        .await
+        .is_err());
+
+        let mut parked = HighBurstGate::new(&pacer);
+        shutdown_flag.store(true, Ordering::Release);
+        assert!(
+            !parked
+                .wait_for_burst(&pacer, &shutdown_flag, &shutdown_notify)
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn test_high_burst_gate_wakes_all_waiting_workers_on_burst() {
+        let pacer = Arc::new(DohPollPacer::new(&DohConfig::default()));
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let shutdown_notify = Arc::new(Notify::new());
+        let worker_count = 16usize;
+        let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut handles = Vec::new();
+
+        for _ in 0..worker_count {
+            let p = pacer.clone();
+            let f = shutdown_flag.clone();
+            let n = shutdown_notify.clone();
+            let w = woken.clone();
+            handles.push(tokio::spawn(async move {
+                let mut gate = HighBurstGate::new(&p);
+                assert!(gate.wait_for_burst(&p, &f, &n).await);
+                w.fetch_add(1, Ordering::AcqRel);
+            }));
+        }
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(woken.load(Ordering::Acquire), 0);
+
+        pacer.mark_downlink_activity(false);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(woken.load(Ordering::Acquire), 0);
+
+        pacer.mark_downlink_activity(true);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while woken.load(Ordering::Acquire) < worker_count {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("all high-burst workers must wake on MORE_DATA_PENDING");
+        assert_eq!(woken.load(Ordering::Acquire), worker_count);
+
+        for handle in handles {
+            handle.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn test_downlink_nonblocking_out_of_order_delivery_and_hybrid_dsn() {
+        let fb = Arc::new(AtomicU64::new(0));
+        let cfg = DohConfig::default();
+        let mut dl = DohDownlinkState::new(fb.clone(), &cfg);
+
+        // seq=1 delivered immediately
+        assert!(dl.check_and_record_seq(1));
+        assert_eq!(dl.insert_and_drain_ordered(1, BytesMut::from(&b"p1"[..])).as_ref(), b"p1");
+        assert_eq!(dl.cum_ack_seq, 1);
+
+        // seq=3 arrives while seq=2 is missing: must deliver immediately (zero HoL) and set SACK bit 1 (seq 3)
+        assert!(dl.check_and_record_seq(3));
+        assert_eq!(dl.insert_and_drain_ordered(3, BytesMut::from(&b"p3"[..])).as_ref(), b"p3");
+        assert_eq!(dl.cum_ack_seq, 1);
+        assert_eq!(fb.load(Ordering::Acquire) & 0xFFFF, 0b10);
+
+        // Duplicate seq=3 is ignored
+        assert!(!dl.check_and_record_seq(3));
+
+        // seq=2 arrives: fills hole and advances cum_ack_seq to 3
+        assert!(dl.check_and_record_seq(2));
+        assert_eq!(dl.insert_and_drain_ordered(2, BytesMut::from(&b"p2"[..])).as_ref(), b"p2");
+        assert_eq!(dl.cum_ack_seq, 3);
+
+        // Hybrid DSN normalization preserves explicit doh:// and https:// even under outer dns://
+        assert_eq!(
+            normalize_resolver_for_dsn("doh://1.1.1.1/dns-query", true),
+            "doh://1.1.1.1/dns-query"
+        );
+        assert_eq!(
+            normalize_resolver_for_dsn("https://dns.google/dns-query", true),
+            "https://dns.google/dns-query"
+        );
+        assert_eq!(
+            normalize_resolver_for_dsn("77.88.8.8", true),
+            "dns://77.88.8.8:53"
         );
     }
 
