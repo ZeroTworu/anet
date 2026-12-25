@@ -9,10 +9,11 @@ use rand::RngCore;
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
@@ -21,7 +22,7 @@ pub const MAILD_DISPATCHER_BASE: &str = "https://dispatcher.cloud.mail.ru";
 pub const MAILD_DEFAULT_META_BASE: &str = "https://cloud.mail.ru/api/v2/";
 pub const MAILD_OAUTH_CLIENT_ID: &str = "cloud-win";
 pub const MAILD_SHARD_USER_AGENT: &str = "rclone/v1.68.0";
-pub const MAILD_SHARD_CACHE_TTL_SECS: u64 = 300;
+pub const MAILD_SHARD_CACHE_TTL_SECS: u64 = 3600;
 
 pub const DEFAULT_MAILD_ROOT_DIR: &str = "/Archive/Sync";
 pub const DEFAULT_MAILD_DOMAIN_SEP: &str = "anet-v1";
@@ -639,13 +640,99 @@ const DOWNLOAD_MODE_BEARER_FLAT: u8 = 4;
 const DOWNLOAD_MODE_QUERY_TOKEN: u8 = 5;
 const DOWNLOAD_MODE_COUNT: u8 = 6;
 
+/// In-memory DNS pin cache for Mail.ru Cloud endpoints (`o2`, `cloud`, `dispatcher`, `uploader`, `cloclo*`).
+/// Prevents `reqwest` from calling `getaddrinfo` (to 1.1.1.1/8.8.8.8 through the TUN) once the tunnel is up.
+#[derive(Debug, Default)]
+pub struct MaildDnsResolver {
+    pinned: StdRwLock<HashMap<String, Vec<IpAddr>>>,
+}
+
+impl MaildDnsResolver {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn pin_host_ips(&self, host: &str, ips: &[IpAddr]) {
+        let host_key = host.trim().to_ascii_lowercase();
+        if host_key.is_empty() || ips.is_empty() {
+            return;
+        }
+        let has_v4 = ips.iter().any(|ip| ip.is_ipv4() && !ip.is_loopback());
+        let filtered: Vec<IpAddr> = ips
+            .iter()
+            .copied()
+            .filter(|ip| !ip.is_loopback() && (!has_v4 || ip.is_ipv4()))
+            .collect();
+        if filtered.is_empty() {
+            return;
+        }
+        let mut guard = self.pinned.write().unwrap();
+        let entry = guard.entry(host_key).or_default();
+        for ip in filtered {
+            if !entry.contains(&ip) {
+                entry.push(ip);
+            }
+        }
+    }
+
+    pub fn get_host_ips(&self, host: &str) -> Vec<IpAddr> {
+        let host_key = host.trim().to_ascii_lowercase();
+        self.pinned
+            .read()
+            .unwrap()
+            .get(&host_key)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn all_pinned_ips(&self) -> Vec<IpAddr> {
+        let guard = self.pinned.read().unwrap();
+        let mut out: Vec<IpAddr> = guard.values().flat_map(|v| v.iter().copied()).collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+}
+
+impl reqwest::dns::Resolve for MaildDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_ascii_lowercase();
+        if let Some(ips) = self.pinned.read().unwrap().get(&host).cloned() {
+            if !ips.is_empty() {
+                let addrs: Vec<SocketAddr> =
+                    ips.into_iter().map(|ip| SocketAddr::new(ip, 0)).collect();
+                let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+                return Box::pin(std::future::ready(Ok(iter)));
+            }
+        }
+        Box::pin(async move {
+            let addrs = tokio::net::lookup_host((host, 0u16)).await?;
+            let mut v4 = Vec::new();
+            let mut any = Vec::new();
+            for mut a in addrs {
+                a.set_port(0);
+                if a.ip().is_ipv4() {
+                    v4.push(a);
+                }
+                any.push(a);
+            }
+            let chosen = if !v4.is_empty() { v4 } else { any };
+            let iter: reqwest::dns::Addrs = Box::new(chosen.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct MaildCloudClient {
     account: MaildAccount,
     http: Client,
     profile: BrowserProfile,
+    dns_resolver: Arc<MaildDnsResolver>,
     token_state: Arc<Mutex<Option<OAuthTokenCache>>>,
     shard_state: Arc<Mutex<Option<ShardEndpoints>>>,
+    prewarmed_download_bases: Arc<StdRwLock<Vec<String>>>,
+    fallback_dl_idx: Arc<AtomicUsize>,
     upload_mode: Arc<AtomicU8>,
     download_mode: Arc<AtomicU8>,
 }
@@ -657,9 +744,26 @@ impl MaildCloudClient {
         request_timeout: Duration,
         pool_max_idle: usize,
     ) -> Result<Self> {
+        Self::new_with_resolver(
+            account,
+            tls_config,
+            request_timeout,
+            pool_max_idle,
+            Arc::new(MaildDnsResolver::new()),
+        )
+    }
+
+    pub fn new_with_resolver(
+        account: MaildAccount,
+        tls_config: TlsClientConfig,
+        request_timeout: Duration,
+        pool_max_idle: usize,
+        dns_resolver: Arc<MaildDnsResolver>,
+    ) -> Result<Self> {
         let profile = BrowserProfile::with_tls_config(tls_config);
         let builder = profile
             .build_reqwest_builder(profile.cookie_jar.clone())?
+            .dns_resolver(dns_resolver.clone())
             .user_agent(MAILD_SHARD_USER_AGENT)
             .timeout(request_timeout)
             .connect_timeout(Duration::from_secs(12))
@@ -674,8 +778,11 @@ impl MaildCloudClient {
             account,
             http,
             profile,
+            dns_resolver,
             token_state: Arc::new(Mutex::new(None)),
             shard_state: Arc::new(Mutex::new(None)),
+            prewarmed_download_bases: Arc::new(StdRwLock::new(Vec::new())),
+            fallback_dl_idx: Arc::new(AtomicUsize::new(0)),
             upload_mode: Arc::new(AtomicU8::new(UPLOAD_MODE_QUERY_TOKEN)),
             download_mode: Arc::new(AtomicU8::new(DOWNLOAD_MODE_BEARER)),
         })
@@ -685,15 +792,84 @@ impl MaildCloudClient {
         &self.account.email
     }
 
-    pub async fn current_bypass_ips(&self) -> Vec<std::net::IpAddr> {
+    pub fn dns_resolver(&self) -> Arc<MaildDnsResolver> {
+        self.dns_resolver.clone()
+    }
+
+    pub fn upload_mode(&self) -> u8 {
+        self.upload_mode.load(Ordering::Relaxed)
+    }
+
+    pub fn set_upload_mode(&self, mode: u8) {
+        self.upload_mode.store(mode % 4, Ordering::Relaxed);
+    }
+
+    pub fn download_mode(&self) -> u8 {
+        self.download_mode.load(Ordering::Relaxed)
+    }
+
+    pub fn set_download_mode(&self, mode: u8) {
+        self.download_mode.store(mode % DOWNLOAD_MODE_COUNT, Ordering::Relaxed);
+    }
+
+    async fn resolve_and_pin_host(&self, host: &str) -> Vec<IpAddr> {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return vec![ip];
+        }
+        let mut ips = self.dns_resolver.get_host_ips(host);
+        if let Ok(Ok(addrs)) = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::net::lookup_host((host, 443u16)),
+        )
+        .await
+        {
+            for addr in addrs {
+                let ip = addr.ip();
+                if !ip.is_loopback() && !ips.contains(&ip) {
+                    ips.push(ip);
+                }
+            }
+        }
+        self.dns_resolver.pin_host_ips(host, &ips);
+        self.dns_resolver.get_host_ips(host)
+    }
+
+    fn record_prewarmed_download_base(&self, base: &str) {
+        let mut guard = self.prewarmed_download_bases.write().unwrap();
+        if !guard.iter().any(|existing| existing == base) {
+            guard.push(base.to_string());
+        }
+    }
+
+    /// Pre-warms dispatcher shard endpoints (`m`, `u`, `d`) and pins every Mail.ru host IP
+    /// into `dns_resolver` BEFORE the TUN default route is activated.
+    pub async fn prewarm_for_bypass(&self, shard_samples: usize) -> Vec<IpAddr> {
         let mut hosts = vec![
             "o2.mail.ru".to_string(),
             "dispatcher.cloud.mail.ru".to_string(),
             "cloud.mail.ru".to_string(),
         ];
         if let Ok((m, u, d)) = self.get_shards(false).await {
+            self.record_prewarmed_download_base(&d);
             for raw_url in [m, u, d] {
                 if let Ok(parsed) = url::Url::parse(&raw_url) {
+                    if let Some(h) = parsed.host_str() {
+                        hosts.push(h.to_string());
+                    }
+                }
+            }
+        }
+        for _ in 0..shard_samples.min(6) {
+            if let Ok(d) = self.fetch_single_shard("d").await {
+                self.record_prewarmed_download_base(&d);
+                if let Ok(parsed) = url::Url::parse(&d) {
+                    if let Some(h) = parsed.host_str() {
+                        hosts.push(h.to_string());
+                    }
+                }
+            }
+            if let Ok(u) = self.fetch_single_shard("u").await {
+                if let Ok(parsed) = url::Url::parse(&u) {
                     if let Some(h) = parsed.host_str() {
                         hosts.push(h.to_string());
                     }
@@ -704,24 +880,24 @@ impl MaildCloudClient {
         hosts.dedup();
         let mut ips = Vec::new();
         for host in hosts {
-            if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-                ips.push(ip);
-                continue;
-            }
-            if let Ok(Ok(addrs)) = tokio::time::timeout(
-                Duration::from_secs(3),
-                tokio::net::lookup_host((host.as_str(), 443u16)),
-            )
-            .await
-            {
-                for addr in addrs {
-                    ips.push(addr.ip());
+            for ip in self.resolve_and_pin_host(&host).await {
+                if !ips.contains(&ip) {
+                    ips.push(ip);
                 }
+            }
+        }
+        for ip in self.dns_resolver.all_pinned_ips() {
+            if !ips.contains(&ip) {
+                ips.push(ip);
             }
         }
         ips.sort_unstable();
         ips.dedup();
         ips
+    }
+
+    pub async fn current_bypass_ips(&self) -> Vec<IpAddr> {
+        self.prewarm_for_bypass(1).await
     }
 
     fn apply_browser_headers(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -905,8 +1081,20 @@ impl MaildCloudClient {
             }
         }
 
+        let prewarmed_dl = {
+            let guard = self.prewarmed_download_bases.read().unwrap();
+            if guard.is_empty() {
+                None
+            } else {
+                let idx = self.fallback_dl_idx.fetch_add(1, Ordering::Relaxed) % guard.len();
+                Some(guard[idx].clone())
+            }
+        };
         let upload_base = self.fetch_single_shard("u").await?;
-        let download_base = self.fetch_single_shard("d").await?;
+        let download_base = match prewarmed_dl {
+            Some(base) => base,
+            None => self.fetch_single_shard("d").await?,
+        };
         let meta_base = match self.fetch_single_shard("m").await {
             Ok(m) if m.contains("/api/") => m,
             _ => MAILD_DEFAULT_META_BASE.to_string(),
@@ -948,8 +1136,8 @@ impl MaildCloudClient {
             )));
         }
         let text = String::from_utf8_lossy(&raw);
-        let url_part = text
-            .split_whitespace()
+        let mut tokens = text.split_whitespace();
+        let url_part = tokens
             .find(|tok| tok.starts_with("http://") || tok.starts_with("https://"))
             .ok_or_else(|| {
                 MaildApiError::ShardError(format!(
@@ -958,6 +1146,17 @@ impl MaildCloudClient {
                 ))
             })?;
         let trimmed = url_part.trim_matches(|c| c == '"' || c == '\'');
+        if let Some(ip) = tokens
+            .next()
+            .and_then(|tok| tok.parse::<IpAddr>().ok())
+            .filter(|ip| !ip.is_loopback())
+        {
+            if let Ok(parsed) = url::Url::parse(trimmed) {
+                if let Some(host) = parsed.host_str() {
+                    self.dns_resolver.pin_host_ips(host, &[ip]);
+                }
+            }
+        }
         if trimmed.ends_with('/') {
             Ok(trimmed.to_string())
         } else {
@@ -1626,5 +1825,27 @@ mod tests {
             b"<html><body>showcaptcha</body></html>"
         ));
         assert!(!MAILD_SHARD_USER_AGENT.starts_with("Mozilla/"));
+    }
+
+    #[test]
+    fn dns_resolver_pins_and_prefers_ipv4() {
+        use reqwest::dns::Resolve;
+        let resolver = MaildDnsResolver::new();
+        let v4: IpAddr = "95.163.51.47".parse().unwrap();
+        let v6: IpAddr = "2a00:1148:db00::1".parse().unwrap();
+        resolver.pin_host_ips("CloClo50.datacloudmail.ru", &[v6, v4]);
+
+        let pinned = resolver.get_host_ips("cloclo50.datacloudmail.ru");
+        assert_eq!(pinned, vec![v4]);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let resolved: Vec<SocketAddr> = rt.block_on(async {
+            let name: reqwest::dns::Name = "cloclo50.datacloudmail.ru".parse().unwrap();
+            resolver.resolve(name).await.unwrap().collect()
+        });
+        assert_eq!(resolved, vec![SocketAddr::new(v4, 0)]);
     }
 }

@@ -60,6 +60,7 @@ struct ServerAccountRing {
     seen_meta: Mutex<HashMap<String, (String, u64, i64)>>,
     last_acked_rx: AtomicU64,
     last_ack_sent_ms: AtomicU64,
+    ack_inflight: AtomicBool,
     last_activity_ms: AtomicU64,
     next_poll_at: Mutex<Instant>,
     healthy: AtomicBool,
@@ -259,12 +260,13 @@ async fn run_client_downlink_batcher(
         while !session_entry.stop_flag.load(Ordering::Relaxed) {
             let rings = session_entry.session_pool.rings.read().await.clone();
             if !rings.is_empty() {
+                let any_healthy = rings.iter().any(|r| r.healthy.load(Ordering::Acquire));
                 let n = rings.len();
                 let start = session_entry.session_pool.rr_cursor.load(Ordering::Relaxed);
                 for offset in 0..n {
                     let idx = (start + offset) % n;
                     let ring = &rings[idx];
-                    if !ring.healthy.load(Ordering::Acquire) {
+                    if any_healthy && !ring.healthy.load(Ordering::Acquire) {
                         continue;
                     }
                     let Ok(permit) = ring.scheduler.upload_sem.clone().try_acquire_owned() else {
@@ -301,7 +303,7 @@ async fn run_client_downlink_batcher(
         };
 
         let ring_ack = ring.rx_window.lock().await.contiguous_seq;
-        ring.last_acked_rx.store(ring_ack, Ordering::Release);
+        ring.last_acked_rx.fetch_max(ring_ack, Ordering::Release);
         let now_ms = now_epoch_ms();
         ring.last_ack_sent_ms.store(now_ms, Ordering::Release);
         ring.last_activity_ms.store(now_ms, Ordering::Relaxed);
@@ -379,6 +381,9 @@ async fn run_client_downlink_batcher(
                             "[Maild Downlink][Acc #{}] Upload attempt {} failed ({}): {e}",
                             ring.account_idx, attempt, slot_path
                         );
+                        if attempt >= 3 {
+                            ring.healthy.store(false, Ordering::Release);
+                        }
                         tokio::time::sleep(delay).await;
                     }
                 }
@@ -470,7 +475,13 @@ async fn process_ring_entries(
             if ring.tx_window.lock().await.on_ack(env.ring_ack) {
                 ack_advanced = true;
             }
-            if env.is_ack_only() || env.is_bind_only() {
+            if env.is_bind_only() {
+                if env.ring_seq != u64::MAX {
+                    let _ = ring.rx_window.lock().await.on_recv(env.ring_seq);
+                }
+                continue;
+            }
+            if env.is_ack_only() {
                 continue;
             }
             if !ring.rx_window.lock().await.on_recv(env.ring_seq) {
@@ -509,15 +520,20 @@ async fn process_ring_entries(
 
     }
 
-    // Standalone ACK on control slot `ring_slots` if downlink had no recent packets to carry ack
+    // Standalone ACK on control slot `ring_slots` if downlink had no recent packets to carry ack (non-blocking)
     let cur_rx_contig = ring.rx_window.lock().await.contiguous_seq;
     let last_acked = ring.last_acked_rx.load(Ordering::Acquire);
     let ack_threshold = ((max_inflight / 2).max(2)) as u64;
     if cur_rx_contig > last_acked {
         let unacked = cur_rx_contig - last_acked;
         let since_ack = now_epoch_ms().saturating_sub(ring.last_ack_sent_ms.load(Ordering::Relaxed));
-        if unacked >= ack_threshold || since_ack >= 150 {
-            if let Ok(_permit) = ring.scheduler.upload_sem.clone().try_acquire_owned() {
+        if (unacked >= ack_threshold || since_ack >= 150)
+            && ring
+                .ack_inflight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            if let Ok(permit) = ring.scheduler.upload_sem.clone().try_acquire_owned() {
                 let poll_hint_ms = compute_poll_hint_ms(
                     &ring.scheduler,
                     poll_active_ms,
@@ -545,12 +561,31 @@ async fn process_ring_entries(
                         ring.dn_dir,
                         format_slot_filename(naming, ring_slots)
                     );
-                    if ring.scheduler.client.upload_chunk(&ctrl_path, encrypted).await.is_ok() {
-                        ring.last_acked_rx.store(cur_rx_contig, Ordering::Release);
-                        ring.last_ack_sent_ms
-                            .store(now_epoch_ms(), Ordering::Release);
-                    }
+                    let ring_c = ring.clone();
+                    tokio::spawn(async move {
+                        let _held = permit;
+                        if ring_c
+                            .scheduler
+                            .client
+                            .upload_chunk(&ctrl_path, encrypted)
+                            .await
+                            .is_ok()
+                        {
+                            ring_c
+                                .last_acked_rx
+                                .fetch_max(cur_rx_contig, Ordering::Release);
+                            ring_c
+                                .last_ack_sent_ms
+                                .store(now_epoch_ms(), Ordering::Release);
+                        }
+                        ring_c.ack_inflight.store(false, Ordering::Release);
+                    });
+                } else {
+                    drop(permit);
+                    ring.ack_inflight.store(false, Ordering::Release);
                 }
+            } else {
+                ring.ack_inflight.store(false, Ordering::Release);
             }
         }
     }
@@ -662,6 +697,7 @@ async fn run_account_scheduler_loop(
                                         seen_meta: Mutex::new(HashMap::new()),
                                         last_acked_rx: AtomicU64::new(0),
                                         last_ack_sent_ms: AtomicU64::new(now_epoch_ms()),
+                                        ack_inflight: AtomicBool::new(false),
                                         last_activity_ms: AtomicU64::new(now_epoch_ms()),
                                         next_poll_at: Mutex::new(Instant::now()),
                                         healthy: AtomicBool::new(true),
@@ -747,6 +783,7 @@ async fn run_account_scheduler_loop(
                                                     seen_meta: Mutex::new(HashMap::new()),
                                                     last_acked_rx: AtomicU64::new(0),
                                                     last_ack_sent_ms: AtomicU64::new(now_epoch_ms()),
+                                                    ack_inflight: AtomicBool::new(false),
                                                     last_activity_ms: AtomicU64::new(now_epoch_ms()),
                                                     next_poll_at: Mutex::new(Instant::now()),
                                                     healthy: AtomicBool::new(true),
@@ -1212,5 +1249,26 @@ mod tests {
     fn safe_fake_base_avoids_loopback_collision() {
         assert_eq!(get_safe_fake_base("10.0.0.0"), Ipv4Addr::new(127, 127, 0, 0));
         assert_eq!(get_safe_fake_base("127.0.0.0"), Ipv4Addr::new(198, 18, 0, 0));
+    }
+
+    #[test]
+    fn bind_only_sequence_does_not_stall_rx_window() {
+        // Control-slot BIND_ONLY (`ring_seq = u64::MAX`) leaves `contiguous_seq = 0` for data packet 0.
+        let mut rx_ctrl = RxRingWindow::new();
+        let bind_seq_ctrl = u64::MAX;
+        if bind_seq_ctrl != u64::MAX {
+            rx_ctrl.on_recv(bind_seq_ctrl);
+        }
+        assert!(rx_ctrl.on_recv(0));
+        assert_eq!(rx_ctrl.contiguous_seq, 1);
+
+        // Legacy client BIND_ONLY (`ring_seq = 0`) advances `contiguous_seq` to 1 before data packet 1.
+        let mut rx_legacy = RxRingWindow::new();
+        let bind_seq_legacy = 0u64;
+        if bind_seq_legacy != u64::MAX {
+            assert!(rx_legacy.on_recv(bind_seq_legacy));
+        }
+        assert!(rx_legacy.on_recv(1));
+        assert_eq!(rx_legacy.contiguous_seq, 2);
     }
 }

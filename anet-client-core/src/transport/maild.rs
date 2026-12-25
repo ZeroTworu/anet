@@ -9,7 +9,7 @@ use anet_common::maild::{
     derive_handshake_eph_secret, derive_hs_filename, derive_ring_dir_name, format_slot_filename,
     parse_dsn_query_pairs, parse_maild_accounts_from_dsn, parse_padding_buckets,
     percent_decode_str, random_hs_filename,
-    MaildAccount, MaildApiError, MaildCloudClient, MaildPathNaming, RingEnvelope, RxRingWindow,
+    MaildAccount, MaildApiError, MaildCloudClient, MaildDnsResolver, MaildPathNaming, RingEnvelope, RxRingWindow,
     TxRingWindow, RING_FLAG_ACK_ONLY, RING_FLAG_BIND_ONLY,
 };
 use anet_common::stream_framing::{frame_packet_into, FrameReader};
@@ -170,6 +170,7 @@ struct ClientAccountSlot {
     rx_window: Arc<Mutex<RxRingWindow>>,
     last_acked_rx: Arc<AtomicU64>,
     last_ack_sent_ms: Arc<AtomicU64>,
+    ack_inflight: Arc<AtomicBool>,
     upload_sem: Arc<Semaphore>,
     healthy: Arc<AtomicBool>,
     server_poll_hint_ms: Arc<AtomicU64>,
@@ -418,10 +419,11 @@ async fn run_client_uplink_dispatcher(
         // Acquire an account slot with available upload concurrency AND free ring window slot
         let mut chosen: Option<(usize, OwnedSemaphorePermit, u64, usize)> = None;
         while !stop_flag.load(Ordering::Relaxed) {
+            let any_healthy = slots.iter().any(|s| s.healthy.load(Ordering::Acquire));
             for offset in 0..slots.len() {
                 let idx = (rr_cursor + offset) % slots.len();
                 let slot = &slots[idx];
-                if !slot.healthy.load(Ordering::Acquire) {
+                if any_healthy && !slot.healthy.load(Ordering::Acquire) {
                     continue;
                 }
                 let Ok(permit) = slot.upload_sem.clone().try_acquire_owned() else {
@@ -463,7 +465,7 @@ async fn run_client_uplink_dispatcher(
 
         let slot = slots[slot_idx].clone();
         let ring_ack = slot.rx_window.lock().await.contiguous_seq;
-        slot.last_acked_rx.store(ring_ack, Ordering::Release);
+        slot.last_acked_rx.fetch_max(ring_ack, Ordering::Release);
         let now_ms = now_epoch_ms();
         slot.last_ack_sent_ms.store(now_ms, Ordering::Release);
         tunnel_last_activity_ms.store(now_ms, Ordering::Relaxed);
@@ -530,6 +532,7 @@ async fn run_client_account_poller(
     let mut seen_meta: HashMap<String, (String, u64, i64)> = HashMap::new();
     let mut write_buf = BytesMut::with_capacity(64 * 1024);
     let mut force_immediate = false;
+    let mut dl_fail_streak = 0u32;
     let ack_threshold = ((max_inflight / 2).max(2)) as u64;
 
     info!(
@@ -558,7 +561,9 @@ async fn run_client_account_poller(
 
         let entries = match slot.client.list_folder(&slot.dn_dir).await {
             Ok(list) => {
-                slot.healthy.store(true, Ordering::Release);
+                if dl_fail_streak < 3 {
+                    slot.healthy.store(true, Ordering::Release);
+                }
                 list
             }
             Err(e) if e.is_not_found() => {
@@ -605,22 +610,30 @@ async fn run_client_account_poller(
             let mut decoded_envelopes = Vec::new();
             for (entry, fp, dl_res) in results {
                 match dl_res {
-                    Ok(raw) => match unwrap_packet(&cipher, &raw) {
-                        Ok(dec) => match RingEnvelope::decode(&dec) {
-                            Ok(env) => {
-                                seen_meta.insert(entry.name, fp);
-                                decoded_envelopes.push(env);
-                            }
+                    Ok(raw) => {
+                        dl_fail_streak = 0;
+                        slot.healthy.store(true, Ordering::Release);
+                        match unwrap_packet(&cipher, &raw) {
+                            Ok(dec) => match RingEnvelope::decode(&dec) {
+                                Ok(env) => {
+                                    seen_meta.insert(entry.name, fp);
+                                    decoded_envelopes.push(env);
+                                }
+                                Err(e) => {
+                                    debug!("[Maild Downlink] RingEnvelope decode error: {e}");
+                                }
+                            },
                             Err(e) => {
-                                debug!("[Maild Downlink] RingEnvelope decode error: {e}");
+                                debug!("[Maild Downlink] AEAD unwrap error on {}: {e}", entry.name);
                             }
-                        },
-                        Err(e) => {
-                            debug!("[Maild Downlink] AEAD unwrap error on {}: {e}", entry.name);
                         }
-                    },
+                    }
                     Err(MaildApiError::NotFound(_)) => {}
                     Err(e) => {
+                        dl_fail_streak = dl_fail_streak.saturating_add(1);
+                        if dl_fail_streak >= 3 {
+                            slot.healthy.store(false, Ordering::Release);
+                        }
                         debug!("[Maild Downlink] Download chunk {} failed: {e}", entry.name);
                     }
                 }
@@ -671,14 +684,19 @@ async fn run_client_account_poller(
             }
         }
 
-        // Standalone ACK on dedicated control slot (ring_slots) if reverse channel was quiet
+        // Standalone ACK on dedicated control slot (ring_slots) if reverse channel was quiet (non-blocking)
         let cur_rx_contig = slot.rx_window.lock().await.contiguous_seq;
         let last_acked = slot.last_acked_rx.load(Ordering::Acquire);
         if cur_rx_contig > last_acked {
             let unacked = cur_rx_contig - last_acked;
             let since_ack = now_epoch_ms().saturating_sub(slot.last_ack_sent_ms.load(Ordering::Relaxed));
-            if unacked >= ack_threshold || since_ack >= 150 {
-                if let Ok(_permit) = slot.upload_sem.clone().try_acquire_owned() {
+            if (unacked >= ack_threshold || since_ack >= 150)
+                && slot
+                    .ack_inflight
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                if let Ok(permit) = slot.upload_sem.clone().try_acquire_owned() {
                     let env = RingEnvelope {
                         flags: RING_FLAG_ACK_ONLY,
                         poll_hint_ms: 0,
@@ -696,12 +714,23 @@ async fn run_client_account_poller(
                             slot.up_dir,
                             format_slot_filename(&naming, ring_slots)
                         );
-                        if slot.client.upload_chunk(&ctrl_path, encrypted).await.is_ok() {
-                            slot.last_acked_rx.store(cur_rx_contig, Ordering::Release);
-                            slot.last_ack_sent_ms
-                                .store(now_epoch_ms(), Ordering::Release);
-                        }
+                        let slot_c = slot.clone();
+                        tokio::spawn(async move {
+                            let _held = permit;
+                            if slot_c.client.upload_chunk(&ctrl_path, encrypted).await.is_ok() {
+                                slot_c.last_acked_rx.fetch_max(cur_rx_contig, Ordering::Release);
+                                slot_c
+                                    .last_ack_sent_ms
+                                    .store(now_epoch_ms(), Ordering::Release);
+                            }
+                            slot_c.ack_inflight.store(false, Ordering::Release);
+                        });
+                    } else {
+                        drop(permit);
+                        slot.ack_inflight.store(false, Ordering::Release);
                     }
+                } else {
+                    slot.ack_inflight.store(false, Ordering::Release);
                 }
             }
         }
@@ -739,13 +768,15 @@ impl ClientTransport for MaildCloudTransport {
             max_inflight
         );
 
+        let dns_resolver = Arc::new(MaildDnsResolver::new());
         let mut clients = Vec::with_capacity(accounts.len());
         for acc in &accounts {
-            clients.push(MaildCloudClient::new(
+            clients.push(MaildCloudClient::new_with_resolver(
                 acc.clone(),
                 tls_cfg.clone(),
                 command_timeout,
                 workers_per_dir.saturating_mul(3).max(8),
+                dns_resolver.clone(),
             )?);
         }
 
@@ -804,7 +835,20 @@ impl ClientTransport for MaildCloudTransport {
         let cipher = Arc::new(Cipher::new(&shared_key));
         let sequence = Arc::new(AtomicU64::new(CLIENT_SEQUENCE_START));
 
-        let mut bypass_ips = clients[primary_idx].current_bypass_ips().await;
+        let learned_ul_mode = clients[primary_idx].upload_mode();
+        let learned_dl_mode = clients[primary_idx].download_mode();
+        for (idx, cli) in clients.iter().enumerate() {
+            if idx != primary_idx {
+                cli.set_upload_mode(learned_ul_mode);
+                cli.set_download_mode(learned_dl_mode);
+            }
+        }
+
+        let mut bypass_ips = Vec::new();
+        for (idx, cli) in clients.iter().enumerate() {
+            let samples = if idx == primary_idx { 4 } else { 2 };
+            bypass_ips.extend(cli.prewarm_for_bypass(samples).await);
+        }
         let remote_ip = bypass_ips.first().copied();
         if let Ok((host, port)) = self.server.host_port() {
             if let Ok(Ok(addrs)) = tokio::time::timeout(
@@ -850,36 +894,35 @@ impl ClientTransport for MaildCloudTransport {
                 warn!("[Maild Client] Failed to create dn_dir for {}: {e}", acc.email);
             }
 
-            let mut tx_win = TxRingWindow::new(ring_slots, max_inflight);
-            // Secondary accounts immediately upload an encrypted BIND_ONLY frame on slot 0
-            // so the server binds their ring directory into SessionRingPool right away.
+            let tx_win = TxRingWindow::new(ring_slots, max_inflight);
+            // Secondary accounts immediately upload an encrypted BIND_ONLY frame on the dedicated
+            // control slot (`ring_slots`, `ring_seq = u64::MAX`) so the server binds their ring
+            // directory into SessionRingPool without consuming data ring sequence 0.
             if idx != primary_idx {
-                if let Some((ring_seq, ring_slot)) = tx_win.allocate_slot() {
-                    let bind_env = RingEnvelope {
-                        flags: RING_FLAG_BIND_ONLY,
-                        poll_hint_ms: 0,
-                        ring_seq,
-                        ring_ack: 0,
-                        batch_payload: Bytes::new(),
-                    };
-                    let encoded = bind_env.encode_padded(&padding_buckets);
-                    let astp_seq = sequence.fetch_add(1, Ordering::Relaxed);
-                    if let Ok(encrypted) =
-                        wrap_packet_slice(&cipher, &nonce_prefix, astp_seq, &encoded, 0)
-                    {
-                        let bind_path =
-                            format!("{up_dir}/{}", format_slot_filename(&naming, ring_slot));
-                        if let Err(e) = cli.upload_chunk(&bind_path, encrypted).await {
-                            warn!(
-                                "[Maild Client] Secondary account {} bind frame failed: {e}",
-                                acc.email
-                            );
-                        } else {
-                            info!(
-                                "[Maild Client] Bound secondary account {} into Active-Active ring pool",
-                                acc.email
-                            );
-                        }
+                let bind_env = RingEnvelope {
+                    flags: RING_FLAG_BIND_ONLY,
+                    poll_hint_ms: 0,
+                    ring_seq: u64::MAX,
+                    ring_ack: 0,
+                    batch_payload: Bytes::new(),
+                };
+                let encoded = bind_env.encode_padded(&padding_buckets);
+                let astp_seq = sequence.fetch_add(1, Ordering::Relaxed);
+                if let Ok(encrypted) =
+                    wrap_packet_slice(&cipher, &nonce_prefix, astp_seq, &encoded, 0)
+                {
+                    let bind_path =
+                        format!("{up_dir}/{}", format_slot_filename(&naming, ring_slots));
+                    if let Err(e) = cli.upload_chunk(&bind_path, encrypted).await {
+                        warn!(
+                            "[Maild Client] Secondary account {} bind frame failed: {e}",
+                            acc.email
+                        );
+                    } else {
+                        info!(
+                            "[Maild Client] Bound secondary account {} into Active-Active ring pool",
+                            acc.email
+                        );
                     }
                 }
             }
@@ -894,6 +937,7 @@ impl ClientTransport for MaildCloudTransport {
                 rx_window: Arc::new(Mutex::new(RxRingWindow::new())),
                 last_acked_rx: Arc::new(AtomicU64::new(0)),
                 last_ack_sent_ms: Arc::new(AtomicU64::new(now_epoch_ms())),
+                ack_inflight: Arc::new(AtomicBool::new(false)),
                 upload_sem: Arc::new(Semaphore::new(workers_per_dir)),
                 healthy: Arc::new(AtomicBool::new(true)),
                 server_poll_hint_ms: Arc::new(AtomicU64::new(poll_active_ms)),
@@ -1064,5 +1108,22 @@ mod tests {
         assert_eq!(eff.poll_active_ms, 75);
         assert_eq!(eff.poll_quiet_ms, 1500);
         assert_eq!(eff.padding_buckets, "32768,131072");
+    }
+
+    #[test]
+    fn secondary_bind_on_control_slot_preserves_seq_zero_for_data() {
+        let mut tx = TxRingWindow::new(16, 8);
+        let bind_env = RingEnvelope {
+            flags: RING_FLAG_BIND_ONLY,
+            poll_hint_ms: 0,
+            ring_seq: u64::MAX,
+            ring_ack: 0,
+            batch_payload: Bytes::new(),
+        };
+        let encoded = bind_env.encode_padded(&[]);
+        let decoded = RingEnvelope::decode(&encoded).unwrap();
+        assert!(decoded.is_bind_only());
+        assert_eq!(decoded.ring_seq, u64::MAX);
+        assert_eq!(tx.allocate_slot(), Some((0, 0)));
     }
 }
