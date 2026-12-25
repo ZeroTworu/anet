@@ -1224,7 +1224,7 @@ impl MaildCloudClient {
                 self.http.put(format!("{upload_base}?{q}"))
             }
             UPLOAD_MODE_PLAIN => self.http.put(upload_base),
-            _ => {
+            UPLOAD_MODE_BEARER | _ => {
                 let q = encode_form_pairs(&[("client_id", MAILD_OAUTH_CLIENT_ID)]);
                 self.http
                     .put(format!("{upload_base}?{q}"))
@@ -1359,7 +1359,7 @@ impl MaildCloudClient {
                 .http
                 .get(format!("{download_base}{rel_flat}"))
                 .header("Authorization", format!("Bearer {token}")),
-            _ => self
+            DOWNLOAD_MODE_BEARER | _ => self
                 .http
                 .get(format!("{download_base}{rel_segments}"))
                 .header("Authorization", format!("Bearer {token}")),

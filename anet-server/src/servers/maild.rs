@@ -813,7 +813,7 @@ async fn run_account_scheduler_loop(
                         }
                         if let Some(prev) = scheduler.failed_candidates.get(&entry.name) {
                             let (ref h, sz, mt, retry_at, _) = *prev;
-                            if h == entry.hash
+                            if *h == entry.hash
                                 && sz == entry.size
                                 && mt == entry.mtime
                                 && Instant::now() < retry_at
