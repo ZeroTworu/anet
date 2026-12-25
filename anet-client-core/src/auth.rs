@@ -1110,11 +1110,19 @@ TEST
 
     #[tokio::test]
     async fn test_udp_auth_channel_dtls_stun_warmup_and_handshake_over_loopback() {
+        use anet_common::handshake_fragmentation::DatagramReassembler;
         use anet_common::udp_finalmask::{
             build_stun_binding_response, parse_valid_stun_binding_request,
         };
 
-        let (handler, server_signing, server_pub_bytes) = make_test_handler_and_server_key();
+        let (_h0, server_signing, server_pub_bytes) = make_test_handler_and_server_key();
+        let client_signing = SigningKey::from_bytes(&[11u8; 32]);
+        let mut cfg = CoreConfig::default();
+        cfg.keys.private_key = BASE64_STANDARD.encode(client_signing.to_bytes());
+        cfg.keys.server_pub_key = BASE64_STANDARD.encode(&server_pub_bytes);
+        cfg.stealth.frag_enabled = true;
+        cfg.stealth.frag_chunks = Some("2..3".to_string());
+        let handler = AuthHandler::new(&cfg, None).unwrap();
         let server_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let server_addr = server_sock.local_addr().unwrap();
         let client_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
@@ -1138,6 +1146,7 @@ TEST
             let mut shared_key: Option<[u8; 32]> = None;
             let mut seen_stun = false;
             let mut dtls_seq = 0u64;
+            let mut reassembler = DatagramReassembler::new();
             let mut buf = [0u8; 4096];
 
             loop {
@@ -1149,8 +1158,11 @@ TEST
                     server_sock.send_to(&stun_resp, peer).await.unwrap();
                     continue;
                 }
-                let (_epoch, _seq, payload) =
+                let (_epoch, _seq, frag) =
                     parse_dtls_handshake_record(raw).expect("expected DTLS handshake record");
+                let Some(payload) = reassembler.feed(frag) else {
+                    continue;
+                };
                 let (nonce, ct) = payload.split_at(NONCE_LEN);
                 let plain = hs_cipher.decrypt(nonce, Bytes::copy_from_slice(ct)).unwrap();
                 let msg: AnetMessage = Message::decode(plain).unwrap();
