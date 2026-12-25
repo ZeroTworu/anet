@@ -89,7 +89,7 @@ impl Cipher {
 
         // Разделяем буфер на сообщение и тег
         let (msg, tag_bytes) = buffer.split_at_mut(len - 16);
-        let tag: &Tag<CryptoAlgorithm> = tag_bytes
+        let tag: &Tag<CryptoAlgorithm> = (&*tag_bytes)
             .try_into()
             .map_err(|_| EncryptionError::DecryptionFailed)?;
 
