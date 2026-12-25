@@ -190,3 +190,118 @@ impl std::fmt::Display for EncryptionError {
 }
 
 impl std::error::Error for EncryptionError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cipher_encrypt_decrypt_roundtrip_and_tamper_detection() {
+        let key = [0x42u8; 32];
+        let other_key = [0x43u8; 32];
+        let cipher = Cipher::new(&key);
+        let other_cipher = Cipher::new(&other_key);
+        let nonce = [0x11u8; 12];
+        let wrong_nonce = [0x12u8; 12];
+
+        for payload in [b"".as_slice(), b"hello anet".as_slice(), &[0xABu8; 2048]] {
+            let ct = cipher
+                .encrypt(&nonce, Bytes::copy_from_slice(payload))
+                .expect("encrypt should succeed");
+            assert_eq!(ct.len(), payload.len() + 16);
+
+            let pt = cipher.decrypt(&nonce, ct.clone()).expect("decrypt should succeed");
+            assert_eq!(pt.as_ref(), payload);
+
+            assert!(matches!(
+                cipher.decrypt(&wrong_nonce, ct.clone()),
+                Err(EncryptionError::DecryptionFailed)
+            ));
+            assert!(matches!(
+                other_cipher.decrypt(&nonce, ct.clone()),
+                Err(EncryptionError::DecryptionFailed)
+            ));
+
+            let mut tampered = ct.to_vec();
+            tampered[0] ^= 0x01;
+            assert!(matches!(
+                cipher.decrypt(&nonce, Bytes::from(tampered)),
+                Err(EncryptionError::DecryptionFailed)
+            ));
+        }
+    }
+
+    #[test]
+    fn cipher_in_place_aad_and_detached_tag_roundtrip() {
+        let cipher = Cipher::new(&[0x7Au8; 32]);
+        let nonce = Cipher::generate_nonce(42);
+        let aad = b"astp-header-v1";
+        let plaintext = b"secret-vpn-payload-123456";
+
+        let mut buf = plaintext.to_vec();
+        let tag = cipher
+            .encrypt_in_place_detached_aad(&nonce, aad, &mut buf)
+            .expect("detached encrypt should succeed");
+        assert_ne!(buf.as_slice(), plaintext);
+
+        let mut combined = Vec::with_capacity(buf.len() + tag.len());
+        combined.extend_from_slice(&buf);
+        combined.extend_from_slice(&tag);
+
+        let mut wrong_aad_buf = combined.clone();
+        assert!(matches!(
+            cipher.decrypt_in_place_aad(&nonce, b"wrong-aad", &mut wrong_aad_buf),
+            Err(EncryptionError::DecryptionFailed)
+        ));
+
+        let mut wrong_tag_buf = combined.clone();
+        let last = wrong_tag_buf.len() - 1;
+        wrong_tag_buf[last] ^= 0x80;
+        assert!(matches!(
+            cipher.decrypt_in_place_aad(&nonce, aad, &mut wrong_tag_buf),
+            Err(EncryptionError::DecryptionFailed)
+        ));
+
+        let mut short_buf = [0u8; 15];
+        assert!(matches!(
+            cipher.decrypt_in_place_aad(&nonce, aad, &mut short_buf),
+            Err(EncryptionError::DecryptionFailed)
+        ));
+
+        cipher
+            .decrypt_in_place_aad(&nonce, aad, &mut combined)
+            .expect("in-place decrypt should succeed");
+        assert_eq!(&combined[..plaintext.len()], plaintext);
+    }
+
+    #[test]
+    fn header_protection_mask_and_hop_ssrc_are_deterministic_and_distinct() {
+        let c1 = Cipher::new(&[0x10u8; 32]);
+        let c2 = Cipher::new(&[0x20u8; 32]);
+        let sample = [0x5Au8; 16];
+        let mut sample2 = sample;
+        sample2[15] ^= 0x01;
+
+        let mask1 = c1.header_protection_mask(&sample);
+        assert_eq!(mask1, c1.header_protection_mask(&sample));
+        assert_ne!(mask1, c1.header_protection_mask(&sample2));
+        assert_ne!(mask1, c2.header_protection_mask(&sample));
+
+        let up0 = c1.derive_hop_ssrc(0);
+        let dn0 = c1.derive_hop_ssrc_downlink(0);
+        let up1 = c1.derive_hop_ssrc(1);
+        assert_eq!(up0, c1.derive_hop_ssrc(0));
+        assert_ne!(up0, dn0);
+        assert_ne!(up0, up1);
+        assert_ne!(up0, c2.derive_hop_ssrc(0));
+    }
+
+    #[test]
+    fn generate_nonce_formats_zero_prefix_and_big_endian_seq() {
+        let nonce = Cipher::generate_nonce(0x0102_0304_0506_0708);
+        assert_eq!(
+            nonce,
+            [0, 0, 0, 0, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]
+        );
+    }
+}

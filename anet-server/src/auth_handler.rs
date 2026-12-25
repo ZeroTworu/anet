@@ -269,6 +269,331 @@ mod tests {
 
         assert!(err.downcast_ref::<anet_client_core::auth::AuthDenyError>().is_some());
     }
+
+    fn make_server_setup(
+        allow_client: bool,
+    ) -> (
+        SigningKey,
+        SigningKey,
+        Arc<ClientRegistry>,
+        ServerAuthHandler,
+        CoreConfig,
+    ) {
+        let client_signing = SigningKey::generate(&mut OsRng);
+        let server_signing = SigningKey::generate(&mut OsRng);
+        let fingerprint = generate_key_fingerprint(&client_signing.verifying_key());
+        let allowed = if allow_client {
+            vec![fingerprint]
+        } else {
+            vec![]
+        };
+        let auth_provider = Arc::new(AuthProvider::new(allowed, vec![], String::new()));
+        let registry = Arc::new(ClientRegistry::new(IpPool::new(
+            "10.0.0.0".parse().unwrap(),
+            "255.255.255.0".parse().unwrap(),
+            "10.0.0.1".parse().unwrap(),
+            "10.0.0.2".parse().unwrap(),
+            1400,
+        )));
+        let server = ServerAuthHandler::new(
+            registry.clone(),
+            Arc::new(DashMap::new()),
+            auth_provider,
+            server_signing.clone(),
+            "test-quic-cert".to_string(),
+            128,
+        );
+        let mut config: CoreConfig = toml::from_str("").unwrap();
+        config.keys.private_key = BASE64_STANDARD.encode(client_signing.to_bytes());
+        config.keys.server_pub_key =
+            BASE64_STANDARD.encode(server_signing.verifying_key().to_bytes());
+        (client_signing, server_signing, registry, server, config)
+    }
+
+    #[tokio::test]
+    async fn full_authentication_happy_path_registers_client_and_matches_shared_key() {
+        use anet_common::transport::{unwrap_packet, wrap_packet};
+        use tokio::sync::mpsc;
+
+        let (_client_sk, _server_sk, registry, server, config) = make_server_setup(true);
+        let chan = channel(server.clone(), 21010);
+        let auth = AuthHandler::new(&config, None).unwrap();
+
+        let (resp, client_shared_key) = tokio::time::timeout(
+            Duration::from_secs(2),
+            auth.authenticate_once(&chan),
+        )
+        .await
+        .expect("auth timed out")
+        .expect("full auth should succeed");
+
+        let client_info = chan
+            .authenticated
+            .lock()
+            .unwrap()
+            .take()
+            .expect("server must return ClientTransportInfo");
+        let (tx, _rx) = mpsc::channel(8);
+        registry.finalize_client(&client_info.assigned_ip, tx);
+
+        assert_eq!(resp.ip, client_info.assigned_ip);
+        assert_eq!(resp.session_id, client_info.session_id);
+        assert_eq!(resp.netmask, "255.255.255.0");
+        assert_eq!(resp.gateway, "10.0.0.1");
+        assert_eq!(resp.mtu, 1400);
+        assert_eq!(resp.nonce_prefix, client_info.nonce_prefix.to_vec());
+        assert_eq!(resp.quic_cert, b"test-quic-cert");
+        assert!(registry.is_session_active(&resp.session_id));
+        assert!(registry.get_by_prefix(&client_info.nonce_prefix).is_some());
+
+        let client_cipher = Cipher::new(&client_shared_key);
+        let wire = wrap_packet(
+            &client_cipher,
+            &client_info.nonce_prefix,
+            7,
+            Bytes::from_static(b"ping-from-client"),
+            0,
+        )
+        .unwrap();
+        let plain = unwrap_packet(&client_info.cipher, &wire).unwrap();
+        assert_eq!(plain.as_ref(), b"ping-from-client");
+    }
+
+    #[tokio::test]
+    async fn wrtc_protocol_applies_wrtc_mtu_cap_while_quic_keeps_base_mtu() {
+        let (_client_sk, _server_sk, _registry, server, config) = make_server_setup(true);
+        let server = server.with_wrtc_mtu_cap(1180);
+
+        let auth_wrtc = AuthHandler::new(&config, None).unwrap();
+        let addr_wrtc = SocketAddr::from(([127, 0, 0, 1], 21011));
+        struct ProtoChannel {
+            server: ServerAuthHandler,
+            remote_addr: SocketAddr,
+            protocol: &'static str,
+            response: Mutex<Option<Bytes>>,
+        }
+        #[async_trait]
+        impl AuthChannel for ProtoChannel {
+            async fn send(&self, data: Bytes, _frag: &FragmentConfig) -> Result<()> {
+                let (resp, _) = self
+                    .server
+                    .process_handshake_packet(data, self.remote_addr, self.protocol)
+                    .await?;
+                *self.response.lock().unwrap() = resp;
+                Ok(())
+            }
+            async fn recv(&self, _timeout: Duration) -> Result<Bytes> {
+                self.response
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .context("no server response")
+            }
+        }
+
+        let wrtc_ch = ProtoChannel {
+            server: server.clone(),
+            remote_addr: addr_wrtc,
+            protocol: "wrtc",
+            response: Mutex::new(None),
+        };
+        let (wrtc_resp, _) = auth_wrtc.authenticate_once(&wrtc_ch).await.unwrap();
+        assert_eq!(wrtc_resp.mtu, 1180);
+
+        let quic_ch = ProtoChannel {
+            server,
+            remote_addr: SocketAddr::from(([127, 0, 0, 1], 21012)),
+            protocol: "quic",
+            response: Mutex::new(None),
+        };
+        let auth_quic = AuthHandler::new(&config, None).unwrap();
+        let (quic_resp, _) = auth_quic.authenticate_once(&quic_ch).await.unwrap();
+        assert_eq!(quic_resp.mtu, 1400);
+    }
+
+    #[tokio::test]
+    async fn untrusted_client_is_denied_in_phase_i_without_leaving_state() {
+        let (client_sk, _server_sk, registry, server, config) = make_server_setup(false);
+        let fp = generate_key_fingerprint(&client_sk.verifying_key());
+        let ch = channel(server.clone(), 21013);
+        let auth = AuthHandler::new(&config, None).unwrap();
+
+        let err = auth
+            .authenticate(&ch)
+            .await
+            .expect_err("untrusted key must be denied");
+        let deny = err
+            .downcast_ref::<anet_client_core::auth::AuthDenyError>()
+            .expect("must return AuthDenyError");
+        assert!(!deny.is_node_transient());
+        assert!(server.temp_dh_map.is_empty());
+        assert_eq!(registry.active_session_count_for_fingerprint(&fp), 0);
+    }
+
+    #[tokio::test]
+    async fn phase_i_rejects_bad_client_signature_and_noise_packets() {
+        let (client_sk, _server_sk, _registry, server, _config) = make_server_setup(true);
+        let addr = SocketAddr::from(([127, 0, 0, 1], 21014));
+
+        assert!(
+            server
+                .process_handshake_packet(Bytes::from_static(b"random-noise"), addr, "quic")
+                .await
+                .is_err()
+        );
+
+        let client_dh = StaticSecret::from([0x21u8; 32]);
+        let client_dh_pk = PublicKey::from(&client_dh);
+        let wrong_signer = SigningKey::from_bytes(&[0x77u8; 32]);
+        let bad_sig = crypto_utils::sign_data(&wrong_signer, client_dh_pk.as_bytes());
+        let bad_req = DhClientExchange {
+            public_key: client_dh_pk.as_bytes().to_vec(),
+            client_signed_dh_key: bad_sig,
+            client_public_key: client_sk.verifying_key().to_bytes().to_vec(),
+            resume_session_id: String::new(),
+        };
+
+        assert!(server.handle_dh_exchange(bad_req, addr).await.is_err());
+        assert!(server.temp_dh_map.is_empty());
+    }
+
+    #[tokio::test]
+    async fn draining_node_rejects_fresh_auth_but_allows_valid_resume() {
+        let (_client_sk, _server_sk, registry, server, config) = make_server_setup(true);
+
+        let ch1 = channel(server.clone(), 21015);
+        let auth1 = AuthHandler::new(&config, None).unwrap();
+        let (first_resp, _) = auth1.authenticate_once(&ch1).await.unwrap();
+        let first_info = ch1.authenticated.lock().unwrap().take().unwrap();
+        registry.suspend_client(first_info);
+
+        registry.set_accepting_connections(false);
+
+        let ch_fresh = channel(server.clone(), 21016);
+        let auth_fresh = AuthHandler::new(&config, None).unwrap();
+        let fresh_err = auth_fresh
+            .authenticate_once(&ch_fresh)
+            .await
+            .expect_err("draining node must reject fresh client");
+        let deny = fresh_err
+            .downcast_ref::<anet_client_core::auth::AuthDenyError>()
+            .expect("must return AuthDenyError");
+        assert!(deny.is_node_transient());
+
+        let ch_resume = channel(server, 21017);
+        let auth_resume =
+            AuthHandler::new_with_resume(&config, None, Some(first_resp.session_id.clone()))
+                .unwrap();
+        let (resumed_resp, _) = auth_resume
+            .authenticate_once(&ch_resume)
+            .await
+            .expect("suspended session must still resume while draining");
+        assert_eq!(resumed_resp.session_id, first_resp.session_id);
+        assert_eq!(resumed_resp.ip, first_resp.ip);
+    }
+
+    #[tokio::test]
+    async fn phase_iii_rejects_missing_dh_state_and_id_mismatch() {
+        use anet_common::protocol::AuthRequest;
+
+        let (client_sk, _server_sk, _registry, server, _config) = make_server_setup(true);
+        let addr = SocketAddr::from(([127, 0, 0, 1], 21018));
+
+        let missing_outer = AnetMessage {
+            content: Some(Content::EncryptedAuthRequest(EncryptedAuthRequest {
+                ciphertext: vec![0u8; 32],
+                nonce: vec![0u8; NONCE_LEN],
+            })),
+            padding: vec![],
+        };
+        let missing_pkt = server.encode_obfuscated_packet(missing_outer).unwrap();
+        assert!(
+            server
+                .process_handshake_packet(missing_pkt, addr, "quic")
+                .await
+                .is_err()
+        );
+
+        let client_dh = StaticSecret::from([0x61u8; 32]);
+        let client_dh_pk = PublicKey::from(&client_dh);
+        let sig = crypto_utils::sign_data(&client_sk, client_dh_pk.as_bytes());
+        let dh_req = DhClientExchange {
+            public_key: client_dh_pk.as_bytes().to_vec(),
+            client_signed_dh_key: sig,
+            client_public_key: client_sk.verifying_key().to_bytes().to_vec(),
+            resume_session_id: String::new(),
+        };
+        let dh_resp = server.handle_dh_exchange(dh_req, addr).await.unwrap();
+        let server_dh_pk_bytes = match dh_resp.content {
+            Some(Content::DhServerExchange(ex)) => ex.public_key,
+            other => panic!("expected DhServerExchange, got {:?}", other.is_some()),
+        };
+        let server_dh_arr: [u8; 32] = server_dh_pk_bytes.try_into().unwrap();
+        let shared = crypto_utils::derive_shared_key(
+            &client_dh.diffie_hellman(&PublicKey::from(server_dh_arr)),
+        );
+        let cipher = Cipher::new(&shared);
+        let inner = AnetMessage {
+            content: Some(Content::AuthRequest(AuthRequest {
+                client_id: "wrong-fingerprint".to_string(),
+                resume_session_id: String::new(),
+            })),
+            padding: vec![],
+        };
+        let mut raw_inner = Vec::new();
+        inner.encode(&mut raw_inner).unwrap();
+        let nonce = [0x12u8; NONCE_LEN];
+        let ct = cipher.encrypt(&nonce, Bytes::from(raw_inner)).unwrap();
+        let enc_req = EncryptedAuthRequest {
+            ciphertext: ct.to_vec(),
+            nonce: nonce.to_vec(),
+        };
+        assert!(
+            server
+                .handle_encrypted_auth(enc_req, addr, "quic")
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn transport_probe_packet_roundtrip_reflects_accepting_state() {
+        use anet_common::probe_nodes::{
+            build_transport_probe_packet, parse_transport_probe_response,
+        };
+
+        let (_client_sk, server_sk, registry, server, _config) = make_server_setup(true);
+        let server_pub_b64 = BASE64_STANDARD.encode(server_sk.verifying_key().to_bytes());
+        let (probe_pkt, probe_nonce) = build_transport_probe_packet(&server_pub_b64).unwrap();
+
+        assert!(server.is_probe_packet(&probe_pkt));
+        assert!(!server.is_probe_packet(b"not-a-probe-packet"));
+
+        let addr = SocketAddr::from(([127, 0, 0, 1], 21019));
+        let (resp_opt, auth_opt) = server
+            .process_handshake_packet(probe_pkt.clone(), addr, "quic")
+            .await
+            .unwrap();
+        assert!(auth_opt.is_none());
+        let resp_bytes = resp_opt.expect("probe must return encrypted response");
+        let parsed =
+            parse_transport_probe_response(&server_pub_b64, &resp_bytes, &probe_nonce).unwrap();
+        assert_eq!(parsed.echo_nonce, probe_nonce);
+        assert!(parsed.accepting_connections);
+
+        registry.set_accepting_connections(false);
+        let (resp_opt2, _) = server
+            .process_handshake_packet(probe_pkt, addr, "quic")
+            .await
+            .unwrap();
+        let parsed2 = parse_transport_probe_response(
+            &server_pub_b64,
+            &resp_opt2.unwrap(),
+            &probe_nonce,
+        )
+        .unwrap();
+        assert!(!parsed2.accepting_connections);
+    }
 }
 
 impl ServerAuthHandler {

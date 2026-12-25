@@ -105,3 +105,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, Verifier};
+
+    #[test]
+    fn generate_key_pair_produces_valid_keys_and_sha256_fingerprint() {
+        let (sk, vk, fp) = generate_key_pair();
+        assert_eq!(sk.verifying_key(), vk);
+
+        let sig = sk.sign(b"anet-keygen-test");
+        vk.verify(b"anet-keygen-test", &sig)
+            .expect("generated keypair must sign and verify");
+
+        let fp_bytes = BASE64_STANDARD
+            .decode(&fp)
+            .expect("fingerprint must be valid base64");
+        assert_eq!(fp_bytes.len(), 16);
+        let expected = Sha256::digest(vk.to_bytes());
+        assert_eq!(fp_bytes.as_slice(), &expected[..16]);
+
+        let (_sk2, vk2, fp2) = generate_key_pair();
+        assert_ne!(vk.to_bytes(), vk2.to_bytes());
+        assert_ne!(fp, fp2);
+    }
+}

@@ -63,3 +63,27 @@ impl DbEncryptor {
             .map_err(|e| anyhow::anyhow!("UTF-8 conversion failed: {}", e))
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn db_encryptor_roundtrip_random_nonce_and_tamper_rejection() {
+        let enc = DbEncryptor::new();
+        let secret = "user-email@example.com|secret-token";
+
+        let ct1 = enc.encrypt(secret).expect("encrypt 1");
+        let ct2 = enc.encrypt(secret).expect("encrypt 2");
+        assert_ne!(ct1, ct2);
+        assert_eq!(enc.decrypt(&ct1).expect("decrypt 1"), secret);
+        assert_eq!(enc.decrypt(&ct2).expect("decrypt 2"), secret);
+
+        assert!(enc.decrypt("not-valid-base64!!!").is_err());
+        assert!(enc.decrypt(&BASE64_STANDARD.encode([1u8; 8])).is_err());
+
+        let mut raw = BASE64_STANDARD.decode(&ct1).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0x01;
+        assert!(enc.decrypt(&BASE64_STANDARD.encode(raw)).is_err());
+    }
+}

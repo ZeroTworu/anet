@@ -1796,4 +1796,15 @@ mod tests {
             vec![(2, 0), (3, 256), (4, 6_291_456), (5, 32_768), (6, 262_144)]
         );
     }
+
+    #[test]
+    fn browser_profile_random_produces_valid_ua_and_headers() {
+        for _ in 0..8 {
+            let p = BrowserProfile::random();
+            assert!(!p.user_agent.is_empty());
+            assert!(!p.accept_language.is_empty());
+            assert!(!p.accept_encoding.is_empty());
+            assert!(!p.ws_headers_order.is_empty());
+        }
+    }
 }

@@ -32,3 +32,33 @@ fn generate_fingerprint(public_key: &VerifyingKey) -> String {
     let hash = hasher.finalize();
     BASE64_STANDARD.encode(&hash[..16])
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anet_common::crypto_utils::generate_key_fingerprint;
+
+    #[test]
+    fn generate_identity_matches_common_fingerprint_and_keypair() {
+        let id1 = generate_identity();
+        let id2 = generate_identity();
+        assert_ne!(id1.private_key, id2.private_key);
+        assert_ne!(id1.fingerprint, id2.fingerprint);
+
+        let sk_bytes: [u8; 32] = BASE64_STANDARD
+            .decode(&id1.private_key)
+            .unwrap()
+            .try_into()
+            .expect("private key must be 32 bytes");
+        let pk_bytes: [u8; 32] = BASE64_STANDARD
+            .decode(&id1.public_key)
+            .unwrap()
+            .try_into()
+            .expect("public key must be 32 bytes");
+
+        let sk = SigningKey::from_bytes(&sk_bytes);
+        let vk = VerifyingKey::from_bytes(&pk_bytes).unwrap();
+        assert_eq!(sk.verifying_key(), vk);
+        assert_eq!(id1.fingerprint, generate_key_fingerprint(&vk));
+    }
+}

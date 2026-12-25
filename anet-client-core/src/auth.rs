@@ -763,5 +763,250 @@ mod tests {
         assert_eq!(auth_err.message, "Учетная запись заблокирована");
         assert!(!auth_err.is_node_transient());
     }
+
+    struct ScriptedServerChannel {
+        server_signing: SigningKey,
+        server_pub_bytes: Vec<u8>,
+        server_dh_secret: StaticSecret,
+        shared_key: Mutex<Option<[u8; 32]>>,
+        outgoing: Mutex<VecDeque<Bytes>>,
+        fail_first_recv: AtomicBool,
+        inject_noise: bool,
+        auth_response: AuthResponse,
+        send_count: AtomicUsize,
+    }
+
+    impl ScriptedServerChannel {
+        fn new(
+            server_signing: SigningKey,
+            auth_response: AuthResponse,
+            fail_first_recv: bool,
+            inject_noise: bool,
+        ) -> Self {
+            let server_pub_bytes = server_signing.verifying_key().to_bytes().to_vec();
+            Self {
+                server_signing,
+                server_pub_bytes,
+                server_dh_secret: StaticSecret::from([0x31u8; 32]),
+                shared_key: Mutex::new(None),
+                outgoing: Mutex::new(VecDeque::new()),
+                fail_first_recv: AtomicBool::new(fail_first_recv),
+                inject_noise,
+                auth_response,
+                send_count: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl AuthChannel for ScriptedServerChannel {
+        async fn send(&self, data: Bytes, _frag: &FragmentConfig) -> Result<()> {
+            self.send_count.fetch_add(1, Ordering::SeqCst);
+            let hs_cipher = crypto_utils::create_handshake_cipher(&self.server_pub_bytes);
+            let (nonce, ct) = data.split_at(NONCE_LEN);
+            let plain = hs_cipher.decrypt(nonce, Bytes::copy_from_slice(ct))?;
+            let msg: AnetMessage = Message::decode(plain)?;
+
+            let mut out = self.outgoing.lock().await;
+            if self.inject_noise {
+                out.push_back(Bytes::from_static(b"unparseable-noise-packet-1234567890"));
+            }
+
+            match msg.content {
+                Some(Content::DhClientExchange(dh)) => {
+                    let client_vk_bytes: [u8; 32] = dh.client_public_key.try_into().unwrap();
+                    let client_vk = VerifyingKey::from_bytes(&client_vk_bytes).unwrap();
+                    let mut signed = dh.public_key.clone();
+                    if !dh.resume_session_id.is_empty() {
+                        signed.extend_from_slice(dh.resume_session_id.as_bytes());
+                    }
+                    crypto_utils::verify_signature(&client_vk, &signed, &dh.client_signed_dh_key)
+                        .expect("client Phase I signature must verify");
+
+                    let client_dh_arr: [u8; 32] = dh.public_key.try_into().unwrap();
+                    let client_dh_pk = PublicKey::from(client_dh_arr);
+                    let shared_secret = self.server_dh_secret.diffie_hellman(&client_dh_pk);
+                    *self.shared_key.lock().await = Some(derive_shared_key(&shared_secret));
+
+                    let server_dh_pk = PublicKey::from(&self.server_dh_secret);
+                    let sig = sign_data(&self.server_signing, server_dh_pk.as_bytes());
+                    let resp = AnetMessage {
+                        content: Some(Content::DhServerExchange(DhServerExchange {
+                            public_key: server_dh_pk.as_bytes().to_vec(),
+                            server_signed_dh_key: sig,
+                        })),
+                        padding: vec![],
+                    };
+                    out.push_back(encrypt_handshake_msg(&self.server_pub_bytes, &resp));
+                }
+                Some(Content::EncryptedAuthRequest(enc_req)) => {
+                    let sk = self.shared_key.lock().await.expect("shared_key must exist");
+                    let req_cipher = Cipher::new(&sk);
+                    let req_plain = req_cipher
+                        .decrypt(&enc_req.nonce, Bytes::from(enc_req.ciphertext))
+                        .expect("Phase III decrypt must succeed");
+                    let inner: AnetMessage = Message::decode(req_plain)?;
+                    assert!(matches!(inner.content, Some(Content::AuthRequest(_))));
+
+                    let inner_resp = AnetMessage {
+                        content: Some(Content::AuthResponse(self.auth_response.clone())),
+                        padding: vec![],
+                    };
+                    let mut raw_inner = Vec::new();
+                    inner_resp.encode(&mut raw_inner)?;
+                    let inner_nonce = [0x44u8; NONCE_LEN];
+                    let inner_ct = req_cipher.encrypt(&inner_nonce, Bytes::from(raw_inner))?;
+                    let outer = AnetMessage {
+                        content: Some(Content::EncryptedAuthResponse(EncryptedAuthResponse {
+                            ciphertext: inner_ct.to_vec(),
+                            nonce: inner_nonce.to_vec(),
+                        })),
+                        padding: vec![],
+                    };
+                    out.push_back(encrypt_handshake_msg(&self.server_pub_bytes, &outer));
+                }
+                other => panic!("Unexpected message in ScriptedServerChannel: {:?}", other.is_some()),
+            }
+            Ok(())
+        }
+
+        async fn recv(&self, _timeout: Duration) -> Result<Bytes> {
+            if self.fail_first_recv.swap(false, Ordering::SeqCst) {
+                self.outgoing.lock().await.clear();
+                return Err(anyhow::anyhow!("transient network glitch"));
+            }
+            let mut out = self.outgoing.lock().await;
+            out.pop_front()
+                .ok_or_else(|| anyhow::anyhow!("No scripted response"))
+        }
+    }
+
+    #[test]
+    fn test_auth_handler_init_validation_and_server_key_override() {
+        let client_signing = SigningKey::from_bytes(&[15u8; 32]);
+        let server_signing = SigningKey::from_bytes(&[25u8; 32]);
+        let override_signing = SigningKey::from_bytes(&[35u8; 32]);
+
+        let mut cfg = CoreConfig::default();
+        cfg.keys.private_key = BASE64_STANDARD.encode(client_signing.to_bytes());
+        assert!(AuthHandler::new(&cfg, None).is_err());
+
+        cfg.keys.server_pub_key = "not-base64!!!".to_string();
+        assert!(AuthHandler::new(&cfg, None).is_err());
+
+        cfg.keys.server_pub_key = BASE64_STANDARD.encode([1u8; 16]);
+        assert!(AuthHandler::new(&cfg, None).is_err());
+
+        cfg.keys.server_pub_key = BASE64_STANDARD.encode(server_signing.verifying_key().to_bytes());
+        let override_b64 = BASE64_STANDARD.encode(override_signing.verifying_key().to_bytes());
+        let handler = AuthHandler::new(&cfg, Some(&override_b64)).expect("override key must work");
+        assert_eq!(
+            handler.client_id,
+            generate_key_fingerprint(&client_signing.verifying_key())
+        );
+        assert_eq!(
+            handler.server_pub_key_bytes,
+            override_signing.verifying_key().to_bytes()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_client_full_handshake_ignores_noise_and_derives_shared_key() {
+        let (handler, server_signing, _) = make_test_handler_and_server_key();
+        let expected_resp = AuthResponse {
+            ip: "10.99.0.5".to_string(),
+            netmask: "255.255.255.0".to_string(),
+            gateway: "10.99.0.1".to_string(),
+            mtu: 1380,
+            session_id: "sess-client-ok".to_string(),
+            nonce_prefix: vec![0xAA, 0xBB, 0xCC, 0xDD],
+            quic_cert: b"-----BEGIN CERTIFICATE-----
+TEST
+-----END CERTIFICATE-----".to_vec(),
+            ..Default::default()
+        };
+        let channel = ScriptedServerChannel::new(server_signing, expected_resp.clone(), false, true);
+
+        let (resp, client_key) = handler
+            .authenticate_once(&channel)
+            .await
+            .expect("full client handshake must succeed");
+        let server_key = channel.shared_key.lock().await.unwrap();
+        assert_eq!(client_key, server_key);
+        assert_eq!(resp.ip, expected_resp.ip);
+        assert_eq!(resp.session_id, expected_resp.session_id);
+        assert_eq!(resp.nonce_prefix, expected_resp.nonce_prefix);
+        assert_eq!(resp.mtu, 1380);
+        assert_eq!(channel.send_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_phase_ii_rejects_bad_server_signature() {
+        let (handler, _real_server_signing, server_pub_bytes) = make_test_handler_and_server_key();
+        let wrong_server_signing = SigningKey::from_bytes(&[99u8; 32]);
+        let server_dh_secret = StaticSecret::from([0x51u8; 32]);
+        let server_dh_pub = PublicKey::from(&server_dh_secret);
+        let bad_sig = sign_data(&wrong_server_signing, server_dh_pub.as_bytes());
+
+        let spoofed_ii = AnetMessage {
+            content: Some(Content::DhServerExchange(DhServerExchange {
+                public_key: server_dh_pub.as_bytes().to_vec(),
+                server_signed_dh_key: bad_sig,
+            })),
+            padding: vec![],
+        };
+        let pkt = encrypt_handshake_msg(&server_pub_bytes, &spoofed_ii);
+        let channel = MockAuthChannel::new(vec![pkt]);
+
+        let err = handler
+            .authenticate_once(&channel)
+            .await
+            .expect_err("Phase II with bad server signature must fail");
+        assert!(err.downcast_ref::<AuthDenyError>().is_none());
+        assert_eq!(channel.send_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_phase_iv_rejects_empty_quic_cert() {
+        let (handler, server_signing, _) = make_test_handler_and_server_key();
+        let empty_cert_resp = AuthResponse {
+            ip: "10.99.0.6".to_string(),
+            session_id: "sess-no-cert".to_string(),
+            quic_cert: Vec::new(),
+            ..Default::default()
+        };
+        let channel = ScriptedServerChannel::new(server_signing, empty_cert_resp, false, false);
+
+        let err = handler
+            .authenticate_once(&channel)
+            .await
+            .expect_err("Empty quic_cert in AuthResponse must fail");
+        assert!(err.downcast_ref::<AuthDenyError>().is_none());
+        assert_eq!(channel.send_count.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_authenticate_retries_transient_recv_error_and_succeeds() {
+        let (handler, server_signing, _) = make_test_handler_and_server_key();
+        let expected_resp = AuthResponse {
+            ip: "10.99.0.7".to_string(),
+            session_id: "sess-retry-ok".to_string(),
+            quic_cert: b"CERT".to_vec(),
+            ..Default::default()
+        };
+        let channel = ScriptedServerChannel::new(server_signing, expected_resp, true, false);
+
+        let (resp, client_key) = tokio::time::timeout(
+            Duration::from_secs(3),
+            handler.authenticate(&channel),
+        )
+        .await
+        .expect("retry auth timed out")
+        .expect("retry auth should succeed on second attempt");
+
+        assert_eq!(resp.session_id, "sess-retry-ok");
+        assert_eq!(client_key, channel.shared_key.lock().await.unwrap());
+        assert_eq!(channel.send_count.load(Ordering::SeqCst), 3);
+    }
 }
 
