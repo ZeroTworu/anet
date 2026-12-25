@@ -467,6 +467,20 @@ pub fn percent_encode_path_segments(path: &str) -> String {
     out
 }
 
+pub fn percent_encode_path_flat(path: &str) -> String {
+    let trimmed = path.trim_start_matches('/');
+    let mut out = String::with_capacity(trimmed.len() + 8);
+    for b in trimmed.bytes() {
+        let safe = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if safe {
+            out.push(b as char);
+        } else {
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 pub fn parse_dsn_query_pairs(dsn: &str) -> Vec<(String, String)> {
     let Ok(parsed) = url::Url::parse(dsn) else {
         return Vec::new();
@@ -616,9 +630,11 @@ const UPLOAD_MODE_QUERY_TOKEN: u8 = 1;
 const UPLOAD_MODE_QUERY_ACCESS_TOKEN: u8 = 2;
 const UPLOAD_MODE_PLAIN: u8 = 3;
 
-const DOWNLOAD_MODE_BEARER: u8 = 0;
-const DOWNLOAD_MODE_QUERY_TOKEN: u8 = 1;
+const DOWNLOAD_MODE_QUERY_CLIENT_TOKEN: u8 = 0;
+const DOWNLOAD_MODE_QUERY_CLIENT_TOKEN_FLAT: u8 = 1;
 const DOWNLOAD_MODE_QUERY_ACCESS_TOKEN: u8 = 2;
+const DOWNLOAD_MODE_BEARER: u8 = 3;
+const DOWNLOAD_MODE_BEARER_FLAT: u8 = 4;
 
 #[derive(Clone)]
 pub struct MaildCloudClient {
@@ -656,8 +672,8 @@ impl MaildCloudClient {
             profile,
             token_state: Arc::new(Mutex::new(None)),
             shard_state: Arc::new(Mutex::new(None)),
-            upload_mode: Arc::new(AtomicU8::new(UPLOAD_MODE_BEARER)),
-            download_mode: Arc::new(AtomicU8::new(DOWNLOAD_MODE_BEARER)),
+            upload_mode: Arc::new(AtomicU8::new(UPLOAD_MODE_QUERY_TOKEN)),
+            download_mode: Arc::new(AtomicU8::new(DOWNLOAD_MODE_QUERY_CLIENT_TOKEN)),
         })
     }
 
@@ -728,6 +744,36 @@ impl MaildCloudClient {
         }
         let first_non_ws = body.iter().copied().find(|b| !b.is_ascii_whitespace());
         first_non_ws == Some(b'<')
+    }
+
+    fn detect_html_challenge(
+        status: StatusCode,
+        headers: &reqwest::header::HeaderMap,
+        body: &[u8],
+    ) -> bool {
+        if !Self::detect_html_captcha(headers, body) {
+            return false;
+        }
+        if status == StatusCode::NOT_FOUND {
+            let sample = String::from_utf8_lossy(&body[..body.len().min(2048)]).to_ascii_lowercase();
+            return sample.contains("captcha")
+                || sample.contains("challenge")
+                || sample.contains("smartcaptcha")
+                || sample.contains("recaptcha")
+                || sample.contains("hcaptcha")
+                || sample.contains("showcaptcha");
+        }
+        true
+    }
+
+    fn html_preview(body: &[u8]) -> String {
+        let raw = String::from_utf8_lossy(&body[..body.len().min(240)]);
+        raw.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(140)
+            .collect()
     }
 
     pub async fn get_access_token(&self, force_refresh: bool) -> std::result::Result<String, MaildApiError> {
@@ -1187,6 +1233,7 @@ impl MaildCloudClient {
         };
         req = self
             .apply_shard_headers(req)
+            .header("Accept", "*/*")
             .header("Content-Type", "application/octet-stream")
             .body(payload);
         let resp = req
@@ -1290,26 +1337,37 @@ impl MaildCloudClient {
     async fn get_download_raw(
         &self,
         download_base: &str,
-        rel_encoded: &str,
+        rel_segments: &str,
+        rel_flat: &str,
         mode: u8,
         token: &str,
     ) -> std::result::Result<(StatusCode, reqwest::header::HeaderMap, Bytes), MaildApiError> {
-        let base_url = format!("{download_base}{rel_encoded}");
         let req = match mode {
-            DOWNLOAD_MODE_QUERY_TOKEN => {
-                let q = encode_form_pairs(&[("token", token)]);
-                self.http.get(format!("{base_url}?{q}"))
+            DOWNLOAD_MODE_QUERY_CLIENT_TOKEN => {
+                let q = encode_form_pairs(&[("client_id", MAILD_OAUTH_CLIENT_ID), ("token", token)]);
+                self.http.get(format!("{download_base}{rel_segments}?{q}"))
+            }
+            DOWNLOAD_MODE_QUERY_CLIENT_TOKEN_FLAT => {
+                let q = encode_form_pairs(&[("client_id", MAILD_OAUTH_CLIENT_ID), ("token", token)]);
+                self.http.get(format!("{download_base}{rel_flat}?{q}"))
             }
             DOWNLOAD_MODE_QUERY_ACCESS_TOKEN => {
                 let q = encode_form_pairs(&[("access_token", token)]);
-                self.http.get(format!("{base_url}?{q}"))
+                self.http.get(format!("{download_base}{rel_segments}?{q}"))
             }
+            DOWNLOAD_MODE_BEARER_FLAT => self
+                .http
+                .get(format!("{download_base}{rel_flat}"))
+                .header("Authorization", format!("Bearer {token}")),
             _ => self
                 .http
-                .get(base_url)
+                .get(format!("{download_base}{rel_segments}"))
                 .header("Authorization", format!("Bearer {token}")),
         };
-        let req = self.apply_shard_headers(req);
+        let req = self
+            .apply_shard_headers(req)
+            .header("Accept", "*/*")
+            .header("Content-Type", "application/octet-stream");
         let resp = req
             .send()
             .await
@@ -1325,21 +1383,22 @@ impl MaildCloudClient {
 
     pub async fn download_chunk(&self, remote_path: &str) -> std::result::Result<Bytes, MaildApiError> {
         let (_, _, download_base) = self.get_shards(false).await?;
-        let rel_encoded = percent_encode_path_segments(remote_path);
+        let rel_segments = percent_encode_path_segments(remote_path);
+        let rel_flat = percent_encode_path_flat(remote_path);
         let mut token = self.get_access_token(false).await?;
-        let mut cur_mode = self.download_mode.load(Ordering::Relaxed);
+        let start_mode = self.download_mode.load(Ordering::Relaxed);
+        let mut cur_mode = start_mode;
         let mut refreshed = false;
-
-        for attempt in 0..4u8 {
+        let mut last_not_found_preview = String::new();
+        for attempt in 0..6u8 {
             let (status, headers, raw) = self
-                .get_download_raw(&download_base, &rel_encoded, cur_mode, &token)
+                .get_download_raw(&download_base, &rel_segments, &rel_flat, cur_mode, &token)
                 .await?;
-
-            if Self::detect_html_captcha(&headers, &raw) {
+            if Self::detect_html_challenge(status, &headers, &raw) {
                 return Err(MaildApiError::RateLimited {
                     status: status.as_u16(),
                     is_captcha: true,
-                    message: "download shard HTML challenge".to_string(),
+                    message: format!("download shard HTML challenge ({})", Self::html_preview(&raw)),
                 });
             }
             if status == StatusCode::TOO_MANY_REQUESTS {
@@ -1349,9 +1408,6 @@ impl MaildCloudClient {
                     message: "download shard HTTP 429".to_string(),
                 });
             }
-            if status == StatusCode::NOT_FOUND {
-                return Err(MaildApiError::NotFound(remote_path.to_string()));
-            }
             if status.is_server_error() {
                 self.invalidate_shards().await;
                 return Err(MaildApiError::ShardError(format!(
@@ -1360,27 +1416,44 @@ impl MaildCloudClient {
             }
             if matches!(
                 status,
-                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST
-            ) && attempt < 3
-            {
-                if status == StatusCode::UNAUTHORIZED && !refreshed {
-                    refreshed = true;
-                    token = self.get_access_token(true).await?;
-                } else {
-                    cur_mode = (cur_mode + 1) % 3;
-                    self.download_mode.store(cur_mode, Ordering::Relaxed);
+                StatusCode::UNAUTHORIZED
+                    | StatusCode::FORBIDDEN
+                    | StatusCode::BAD_REQUEST
+                    | StatusCode::NOT_FOUND
+            ) {
+                if status == StatusCode::NOT_FOUND {
+                    last_not_found_preview = Self::html_preview(&raw);
                 }
-                continue;
+                if attempt < 5 {
+                    if status == StatusCode::UNAUTHORIZED && !refreshed {
+                        refreshed = true;
+                        token = self.get_access_token(true).await?;
+                    } else {
+                        cur_mode = (cur_mode + 1) % 5;
+                    }
+                    continue;
+                }
+                if status == StatusCode::NOT_FOUND {
+                    return Err(MaildApiError::NotFound(format!(
+                        "{remote_path} (last_mode={cur_mode}, body={last_not_found_preview})"
+                    )));
+                }
+                return Err(MaildApiError::AuthFailed(format!(
+                    "download shard HTTP {status} (mode={cur_mode}): {}",
+                    Self::html_preview(&raw)
+                )));
             }
             if !status.is_success() {
-                let preview = String::from_utf8_lossy(&raw[..raw.len().min(160)]);
                 return Err(MaildApiError::Other(format!(
-                    "download shard HTTP {status}: {preview}"
+                    "download shard HTTP {status}: {}",
+                    Self::html_preview(&raw)
                 )));
+            }
+            if cur_mode != start_mode {
+                self.download_mode.store(cur_mode, Ordering::Relaxed);
             }
             return Ok(raw);
         }
-
         warn!("[MaildCloudClient] Download exhausted retries for {remote_path}");
         Err(MaildApiError::AuthFailed(format!(
             "download exhausted retries for {remote_path}"
@@ -1510,5 +1583,38 @@ mod tests {
         assert_eq!(single.len(), 1);
         assert_eq!(single[0].email, "alice@inbox.ru");
         assert_eq!(single[0].app_password, "secret");
+    }
+
+    #[test]
+    fn path_encoding_and_html_challenge_distinguish_plain_404() {
+        assert_eq!(
+            percent_encode_path_segments("/Archive/Sync/file 1.dat"),
+            "Archive/Sync/file%201.dat"
+        );
+        assert_eq!(
+            percent_encode_path_flat("/Archive/Sync/file 1.dat"),
+            "Archive%2FSync%2Ffile%201.dat"
+        );
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::CONTENT_TYPE,
+            reqwest::header::HeaderValue::from_static("text/html"),
+        );
+        let nginx_404 = b"<html><head><title>404 Not Found</title></head></html>";
+        assert!(!MaildCloudClient::detect_html_challenge(
+            StatusCode::NOT_FOUND,
+            &headers,
+            nginx_404
+        ));
+        assert!(MaildCloudClient::detect_html_challenge(
+            StatusCode::OK,
+            &headers,
+            b"<html><body>captcha required</body></html>"
+        ));
+        assert!(MaildCloudClient::detect_html_challenge(
+            StatusCode::NOT_FOUND,
+            &headers,
+            b"<html><body>showcaptcha</body></html>"
+        ));
     }
 }

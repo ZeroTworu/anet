@@ -125,6 +125,7 @@ struct AccountScheduler {
     up_dir_to_session: DashMap<String, String>,
     pending_hs: DashMap<String, PendingHandshake>,
     server_reply_files: DashMap<String, Instant>,
+    failed_candidates: DashMap<String, (String, u64, i64, Instant, u32)>,
 }
 
 impl AccountScheduler {
@@ -148,6 +149,7 @@ impl AccountScheduler {
             up_dir_to_session: DashMap::new(),
             pending_hs: DashMap::new(),
             server_reply_files: DashMap::new(),
+            failed_candidates: DashMap::new(),
         }
     }
 
@@ -809,8 +811,19 @@ async fn run_account_scheduler_loop(
                         if entry.size < MIN_HANDSHAKE_LEN as u64 || entry.size > 65536 {
                             continue;
                         }
+                        if let Some(prev) = scheduler.failed_candidates.get(&entry.name) {
+                            let (ref h, sz, mt, retry_at, _) = *prev;
+                            if h == entry.hash
+                                && sz == entry.size
+                                && mt == entry.mtime
+                                && Instant::now() < retry_at
+                            {
+                                continue;
+                            }
+                        }
                         match scheduler.client.download_chunk(&entry.home).await {
                             Ok(raw) => {
+                                scheduler.failed_candidates.remove(&entry.name);
                                 if let Some(client_dh_pub) = auth_handler.peek_dh_client_pub(&raw) {
                                     let _ = scheduler.client.remove_path(&entry.home).await;
                                     if raw.len() < NONCE_LEN {
@@ -822,7 +835,6 @@ async fn run_account_scheduler_loop(
                                     let p3_name = derive_hs_filename(&eph_secret, &naming, b"p3");
                                     let p4_name = derive_hs_filename(&eph_secret, &naming, b"p4");
                                     let fake_addr = virtual_addr_from_token(&client_dh_pub, safe_base_ip);
-
                                     match auth_handler
                                         .process_handshake_packet(raw, fake_addr, "maild")
                                         .await
@@ -851,10 +863,35 @@ async fn run_account_scheduler_loop(
                                         }
                                         Ok((None, _)) => {}
                                         Err(e) => {
+                                            let fails = scheduler
+                                                .failed_candidates
+                                                .get(&entry.name)
+                                                .map(|v| v.4.saturating_add(1))
+                                                .unwrap_or(1);
+                                            let wait = Duration::from_secs((5u64 << fails.min(3)).min(60));
+                                            scheduler.failed_candidates.insert(
+                                                entry.name.clone(),
+                                                (entry.hash, entry.size, entry.mtime, Instant::now() + wait, fails),
+                                            );
                                             warn!("[Maild Auth][Acc #{}] Phase 1 rejected for {}: {e:#}", scheduler.account_idx, entry.name);
                                         }
                                     }
                                 } else {
+                                    let fails = scheduler
+                                        .failed_candidates
+                                        .get(&entry.name)
+                                        .map(|v| v.4.saturating_add(1))
+                                        .unwrap_or(1);
+                                    scheduler.failed_candidates.insert(
+                                        entry.name.clone(),
+                                        (
+                                            entry.hash,
+                                            entry.size,
+                                            entry.mtime,
+                                            Instant::now() + Duration::from_secs(60),
+                                            fails,
+                                        ),
+                                    );
                                     warn!(
                                         "[Maild Auth][Acc #{}] Candidate {} ({} B) failed ASTP peek_dh_client_pub (key mismatch or non-handshake file)",
                                         scheduler.account_idx,
@@ -864,10 +901,34 @@ async fn run_account_scheduler_loop(
                                 }
                             }
                             Err(e) => {
-                                warn!(
-                                    "[Maild Auth][Acc #{}] Candidate download failed for {}: {e}",
-                                    scheduler.account_idx, entry.home
+                                let prev_fails = scheduler
+                                    .failed_candidates
+                                    .get(&entry.name)
+                                    .filter(|v| v.0 == entry.hash && v.1 == entry.size && v.2 == entry.mtime)
+                                    .map(|v| v.4)
+                                    .unwrap_or(0);
+                                let fails = prev_fails.saturating_add(1);
+                                let wait_secs = (3u64 << prev_fails.min(4)).min(48);
+                                let is_rate_limited = e.is_rate_limit_or_captcha();
+                                scheduler.failed_candidates.insert(
+                                    entry.name.clone(),
+                                    (
+                                        entry.hash,
+                                        entry.size,
+                                        entry.mtime,
+                                        Instant::now() + Duration::from_secs(wait_secs),
+                                        fails,
+                                    ),
                                 );
+                                warn!(
+                                    "[Maild Auth][Acc #{}] Candidate download failed for {} (retry in {}s): {e}",
+                                    scheduler.account_idx, entry.home, wait_secs
+                                );
+                                if is_rate_limited {
+                                    next_root_poll =
+                                        Instant::now() + throttle_backoff.max(Duration::from_secs(3));
+                                    break;
+                                }
                             }
                         }
                     }
@@ -902,6 +963,9 @@ async fn run_account_scheduler_loop(
                 }
                 keep
             });
+            scheduler
+                .failed_candidates
+                .retain(|_, (_, _, _, retry_at, _)| Instant::now() < *retry_at + Duration::from_secs(60));
             for fname in expired_replies {
                 let _ = scheduler.client.remove_path(&naming.join_root(&fname)).await;
             }
