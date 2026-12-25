@@ -1,4 +1,5 @@
 use bytes::{BufMut, Bytes, BytesMut};
+use log::warn;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -375,7 +376,11 @@ impl DohReassemblyQueue {
             }
             // Gap has timed out while higher sequences were received: advance past dead gap
             self.gap_seen_at.remove(&(session_id, next));
-            self.packets.remove(&(session_id, next));
+            let had_partial = self.packets.remove(&(session_id, next)).is_some();
+            warn!(
+                "[DoH Chunking] Session {:08x} uplink gap seq={} skipped after {:?} timeout (high_seen={}, had_partial={})",
+                session_id, next, self.gap_skip_timeout, high_seen, had_partial
+            );
             *cur = next;
         }
     }
@@ -411,7 +416,15 @@ impl DohReassemblyQueue {
         });
 
         let idx = header.chunk_index as usize;
-        if idx < entry.chunks.len() && entry.chunks[idx].is_none() {
+        if idx >= entry.chunks.len() {
+            warn!(
+                "[DoH Chunking] Session {:08x} seq={} chunk_idx={} out of bounds (chunks_len={})",
+                header.session_id,
+                header.sequence,
+                idx,
+                entry.chunks.len()
+            );
+        } else if entry.chunks[idx].is_none() {
             entry.chunks[idx] = Some(payload);
             entry.received_count += 1;
         }
@@ -479,7 +492,18 @@ impl DohReassemblyQueue {
     pub fn cleanup(&mut self) {
         let now = Instant::now();
         let timeout = self.timeout;
-        self.packets.retain(|_, v| now.duration_since(v.created_at) <= timeout);
+        let before_pkts = self.packets.len();
+        self.packets.retain(|&(sid, seq), v| {
+            let keep = now.duration_since(v.created_at) <= timeout;
+            if !keep {
+                warn!(
+                    "[DoH Chunking] Dropping expired incomplete uplink packet sid={:08x} seq={} ({}/{} chunks) after {:?}",
+                    sid, seq, v.received_count, v.total_chunks, timeout
+                );
+            }
+            keep
+        });
+        let _ = before_pkts;
         self.completed.retain(|_, created_at| now.duration_since(*created_at) <= timeout);
         self.gap_seen_at.retain(|_, created_at| now.duration_since(*created_at) <= timeout);
     }

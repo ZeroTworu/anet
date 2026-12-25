@@ -50,6 +50,16 @@ struct DohRxState {
     dl_min_fast_ms: u64,
     current_dl_rto: Duration,
     current_dl_fast_rto: Duration,
+    dropped_prio_overflow: u64,
+    dropped_bulk_overflow: u64,
+    dropped_codel_expired: u64,
+    dropped_dl_arq_retries: u64,
+    dropped_dl_window_evict: u64,
+    dropped_dl_frags_ttl: u64,
+    dropped_dl_oversize: u64,
+    total_dl_sent: u64,
+    total_dl_retrans: u64,
+    total_dl_acked: u64,
 }
 
 impl DohRxState {
@@ -80,6 +90,16 @@ impl DohRxState {
             dl_min_fast_ms: min_fast_ms,
             current_dl_rto: Duration::from_millis(init_rto_ms),
             current_dl_fast_rto: Duration::from_millis(init_fast_ms),
+            dropped_prio_overflow: 0,
+            dropped_bulk_overflow: 0,
+            dropped_codel_expired: 0,
+            dropped_dl_arq_retries: 0,
+            dropped_dl_window_evict: 0,
+            dropped_dl_frags_ttl: 0,
+            dropped_dl_oversize: 0,
+            total_dl_sent: 0,
+            total_dl_retrans: 0,
+            total_dl_acked: 0,
         }
     }
 
@@ -121,12 +141,15 @@ impl DohRxState {
                     rtt_samples.push(now.duration_since(frame.sent_at).as_millis() as f64);
                 }
             }
+            let before = self.inflight_dl.len();
             self.inflight_dl.retain(|&seq, _| seq > cum);
+            self.total_dl_acked += before.saturating_sub(self.inflight_dl.len()) as u64;
         }
         for bit in 0..16u32 {
             if (sack_bitmap & (1u16 << bit)) != 0 {
                 let sacked_seq = ack_seq.wrapping_add(1 + bit);
                 if let Some(frame) = self.inflight_dl.remove(&sacked_seq) {
+                    self.total_dl_acked += 1;
                     if frame.retries == 0 {
                         rtt_samples.push(now.duration_since(frame.sent_at).as_millis() as f64);
                     }
@@ -176,21 +199,39 @@ fn hash_qname(qname: &str) -> u64 {
 }
 
 static LAST_TUN_DROP_LOG_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_UNKNOWN_UL_LOG_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_UNKNOWN_POLL_LOG_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_FRAG_STALL_LOG_MS: AtomicU64 = AtomicU64::new(0);
 
-fn warn_tun_tx_full(session_id: u32) {
+fn should_log_throttled(slot: &AtomicU64, interval_ms: u64) -> bool {
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
-    let prev = LAST_TUN_DROP_LOG_MS.load(Ordering::Relaxed);
-    if now_ms.saturating_sub(prev) >= 5_000
-        && LAST_TUN_DROP_LOG_MS
+    let prev = slot.load(Ordering::Relaxed);
+    now_ms.saturating_sub(prev) >= interval_ms
+        && slot
             .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
-    {
+}
+
+fn warn_tun_tx_full(session_id: u32) {
+    if should_log_throttled(&LAST_TUN_DROP_LOG_MS, 2_000) {
         warn!(
             "[DoH-DNS] TUN inbound channel full, dropping uplink packet for session {:08x}",
             session_id
+        );
+    }
+}
+
+async fn send_udp_resp(socket: &UdpSocket, resp: &[u8], remote_addr: SocketAddr, ctx: &str) {
+    if let Err(e) = socket.send_to(resp, remote_addr).await {
+        warn!(
+            "[DoH-DNS] UDP send_to ({}) to {} failed ({}B): {:#}",
+            ctx,
+            remote_addr,
+            resp.len(),
+            anyhow::Error::from(e)
         );
     }
 }
@@ -234,6 +275,7 @@ fn create_doh_session(
 
     let weak_sess = Arc::downgrade(&session);
     let feeder_cfg = doh_cfg.clone();
+    let feeder_sid = u32::from_be_bytes(client_info.nonce_prefix);
     tokio::spawn(async move {
         while let Some(first_pkt) = rx_router.recv().await {
             let Some(sess) = weak_sess.upgrade() else {
@@ -242,18 +284,18 @@ fn create_doh_session(
             {
                 let mut state = sess.rx_state.lock().await;
                 let now = Instant::now();
-                enqueue_classified_packet(&mut state, first_pkt, now, &feeder_cfg);
+                enqueue_classified_packet(&mut state, feeder_sid, first_pkt, now, &feeder_cfg);
                 let mut drained = 1usize;
                 while drained < 64 {
                     match rx_router.try_recv() {
                         Ok(pkt) => {
-                            enqueue_classified_packet(&mut state, pkt, now, &feeder_cfg);
+                            enqueue_classified_packet(&mut state, feeder_sid, pkt, now, &feeder_cfg);
                             drained += 1;
                         }
                         Err(_) => break,
                     }
                 }
-                prune_expired_bulk(&mut state, now, feeder_cfg.effective_codel_max_sojourn());
+                prune_expired_bulk(&mut state, feeder_sid, now, feeder_cfg.effective_codel_max_sojourn());
             }
             sess.data_notify.notify_waiters();
         }
@@ -421,18 +463,28 @@ fn clamp_tcp_mss(pkt: &mut [u8], max_mss: u16) {
     pkt[tcp_start + 17] = csum_bytes[1];
 }
 
-fn prune_expired_bulk(state: &mut DohRxState, now: Instant, codel_max: Duration) {
+fn prune_expired_bulk(state: &mut DohRxState, session_id: u32, now: Instant, codel_max: Duration) {
+    let mut dropped = 0u64;
     while let Some((_, ts)) = state.bulk_queue.front() {
         if now.duration_since(*ts) > codel_max {
             state.bulk_queue.pop_front();
+            dropped += 1;
         } else {
             break;
         }
+    }
+    if dropped > 0 {
+        state.dropped_codel_expired += dropped;
+        warn!(
+            "[DoH-DNS] Session {:08x} CoDel dropped {} expired downlink bulk packet(s) (sojourn > {:?}, total_codel_drops={})",
+            session_id, dropped, codel_max, state.dropped_codel_expired
+        );
     }
 }
 
 fn enqueue_classified_packet(
     state: &mut DohRxState,
+    session_id: u32,
     raw_pkt: Bytes,
     now: Instant,
     doh_cfg: &DohServerConfig,
@@ -447,26 +499,56 @@ fn enqueue_classified_packet(
     if is_priority_packet(&pkt) {
         if state.prio_queue.len() >= max_prio {
             state.prio_queue.pop_front();
+            state.dropped_prio_overflow += 1;
+            if state.dropped_prio_overflow == 1 || state.dropped_prio_overflow % 25 == 0 {
+                warn!(
+                    "[DoH-DNS] Session {:08x} downlink PRIO queue overflow (cap={}, total_prio_drops={})",
+                    session_id, max_prio, state.dropped_prio_overflow
+                );
+            }
         }
         state.prio_queue.push_back((pkt, now));
     } else {
-        prune_expired_bulk(state, now, codel_max);
+        prune_expired_bulk(state, session_id, now, codel_max);
         if state.bulk_queue.len() >= max_bulk {
             state.bulk_queue.pop_front();
+            state.dropped_bulk_overflow += 1;
+            if state.dropped_bulk_overflow == 1 || state.dropped_bulk_overflow % 50 == 0 {
+                warn!(
+                    "[DoH-DNS] Session {:08x} downlink BULK queue overflow (cap={}, total_bulk_drops={})",
+                    session_id, max_bulk, state.dropped_bulk_overflow
+                );
+            }
         }
         state.bulk_queue.push_back((pkt, now));
     }
 }
 
-fn pop_next_packet(state: &mut DohRxState, codel_max: Duration) -> Option<(Bytes, bool)> {
+fn pop_next_packet(state: &mut DohRxState, session_id: u32, codel_max: Duration) -> Option<(Bytes, Instant, bool)> {
     let now = Instant::now();
-    if let Some((pkt, _)) = state.prio_queue.pop_front() {
-        return Some((pkt, true));
+    if let Some((pkt, ts)) = state.prio_queue.pop_front() {
+        return Some((pkt, ts, true));
     }
+    let mut dropped = 0u64;
     while let Some((pkt, ts)) = state.bulk_queue.pop_front() {
         if now.duration_since(ts) <= codel_max {
-            return Some((pkt, false));
+            if dropped > 0 {
+                state.dropped_codel_expired += dropped;
+                warn!(
+                    "[DoH-DNS] Session {:08x} CoDel dropped {} expired downlink bulk packet(s) while popping (total_codel_drops={})",
+                    session_id, dropped, state.dropped_codel_expired
+                );
+            }
+            return Some((pkt, ts, false));
         }
+        dropped += 1;
+    }
+    if dropped > 0 {
+        state.dropped_codel_expired += dropped;
+        warn!(
+            "[DoH-DNS] Session {:08x} CoDel drained {} expired downlink bulk packet(s) (total_codel_drops={})",
+            session_id, dropped, state.dropped_codel_expired
+        );
     }
     None
 }
@@ -483,9 +565,17 @@ async fn pop_downlink_payload(
     doh_cfg: &DohServerConfig,
 ) -> Option<Vec<u8>> {
     let lock_deadline = tokio::time::Instant::now() + doh_cfg.effective_rx_lock_timeout();
-    let mut state = tokio::time::timeout_at(lock_deadline, session.rx_state.lock())
-        .await
-        .ok()?;
+    let mut state = match tokio::time::timeout_at(lock_deadline, session.rx_state.lock()).await {
+        Ok(guard) => guard,
+        Err(e) => {
+            warn!(
+                "[DoH-DNS] Session {:08x} rx_state initial lock timed out: {:#}",
+                session_id,
+                anyhow::Error::from(e)
+            );
+            return None;
+        }
+    };
 
     if let Some((ack_seq, sack_bitmap)) = dl_ack {
         state.process_downlink_ack(ack_seq, sack_bitmap);
@@ -506,7 +596,7 @@ async fn pop_downlink_payload(
     }
 
     let codel_max = doh_cfg.effective_codel_max_sojourn();
-    prune_expired_bulk(&mut state, Instant::now(), codel_max);
+    prune_expired_bulk(&mut state, session_id, Instant::now(), codel_max);
 
     let max_wire_frame_len = 4 + max_raw_bytes;
 
@@ -534,14 +624,28 @@ async fn pop_downlink_payload(
                 } else if frame.raw_frame.len() <= max_wire_frame_len {
                     frame.sent_at = now;
                     frame.retries += 1;
+                    state.total_dl_retrans += 1;
                     retransmit_raw = Some(frame.raw_frame.clone());
                     break;
                 }
             }
         }
 
-        for k in expired_keys {
-            state.inflight_dl.remove(&k);
+        if !expired_keys.is_empty() {
+            let expired_cnt = expired_keys.len() as u64;
+            state.dropped_dl_arq_retries += expired_cnt;
+            warn!(
+                "[DoH-DNS] Session {:08x} DOWNLINK ARQ DROPPED {} frame(s) {:?} after {} retries (rto={}ms, total_dl_arq_drops={})",
+                session_id,
+                expired_cnt,
+                expired_keys,
+                max_retries,
+                base_rto.as_millis(),
+                state.dropped_dl_arq_retries
+            );
+            for k in expired_keys {
+                state.inflight_dl.remove(&k);
+            }
         }
 
         if let Some(raw_frame) = retransmit_raw {
@@ -557,6 +661,12 @@ async fn pop_downlink_payload(
             .pending_frags_created_at
             .is_some_and(|t| Instant::now().duration_since(t) > codel_max)
     {
+        let dropped = state.pending_frags.len() as u64;
+        state.dropped_dl_frags_ttl += dropped;
+        warn!(
+            "[DoH-DNS] Session {:08x} cleared {} stalled downlink fragment(s) after {:?} CoDel TTL (total_frag_drops={})",
+            session_id, dropped, codel_max, state.dropped_dl_frags_ttl
+        );
         state.pending_frags.clear();
         state.pending_frags_created_at = None;
     }
@@ -584,9 +694,17 @@ async fn pop_downlink_payload(
             }
 
             let relock_deadline = tokio::time::Instant::now() + doh_cfg.effective_rx_lock_timeout();
-            state = tokio::time::timeout_at(relock_deadline, session.rx_state.lock())
-                .await
-                .ok()?;
+            state = match tokio::time::timeout_at(relock_deadline, session.rx_state.lock()).await {
+                Ok(guard) => guard,
+                Err(e) => {
+                    warn!(
+                        "[DoH-DNS] Session {:08x} rx_state relock timed out: {:#}",
+                        session_id,
+                        anyhow::Error::from(e)
+                    );
+                    return None;
+                }
+            };
         }
     }
 
@@ -595,6 +713,12 @@ async fn pop_downlink_payload(
             .pending_frags_created_at
             .is_some_and(|t| Instant::now().duration_since(t) > codel_max)
     {
+        let dropped = state.pending_frags.len() as u64;
+        state.dropped_dl_frags_ttl += dropped;
+        warn!(
+            "[DoH-DNS] Session {:08x} cleared {} stalled downlink fragment(s) post-wait after {:?} CoDel TTL (total_frag_drops={})",
+            session_id, dropped, codel_max, state.dropped_dl_frags_ttl
+        );
         state.pending_frags.clear();
         state.pending_frags_created_at = None;
     }
@@ -604,16 +728,23 @@ async fn pop_downlink_payload(
     while state.inflight_dl.len() >= max_inflight {
         if let Some(&oldest_seq) = state.inflight_dl.keys().next() {
             state.inflight_dl.remove(&oldest_seq);
+            state.dropped_dl_window_evict += 1;
+            if state.dropped_dl_window_evict == 1 || state.dropped_dl_window_evict % 20 == 0 {
+                warn!(
+                    "[DoH-DNS] Session {:08x} DOWNLINK ARQ EVICTED oldest seq={} (window full max={}, total_evicts={})",
+                    session_id, oldest_seq, max_inflight, state.dropped_dl_window_evict
+                );
+            }
         } else {
             break;
         }
     }
 
     let mut packet_buf: Vec<u8> = Vec::new();
-    let max_single_pkt = doh_cfg.max_single_downlink_pkt.max(128);
+    let _max_single_pkt = doh_cfg.max_single_downlink_pkt.max(128);
     let frag_cap = max_raw_bytes.saturating_sub(5).max(64);
     let frag_min = doh_cfg.downlink_frag_data_len.clamp(64, frag_cap);
-    let frag_max = doh_cfg.downlink_max_frag_data_len.max(frag_min);
+    let frag_max = doh_cfg.downlink_max_frag_data_len.clamp(frag_min, frag_cap);
     let batch_max = doh_cfg.downlink_batch_max_packets.max(1);
 
     // 1. If there is a pending fragment of a large packet, send it if it fits within max_raw_bytes
@@ -624,27 +755,45 @@ async fn pop_downlink_payload(
                 state.pending_frags_created_at = None;
             }
         } else {
-            return None;
-        }
-    } else if let Some((first_pkt, first_is_prio)) = pop_next_packet(&mut state, codel_max) {
-        if max_raw_bytes < max_single_pkt && first_pkt.len() > max_raw_bytes {
-            if first_is_prio {
-                state.prio_queue.push_front((first_pkt, Instant::now()));
-            } else {
-                state.bulk_queue.push_front((first_pkt, Instant::now()));
+            if should_log_throttled(&LAST_FRAG_STALL_LOG_MS, 2_000) {
+                warn!(
+                    "[DoH-DNS] Session {:08x} pending downlink fragment ({}B) exceeds poll max_raw_bytes ({}B); waiting for larger resolver",
+                    session_id,
+                    front_frag.len(),
+                    max_raw_bytes
+                );
             }
             return None;
         }
-
+    } else if let Some((first_pkt, _first_ts, _first_is_prio)) = pop_next_packet(&mut state, session_id, codel_max) {
         if first_pkt.len() > max_raw_bytes {
             // Split oversized packet into fragments fitting within `max_raw_bytes` with 0x01 header:
             // [0x01, pkt_id_be16, frag_idx: u8, total_frags: u8, data...]
-            let frag_data_len = max_raw_bytes
+            let mut frag_data_len = max_raw_bytes
                 .saturating_sub(5)
                 .clamp(frag_min, frag_max);
+            let mut total_frags = (first_pkt.len() + frag_data_len - 1) / frag_data_len;
+            if total_frags > 16 {
+                let min_needed = (first_pkt.len() + 15) / 16;
+                if min_needed <= frag_cap {
+                    frag_data_len = min_needed;
+                    total_frags = (first_pkt.len() + frag_data_len - 1) / frag_data_len;
+                }
+            }
+            if total_frags > 16 {
+                state.dropped_dl_oversize += 1;
+                warn!(
+                    "[DoH-DNS] Session {:08x} dropping unfragmentable downlink packet ({}B > 16 * {}B, max_raw_bytes={}, total_oversize_drops={})",
+                    session_id,
+                    first_pkt.len(),
+                    frag_cap,
+                    max_raw_bytes,
+                    state.dropped_dl_oversize
+                );
+                return None;
+            }
             let pkt_id = state.next_frag_id;
             state.next_frag_id = state.next_frag_id.wrapping_add(1);
-            let total_frags = ((first_pkt.len() + frag_data_len - 1) / frag_data_len).min(16);
             let now_frag = Instant::now();
             for idx in 0..total_frags {
                 let start = idx * frag_data_len;
@@ -671,7 +820,7 @@ async fn pop_downlink_payload(
             packets.push(first_pkt);
 
             while packets.len() < batch_max {
-                let Some((next_pkt, next_is_prio)) = pop_next_packet(&mut state, codel_max) else {
+                let Some((next_pkt, next_ts, next_is_prio)) = pop_next_packet(&mut state, session_id, codel_max) else {
                     break;
                 };
                 let needed = if packets.len() == 1 {
@@ -684,11 +833,11 @@ async fn pop_downlink_payload(
                     total_raw = needed;
                     packets.push(next_pkt);
                 } else {
-                    // Put back at the front so it is never lost and never exceeds max_raw_bytes!
+                    // Put back at the front preserving original CoDel timestamp so it expires properly and never loops!
                     if next_is_prio {
-                        state.prio_queue.push_front((next_pkt, Instant::now()));
+                        state.prio_queue.push_front((next_pkt, next_ts));
                     } else {
-                        state.bulk_queue.push_front((next_pkt, Instant::now()));
+                        state.bulk_queue.push_front((next_pkt, next_ts));
                     }
                     break;
                 }
@@ -721,7 +870,7 @@ async fn pop_downlink_payload(
         .cipher
         .apply_keystream(seq, session_id, &mut packet_buf);
 
-    prune_expired_bulk(&mut state, Instant::now(), codel_max);
+    prune_expired_bulk(&mut state, session_id, Instant::now(), codel_max);
     let more_data_pending = !state.pending_frags.is_empty()
         || !state.prio_queue.is_empty()
         || !state.bulk_queue.is_empty();
@@ -735,6 +884,7 @@ async fn pop_downlink_payload(
     downlink_bytes.extend_from_slice(&wire_seq.to_be_bytes());
     downlink_bytes.extend_from_slice(&packet_buf);
 
+    state.total_dl_sent += 1;
     state.inflight_dl.insert(
         seq,
         InflightDownlinkFrame {
@@ -833,8 +983,9 @@ pub async fn run_doh_dns_server(
                                 }
                                 Err(fallback_err) => {
                                     warn!(
-                                        "[DoH-DNS] Fallback bind to primary interface {} also failed: {}",
-                                        fallback_addr, fallback_err
+                                        "[DoH-DNS] Fallback bind to primary interface {} also failed: {:#}",
+                                        fallback_addr,
+                                        anyhow::Error::from(fallback_err)
                                     );
                                 }
                             }
@@ -891,6 +1042,54 @@ pub async fn run_doh_dns_server(
         });
     }
 
+    // Periodic 5s diagnostic heartbeat for DoH/DNS-53 rollout visibility
+    {
+        let stats_sessions = active_sessions.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                if stats_sessions.is_empty() {
+                    continue;
+                }
+                for entry in stats_sessions.iter() {
+                    let sid = *entry.key();
+                    let sess = entry.value();
+                    if let Ok(st) = sess.rx_state.try_lock() {
+                        let has_activity = st.total_dl_sent > 0
+                            || !st.prio_queue.is_empty()
+                            || !st.bulk_queue.is_empty()
+                            || !st.inflight_dl.is_empty()
+                            || st.dropped_codel_expired > 0
+                            || st.dropped_dl_arq_retries > 0
+                            || st.dropped_bulk_overflow > 0;
+                        if has_activity {
+                            info!(
+                                "[DoH-DNS Stats sid={:08x}] dl_sent={} acked={} retrans={} inflight={} prio_q={} bulk_q={} frags={} cum_ack={} rto={}ms | drops(codel={} arq={} evict={} bulk_ovf={} prio_ovf={} frag_ttl={} oversize={})",
+                                sid,
+                                st.total_dl_sent,
+                                st.total_dl_acked,
+                                st.total_dl_retrans,
+                                st.inflight_dl.len(),
+                                st.prio_queue.len(),
+                                st.bulk_queue.len(),
+                                st.pending_frags.len(),
+                                st.highest_cum_ack,
+                                st.current_dl_rto.as_millis(),
+                                st.dropped_codel_expired,
+                                st.dropped_dl_arq_retries,
+                                st.dropped_dl_window_evict,
+                                st.dropped_bulk_overflow,
+                                st.dropped_prio_overflow,
+                                st.dropped_dl_frags_ttl,
+                                st.dropped_dl_oversize,
+                            );
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     let mut buf = [0u8; 4096];
     let mut last_overload_log: Option<Instant> = None;
 
@@ -898,7 +1097,7 @@ pub async fn run_doh_dns_server(
         let (len, remote_addr) = match socket.recv_from(&mut buf).await {
             Ok(res) => res,
             Err(e) => {
-                warn!("[DoH-DNS] recv_from error: {}", e);
+                warn!("[DoH-DNS] recv_from error: {:#}", anyhow::Error::from(e));
                 continue;
             }
         };
@@ -948,7 +1147,7 @@ pub async fn run_doh_dns_server(
             )
             .await
             {
-                debug!("[DoH-DNS] Error handling DNS query from {}: {}", remote_addr, e);
+                warn!("[DoH-DNS] Error handling DNS query from {}: {:#}", remote_addr, e);
             }
         });
     }
@@ -977,7 +1176,7 @@ async fn handle_dns_datagram(
     // Validate domain zone suffix
     if !parsed_q.qname.ends_with(&domain_zone) {
         let resp = build_dns_txt_response(&raw_query, &parsed_q, None, 0);
-        let _ = socket.send_to(&resp, remote_addr).await;
+        send_udp_resp(&socket, &resp, remote_addr, "wrong_zone").await;
         return Ok(());
     }
 
@@ -991,7 +1190,7 @@ async fn handle_dns_datagram(
     if parsed_q.qtype != anet_common::dns_proto::DNS_QTYPE_TXT || prefix.is_empty() {
         let resp =
             build_dns_zone_response(&raw_query, &parsed_q, &domain_zone, doh_cfg.zone_ttl_secs);
-        let _ = socket.send_to(&resp, remote_addr).await;
+        send_udp_resp(&socket, &resp, remote_addr, "zone_probe").await;
         return Ok(());
     }
 
@@ -1006,7 +1205,7 @@ async fn handle_dns_datagram(
                 let txt = format!("OK:{:08x}:{}", nonce, parsed_q.qname.len());
                 let resp =
                     build_dns_txt_response(&raw_query, &parsed_q, Some(txt.as_bytes()), 0);
-                let _ = socket.send_to(&resp, remote_addr).await;
+                send_udp_resp(&socket, &resp, remote_addr, "probe_ul").await;
                 return Ok(());
             }
         } else if parts.len() == 5 && parts[1] == "d" {
@@ -1023,19 +1222,19 @@ async fn handle_dns_datagram(
                     raw_txt.extend_from_slice(&probe_payload);
                     let resp =
                         build_dns_txt_response(&raw_query, &parsed_q, Some(&raw_txt), 0);
-                    let _ = socket.send_to(&resp, remote_addr).await;
+                    send_udp_resp(&socket, &resp, remote_addr, "probe_dl_raw").await;
                     return Ok(());
                 } else if mode == "b" {
                     let b64 = BASE64_STANDARD.encode(&probe_payload);
                     let resp =
                         build_dns_txt_response(&raw_query, &parsed_q, Some(b64.as_bytes()), 0);
-                    let _ = socket.send_to(&resp, remote_addr).await;
+                    send_udp_resp(&socket, &resp, remote_addr, "probe_dl_b64").await;
                     return Ok(());
                 }
             }
         }
         let resp = build_dns_txt_response(&raw_query, &parsed_q, None, 0);
-        let _ = socket.send_to(&resp, remote_addr).await;
+        send_udp_resp(&socket, &resp, remote_addr, "probe_unknown").await;
         return Ok(());
     }
 
@@ -1050,9 +1249,15 @@ async fn handle_dns_datagram(
         if parts.len() >= 2 {
             let session_id = match u32::from_str_radix(parts[1], 16) {
                 Ok(sid) => sid,
-                Err(_) => {
+                Err(e) => {
+                    warn!(
+                        "[DoH-DNS] Invalid session_id in poll qname '{}' from {}: {:#}",
+                        parsed_q.qname,
+                        remote_addr,
+                        anyhow::Error::from(e)
+                    );
                     let resp = build_dns_txt_response(&raw_query, &parsed_q, None, 0);
-                    let _ = socket.send_to(&resp, remote_addr).await;
+                    send_udp_resp(&socket, &resp, remote_addr, "poll_bad_sid").await;
                     return Ok(());
                 }
             };
@@ -1100,7 +1305,7 @@ async fn handle_dns_datagram(
                     let txt_payload = encode_downlink_txt(&raw_frame, want_raw);
                     let resp =
                         build_dns_txt_response(&raw_query, &parsed_q, Some(&txt_payload), 0);
-                    let _ = socket.send_to(&resp, remote_addr).await;
+                    send_udp_resp(&socket, &resp, remote_addr, "poll_data").await;
                     return Ok(());
                 } else {
                     // When no downlink data is pending, return current Uplink ARQ cumulative ACK + NACKs
@@ -1118,17 +1323,23 @@ async fn handle_dns_datagram(
                     }
                     let resp =
                         build_dns_txt_response(&raw_query, &parsed_q, Some(ack_txt.as_bytes()), 0);
-                    let _ = socket.send_to(&resp, remote_addr).await;
+                    send_udp_resp(&socket, &resp, remote_addr, "poll_ack").await;
                     return Ok(());
                 }
             } else if let Some(saved) = temp_handshake_responses.get(&session_id) {
                 let resp =
                     build_dns_txt_response(&raw_query, &parsed_q, Some(saved.0.as_bytes()), 0);
-                let _ = socket.send_to(&resp, remote_addr).await;
+                send_udp_resp(&socket, &resp, remote_addr, "poll_hs_cached").await;
                 return Ok(());
             } else {
+                if should_log_throttled(&LAST_UNKNOWN_POLL_LOG_MS, 2_000) {
+                    warn!(
+                        "[DoH-DNS] Poll for unknown/expired session {:08x} from {}",
+                        session_id, remote_addr
+                    );
+                }
                 let resp = build_dns_txt_response(&raw_query, &parsed_q, None, 0);
-                let _ = socket.send_to(&resp, remote_addr).await;
+                send_udp_resp(&socket, &resp, remote_addr, "poll_unknown_sid").await;
                 return Ok(());
             }
         }
@@ -1155,7 +1366,7 @@ async fn handle_dns_datagram(
                             Some(cached.0.as_bytes()),
                             0,
                         );
-                        let _ = socket.send_to(&dns_resp, remote_addr).await;
+                        send_udp_resp(&socket, &dns_resp, remote_addr, "hs_cached_phase").await;
                         return Ok(());
                     }
                 }
@@ -1188,7 +1399,7 @@ async fn handle_dns_datagram(
                             Some(cached.0.as_bytes()),
                             0,
                         );
-                        let _ = socket.send_to(&dns_resp, remote_addr).await;
+                        send_udp_resp(&socket, &dns_resp, remote_addr, "hs_cached_reasm").await;
                         return Ok(());
                     }
 
@@ -1233,7 +1444,7 @@ async fn handle_dns_datagram(
                             Some(b64.as_bytes()),
                             0,
                         );
-                        let _ = socket.send_to(&dns_resp, remote_addr).await;
+                        send_udp_resp(&socket, &dns_resp, remote_addr, "hs_resp").await;
                         return Ok(());
                     }
                 } else if already_completed {
@@ -1254,7 +1465,7 @@ async fn handle_dns_datagram(
                                         Some(cached.0.as_bytes()),
                                         0,
                                     );
-                                    let _ = socket.send_to(&dns_resp, remote_addr).await;
+                                    send_udp_resp(&socket, &dns_resp, remote_addr, "hs_dup_wait").await;
                                     return Ok(());
                                 }
                                 tokio::time::sleep(wait_step).await;
@@ -1264,7 +1475,7 @@ async fn handle_dns_datagram(
                 }
 
                 let dns_resp = build_dns_txt_response(&raw_query, &parsed_q, Some(b"ACK"), 0);
-                let _ = socket.send_to(&dns_resp, remote_addr).await;
+                send_udp_resp(&socket, &dns_resp, remote_addr, "hs_ack").await;
                 return Ok(());
             }
         }
@@ -1335,6 +1546,10 @@ async fn handle_dns_datagram(
                         }
                         pos += pkt_len;
                     } else {
+                        warn!(
+                            "[DoH-DNS] Session {:08x} malformed batched uplink packet (pos={}, pkt_len={}, decrypted_len={})",
+                            session_id, pos, pkt_len, decrypted.len()
+                        );
                         break;
                     }
                 }
@@ -1357,12 +1572,18 @@ async fn handle_dns_datagram(
         }
 
         let resp = build_dns_txt_response(&raw_query, &parsed_q, Some(ack_txt.as_bytes()), 0);
-        let _ = socket.send_to(&resp, remote_addr).await;
+        send_udp_resp(&socket, &resp, remote_addr, "uplink_ack").await;
         return Ok(());
     }
 
+    if should_log_throttled(&LAST_UNKNOWN_UL_LOG_MS, 2_000) {
+        warn!(
+            "[DoH-DNS] Unmatched/unknown session uplink DNS query from {} (prefix='{}')",
+            remote_addr, prefix
+        );
+    }
     let resp = build_dns_txt_response(&raw_query, &parsed_q, None, 0);
-    let _ = socket.send_to(&resp, remote_addr).await;
+    send_udp_resp(&socket, &resp, remote_addr, "unknown_query").await;
     Ok(())
 }
 

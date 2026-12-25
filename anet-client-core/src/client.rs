@@ -803,6 +803,7 @@ impl AnetClient {
         let last_rx_time = Arc::new(AtomicU64::new(0));
         let last_tx_time = Arc::new(AtomicU64::new(0));
         let last_data_rx_time = Arc::new(AtomicU64::new(0));
+        let last_user_payload_rx_time = Arc::new(AtomicU64::new(0));
         let last_data_tx_time = Arc::new(AtomicU64::new(0));
 
         let total_rx_bytes = Arc::new(AtomicU64::new(0));
@@ -1083,6 +1084,7 @@ impl AnetClient {
         let sig_t2 = reconnect_signal.clone();
         let reason_t2 = disconnect_reason.clone();
         let data_rx_time = last_data_rx_time.clone();
+        let user_rx_time = last_user_payload_rx_time.clone();
         let last_rtt_rx = last_rtt_us.clone();
         let last_reply_rx = last_reply_us.clone();
         let probe_start_rx = session_start;
@@ -1229,6 +1231,7 @@ impl AnetClient {
                                                 rx_time.store(batch_rx_us, Ordering::Relaxed);
                                             }
                                             data_rx_time.store(batch_rx_us, Ordering::Relaxed);
+                                            user_rx_time.store(batch_rx_us, Ordering::Relaxed);
                                             let dns_rx_task = spawn(async move {
                                                 let _ = rm_bg.add_bypass_routes(&routes).await;
                                                 info!(
@@ -1262,6 +1265,7 @@ impl AnetClient {
                                         Ok(()) => {
                                             rx_time.store(batch_rx_us, Ordering::Relaxed);
                                             data_rx_time.store(batch_rx_us, Ordering::Relaxed);
+                                            user_rx_time.store(batch_rx_us, Ordering::Relaxed);
                                         }
                                         Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                                             tun_drop_count += 1;
@@ -1389,6 +1393,7 @@ impl AnetClient {
         let rx_check = last_rx_time.clone();
         let tx_check = last_tx_time.clone();
         let data_rx_check = last_data_rx_time.clone();
+        let user_rx_check = last_user_payload_rx_time.clone();
         let data_tx_check = last_data_tx_time.clone();
         let tx_pkts_check = total_tx_packets.clone();
         let health_start = session_start;
@@ -1404,6 +1409,8 @@ impl AnetClient {
             let mut stalled_counter: u32 = 0;
             let mut last_seen_data_rx_us: u64 = 0;
             let mut tx_pkts_at_last_data_rx: u64 = 0;
+            let mut last_seen_user_rx_us: u64 = 0;
+            let mut tx_pkts_at_last_user_rx: u64 = 0;
             let mut probe_seq: u16 = 50000;
             let mut last_wall_clock = SystemTime::now();
             let mut last_mono_instant = Instant::now();
@@ -1429,6 +1436,7 @@ impl AnetClient {
                     rx_check.store(now_us, Ordering::Relaxed);
                     tx_check.store(now_us, Ordering::Relaxed);
                     data_rx_check.store(now_us, Ordering::Relaxed);
+                    user_rx_check.store(now_us, Ordering::Relaxed);
                     data_tx_check.store(now_us, Ordering::Relaxed);
                     stalled_counter = 0;
                     continue;
@@ -1598,6 +1606,13 @@ impl AnetClient {
                         let elapsed_data_rx = Duration::from_micros(now_us.saturating_sub(data_rx_us));
                         let elapsed_data_tx = Duration::from_micros(now_us.saturating_sub(data_tx_us));
                         let new_tx_pkts_without_rx = current_tx_pkts.saturating_sub(tx_pkts_at_last_data_rx);
+                        let user_rx_us = user_rx_check.load(Ordering::Relaxed);
+                        if user_rx_us != last_seen_user_rx_us {
+                            last_seen_user_rx_us = user_rx_us;
+                            tx_pkts_at_last_user_rx = current_tx_pkts;
+                        }
+                        let elapsed_user_rx = Duration::from_micros(now_us.saturating_sub(user_rx_us));
+                        let new_tx_pkts_without_user_rx = current_tx_pkts.saturating_sub(tx_pkts_at_last_user_rx);
                         if data_tx_us > 0
                             && elapsed_data_tx < Duration::from_secs(6)
                             && new_tx_pkts_without_rx >= 20
@@ -1617,6 +1632,29 @@ impl AnetClient {
                             client_state(
                                 ClientState::Reconnecting,
                                 "TUN data-plane stalled; reconnecting".to_string(),
+                                None,
+                            );
+                            monitor_reconnect.notify_one();
+                            break;
+                        } else if data_tx_us > 0
+                            && elapsed_data_tx < Duration::from_secs(6)
+                            && new_tx_pkts_without_user_rx >= 30
+                            && elapsed_user_rx > Duration::from_secs(25)
+                        {
+                            warn!(
+                                "[Health] User payload blackhole detected: {} user TX pkts with 0 non-probe payload RX for {:.1}s (ICMP probes may still pass). Triggering reconnect...",
+                                new_tx_pkts_without_user_rx,
+                                elapsed_user_rx.as_secs_f64()
+                            );
+                            status("[Health] User traffic stalled. Reconnecting...");
+                            *reason_health.lock().unwrap() = format!(
+                                "User payload blackhole: {} TX pkts with 0 non-probe RX for {:.1}s",
+                                new_tx_pkts_without_user_rx,
+                                elapsed_user_rx.as_secs_f64()
+                            );
+                            client_state(
+                                ClientState::Reconnecting,
+                                "User traffic stalled; reconnecting".to_string(),
                                 None,
                             );
                             monitor_reconnect.notify_one();

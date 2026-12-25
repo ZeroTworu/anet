@@ -386,6 +386,9 @@ struct UplinkQueueInner {
     prio: VecDeque<QueuedUplinkPacket>,
     bulk: VecDeque<QueuedUplinkPacket>,
     closed: bool,
+    dropped_prio_overflow: u64,
+    dropped_bulk_overflow: u64,
+    dropped_codel_expired: u64,
 }
 
 struct DohUplinkQueue {
@@ -402,11 +405,25 @@ impl DohUplinkQueue {
                 prio: VecDeque::new(),
                 bulk: VecDeque::new(),
                 closed: false,
+                dropped_prio_overflow: 0,
+                dropped_bulk_overflow: 0,
+                dropped_codel_expired: 0,
             }),
             prio_notify: Notify::new(),
             bulk_notify: Notify::new(),
             cfg,
         }
+    }
+
+    fn snapshot_stats(&self) -> (usize, usize, u64, u64, u64) {
+        let guard = self.inner.lock().unwrap();
+        (
+            guard.prio.len(),
+            guard.bulk.len(),
+            guard.dropped_prio_overflow,
+            guard.dropped_bulk_overflow,
+            guard.dropped_codel_expired,
+        )
     }
 
     fn push(&self, raw_pkt: Bytes) {
@@ -421,11 +438,18 @@ impl DohUplinkQueue {
         let dup_pure_acks = self.cfg.dup_pure_tcp_acks;
         let coalesce_pure_acks = self.cfg.coalesce_pure_tcp_acks;
 
+        let mut prio_drop_total: Option<u64> = None;
+        let mut bulk_drop_total: Option<u64> = None;
+        let mut codel_drops: u64 = 0;
+        let mut codel_total: u64 = 0;
+
         let wake_prio = match class {
             PacketPriorityClass::Critical => {
                 let mut guard = self.inner.lock().unwrap();
                 if guard.prio.len() >= max_prio {
                     guard.prio.pop_front();
+                    guard.dropped_prio_overflow += 1;
+                    prio_drop_total = Some(guard.dropped_prio_overflow);
                 }
                 guard.prio.push_back(QueuedUplinkPacket {
                     pkt,
@@ -451,6 +475,8 @@ impl DohUplinkQueue {
                 if !superseded {
                     if guard.prio.len() >= max_prio {
                         guard.prio.pop_front();
+                        guard.dropped_prio_overflow += 1;
+                        prio_drop_total = Some(guard.dropped_prio_overflow);
                     }
                     guard.prio.push_back(QueuedUplinkPacket {
                         pkt,
@@ -466,12 +492,19 @@ impl DohUplinkQueue {
                 while let Some(front) = guard.bulk.front() {
                     if now.duration_since(front.enqueued_at) > codel_max {
                         guard.bulk.pop_front();
+                        codel_drops += 1;
                     } else {
                         break;
                     }
                 }
+                if codel_drops > 0 {
+                    guard.dropped_codel_expired += codel_drops;
+                    codel_total = guard.dropped_codel_expired;
+                }
                 if guard.bulk.len() >= max_bulk {
                     guard.bulk.pop_front();
+                    guard.dropped_bulk_overflow += 1;
+                    bulk_drop_total = Some(guard.dropped_bulk_overflow);
                 }
                 guard.bulk.push_back(QueuedUplinkPacket {
                     pkt,
@@ -482,7 +515,28 @@ impl DohUplinkQueue {
                 false
             }
         };
-
+        if let Some(total) = prio_drop_total {
+            if total == 1 || total % 25 == 0 {
+                warn!(
+                    "[DoH TX] Uplink PRIO queue overflow (cap={}, total_prio_drops={})",
+                    max_prio, total
+                );
+            }
+        }
+        if codel_drops > 0 {
+            warn!(
+                "[DoH TX] CoDel dropped {} expired uplink bulk packet(s) on push (sojourn > {:?}, total_codel_drops={})",
+                codel_drops, codel_max, codel_total
+            );
+        }
+        if let Some(total) = bulk_drop_total {
+            if total == 1 || total % 50 == 0 {
+                warn!(
+                    "[DoH TX] Uplink BULK queue overflow (cap={}, total_bulk_drops={})",
+                    max_bulk, total
+                );
+            }
+        }
         if wake_prio {
             self.prio_notify.notify_one();
         } else {
@@ -572,24 +626,42 @@ impl DohUplinkQueue {
         let batch_max = self.cfg.uplink_batch_max_packets.max(1);
         loop {
             let notified = self.bulk_notify.notified();
-            {
+            let mut codel_drops = 0u64;
+            let mut codel_total = 0u64;
+            let popped = {
                 let mut guard = self.inner.lock().unwrap();
                 let now = Instant::now();
                 while let Some(front) = guard.bulk.front() {
                     if now.duration_since(front.enqueued_at) > codel_max {
                         guard.bulk.pop_front();
+                        codel_drops += 1;
                     } else {
                         break;
                     }
                 }
+                if codel_drops > 0 {
+                    guard.dropped_codel_expired += codel_drops;
+                    codel_total = guard.dropped_codel_expired;
+                }
                 if let Some(first) = guard.bulk.pop_front() {
                     let (buf, _) =
                         Self::pack_coalesced(&mut guard.bulk, first, max_payload, batch_max);
-                    return Some(buf);
+                    Ok(Some(buf))
+                } else if guard.closed {
+                    Ok(None)
+                } else {
+                    Err(())
                 }
-                if guard.closed {
-                    return None;
-                }
+            };
+            if codel_drops > 0 {
+                warn!(
+                    "[DoH TX] CoDel dropped {} expired uplink bulk packet(s) on pop (sojourn > {:?}, total_codel_drops={})",
+                    codel_drops, codel_max, codel_total
+                );
+            }
+            match popped {
+                Ok(res) => return res,
+                Err(()) => {}
             }
             notified.await;
         }
@@ -615,6 +687,10 @@ struct DohDownlinkState {
     reorder_max_window: usize,
     dl_partial_ttl: Duration,
     seen_seq_window: usize,
+    dropped_gap_skips: u64,
+    dropped_window_skips: u64,
+    dropped_frag_ttl: u64,
+    dropped_frag_invalid: u64,
 }
 
 impl DohDownlinkState {
@@ -632,6 +708,10 @@ impl DohDownlinkState {
             reorder_max_window: cfg.reorder_max_window.max(16),
             dl_partial_ttl: cfg.effective_dl_partial_ttl(),
             seen_seq_window,
+            dropped_gap_skips: 0,
+            dropped_window_skips: 0,
+            dropped_frag_ttl: 0,
+            dropped_frag_invalid: 0,
         }
     }
 
@@ -688,6 +768,7 @@ impl DohDownlinkState {
         // and still return `framed_bytes` immediately so other TCP/UDP flows never stall on a single gap.
         let max_win = self.reorder_max_window as u32;
         if seq.saturating_sub(self.cum_ack_seq) > max_win {
+            let prev_cum = self.cum_ack_seq;
             let target_cum = seq.saturating_sub(max_win);
             if target_cum > self.cum_ack_seq {
                 self.cum_ack_seq = target_cum;
@@ -698,6 +779,11 @@ impl DohDownlinkState {
                 self.cum_ack_seq += 1;
             }
             self.missing_gaps.retain(|&s, _| s > self.cum_ack_seq);
+            self.dropped_window_skips += 1;
+            warn!(
+                "[DoH DL] Reorder window overflow (max_win={}): seq={} jumped cum_ack {} -> {} (total_win_skips={})",
+                max_win, seq, prev_cum, self.cum_ack_seq, self.dropped_window_skips
+            );
         }
 
         if seq > self.highest_rx_seq {
@@ -718,12 +804,20 @@ impl DohDownlinkState {
             let Some((&first_gap, &first_ts)) = self.missing_gaps.iter().next() else {
                 break;
             };
-            if self.missing_gaps.len() < self.reorder_max_window
-                && now.duration_since(first_ts) < self.reorder_gap_timeout
-            {
+            let timed_out = now.duration_since(first_ts) >= self.reorder_gap_timeout;
+            if self.missing_gaps.len() < self.reorder_max_window && !timed_out {
                 break;
             }
             self.missing_gaps.remove(&first_gap);
+            self.dropped_gap_skips += 1;
+            warn!(
+                "[DoH DL] Skipped missing downlink seq={} (reason={}, highest_rx={}, gaps_left={}, total_gap_skips={})",
+                first_gap,
+                if timed_out { "timeout" } else { "window_full" },
+                self.highest_rx_seq,
+                self.missing_gaps.len(),
+                self.dropped_gap_skips
+            );
             if first_gap > self.cum_ack_seq {
                 self.cum_ack_seq = first_gap;
             }
@@ -739,12 +833,28 @@ impl DohDownlinkState {
 
     fn feed_fragment(&mut self, pkt_id: u16, frag_idx: u8, total_frags: u8, data: &[u8]) -> Option<Bytes> {
         if total_frags == 0 || frag_idx >= total_frags || total_frags > 16 {
+            self.dropped_frag_invalid += 1;
+            warn!(
+                "[DoH DL] Invalid downlink fragment header pkt_id={} idx={} total={} (total_invalid={})",
+                pkt_id, frag_idx, total_frags, self.dropped_frag_invalid
+            );
             return None;
         }
         let now = Instant::now();
         let partial_ttl = self.dl_partial_ttl;
-        self.partials
-            .retain(|_, v| now.duration_since(v.created_at) < partial_ttl);
+        let mut expired_frags = 0u64;
+        self.partials.retain(|&pid, v| {
+            let keep = now.duration_since(v.created_at) < partial_ttl;
+            if !keep {
+                expired_frags += 1;
+                warn!(
+                    "[DoH DL] Dropped incomplete downlink pkt_id={} ({}/{} frags) after {:?} TTL",
+                    pid, v.received, v.total_frags, partial_ttl
+                );
+            }
+            keep
+        });
+        self.dropped_frag_ttl += expired_frags;
 
         let entry = self
             .partials
@@ -951,6 +1061,10 @@ struct UplinkArqState {
     max_retransmit_queue: usize,
     retransmit_batch_limit: usize,
     ack_notify: Arc<Notify>,
+    dropped_expired_pkts: u64,
+    dropped_window_evict: u64,
+    dropped_retrans_q_full: u64,
+    total_retrans_chunks: u64,
 }
 
 impl UplinkArqState {
@@ -980,6 +1094,10 @@ impl UplinkArqState {
             max_retransmit_queue: cfg.uplink_max_retransmit_queue.max(16),
             retransmit_batch_limit: cfg.uplink_retransmit_batch_limit.max(1),
             ack_notify: Arc::new(Notify::new()),
+            dropped_expired_pkts: 0,
+            dropped_window_evict: 0,
+            dropped_retrans_q_full: 0,
+            total_retrans_chunks: 0,
         }
     }
 
@@ -1030,6 +1148,13 @@ impl UplinkArqState {
                 .max_by_key(|&k| uplink_seq_backward_dist(k, self.latest_seq));
             if let Some(oldest) = oldest_opt {
                 self.inflight.remove(&oldest);
+                self.dropped_window_evict += 1;
+                if self.dropped_window_evict == 1 || self.dropped_window_evict % 20 == 0 {
+                    warn!(
+                        "[DoH UL ARQ] Inflight window full ({}), evicted unacked seq={} (total_evicts={})",
+                        self.max_inflight_pkts, oldest, self.dropped_window_evict
+                    );
+                }
             } else {
                 break;
             }
@@ -1059,8 +1184,16 @@ impl UplinkArqState {
         if parts.is_empty() {
             return;
         }
-        let Ok(cum_ack) = u32::from_str_radix(parts[0], 16) else {
-            return;
+        let cum_ack = match u32::from_str_radix(parts[0], 16) {
+            Ok(v) => v,
+            Err(e) => {
+                warn!(
+                    "[DoH UL ARQ] Failed parsing cum_ack from '{}': {:#}",
+                    txt_str,
+                    anyhow::Error::from(e)
+                );
+                return;
+            }
         };
         if cum_ack > 0 && (self.cum_ack == 0 || uplink_seq_is_ahead(cum_ack, self.cum_ack)) {
             self.cum_ack = cum_ack;
@@ -1127,6 +1260,13 @@ impl UplinkArqState {
                                 if self.retransmit_chunks.len() < max_retrans_q {
                                     self.retransmit_chunks
                                         .push_back(entry.chunks[c_idx].clone());
+                                    self.total_retrans_chunks += 1;
+                                } else {
+                                    self.dropped_retrans_q_full += 1;
+                                    warn!(
+                                        "[DoH UL ARQ] Retransmit queue full (cap={}), dropped fast-NACK chunk seq={} c_idx={} (total_q_drops={})",
+                                        max_retrans_q, pkt_seq, c_idx, self.dropped_retrans_q_full
+                                    );
                                 }
                             }
                         }
@@ -1173,6 +1313,13 @@ impl UplinkArqState {
                     if self.retransmit_chunks.len() < max_retrans_q {
                         self.retransmit_chunks
                             .push_back(entry.chunks[c_idx].clone());
+                        self.total_retrans_chunks += 1;
+                    } else {
+                        self.dropped_retrans_q_full += 1;
+                        warn!(
+                            "[DoH UL ARQ] Retransmit queue full (cap={}), dropped RTO chunk seq={} c_idx={} (total_q_drops={})",
+                            max_retrans_q, seq, c_idx, self.dropped_retrans_q_full
+                        );
                     }
                 }
             }
@@ -1182,8 +1329,20 @@ impl UplinkArqState {
         }
 
         let had_expired = !expired_pkts.is_empty();
-        for seq in expired_pkts {
-            self.inflight.remove(&seq);
+        if had_expired {
+            self.dropped_expired_pkts += expired_pkts.len() as u64;
+            warn!(
+                "[DoH UL ARQ] DROPPED {} uplink packet(s) {:?} after max {} retries (rto={}ms, inflight_left={}, total_ul_arq_drops={})",
+                expired_pkts.len(),
+                expired_pkts,
+                max_retries,
+                base_rto.as_millis(),
+                self.inflight.len().saturating_sub(expired_pkts.len()),
+                self.dropped_expired_pkts
+            );
+            for seq in expired_pkts {
+                self.inflight.remove(&seq);
+            }
         }
         if had_expired {
             self.ack_notify.notify_waiters();
@@ -1232,12 +1391,23 @@ async fn process_downlink_dns_body(
             }
             return Ok(false);
         }
-        let Ok(decoded) = BASE64_STANDARD.decode(&txt_data) else {
-            return Ok(false);
-        };
-        decoded
+        match BASE64_STANDARD.decode(&txt_data) {
+            Ok(decoded) => decoded,
+            Err(e) => {
+                warn!(
+                    "[DoH DL] Failed decoding Base64 TXT payload ({}B): {:#}",
+                    txt_data.len(),
+                    anyhow::Error::from(e)
+                );
+                return Ok(false);
+            }
+        }
     };
     if raw_payload.len() < 4 {
+        warn!(
+            "[DoH DL] Ignoring truncated downlink payload ({}B < 4)",
+            raw_payload.len()
+        );
         return Ok(false);
     }
 
@@ -1272,6 +1442,10 @@ async fn process_downlink_dns_body(
                         frame_packet_into(&mut frame_buf, &pkt_vec);
                         pos += pkt_len;
                     } else {
+                        warn!(
+                            "[DoH DL] Malformed batched downlink frame (seq={}, pos={}, pkt_len={}, len={})",
+                            seq, pos, pkt_len, ciphertext.len()
+                        );
                         break;
                     }
                 }
@@ -1289,6 +1463,12 @@ async fn process_downlink_dns_body(
                         clamp_tcp_mss(&mut pkt_vec, clamped_mss);
                         frame_packet_into(&mut frame_buf, &pkt_vec);
                     }
+                } else {
+                    warn!(
+                        "[DoH DL] Truncated downlink fragment frame (seq={}, len={} <= 5)",
+                        seq,
+                        ciphertext.len()
+                    );
                 }
             }
             Some(_) => {
@@ -1768,8 +1948,12 @@ impl ResolverPool {
                     } else {
                         "0.0.0.0:0"
                     };
-                    let sock = tokio::net::UdpSocket::bind(bind_addr).await?;
-                    sock.connect(remote_addr).await?;
+                    let sock = tokio::net::UdpSocket::bind(bind_addr)
+                        .await
+                        .with_context(|| format!("UDP bind({}) for {}", bind_addr, resolver_url))?;
+                    sock.connect(remote_addr)
+                        .await
+                        .with_context(|| format!("UDP connect({}) for {}", remote_addr, resolver_url))?;
                     PooledUdpSocket {
                         sock: Arc::new(sock),
                         remote_addr,
@@ -1781,10 +1965,15 @@ impl ResolverPool {
             let sock = pooled.sock.clone();
             let rx_buf_size = self.cfg.udp_rx_buf_size.max(512);
             let io_fut = async {
-                sock.send(query_bytes).await?;
+                sock.send(query_bytes)
+                    .await
+                    .with_context(|| format!("UDP send({})", resolver_url))?;
                 let mut rx_buf = vec![0u8; rx_buf_size];
                 for _ in 0..8 {
-                    let n = sock.recv(&mut rx_buf).await?;
+                    let n = sock
+                        .recv(&mut rx_buf)
+                        .await
+                        .with_context(|| format!("UDP recv({})", resolver_url))?;
                     if n >= 12 && (query_bytes.len() < 2 || rx_buf[0..2] == query_bytes[0..2]) {
                         rx_buf.truncate(n);
                         return Ok::<Vec<u8>, anyhow::Error>(rx_buf);
@@ -1869,7 +2058,7 @@ impl ResolverPool {
                 }
                 Err(e) => {
                     self.mark_failed(idx);
-                    Err(anyhow::Error::from(e))
+                    Err(anyhow::Error::from(e).context(format!("Reading HTTP body from {}", resolver_url)))
                 }
             },
             Ok(res) => {
@@ -1878,7 +2067,7 @@ impl ResolverPool {
             }
             Err(e) => {
                 self.mark_failed(idx);
-                Err(anyhow::Error::from(e))
+                Err(anyhow::Error::from(e).context(format!("HTTP POST to {}", resolver_url)))
             }
         }
     }
@@ -1918,7 +2107,10 @@ impl ResolverPool {
         while let Some(res) = rx.recv().await {
             match res {
                 Ok(body) => return Ok(body),
-                Err(e) => last_err = Some(e),
+                Err(e) => {
+                    warn!("[DoH] Hedged query copy failed: {:#}", e);
+                    last_err = Some(e);
+                }
             }
         }
 
@@ -1971,7 +2163,10 @@ impl ResolverPool {
         while let Some(res) = rx.recv().await {
             match res {
                 Ok(body) => return Ok(body),
-                Err(e) => last_err = Some(e),
+                Err(e) => {
+                    warn!("[DoH Auth] Hedged handshake chunk error: {:#}", e);
+                    last_err = Some(e);
+                }
             }
         }
 
@@ -1986,7 +2181,13 @@ impl ResolverPool {
                 .await
             {
                 Ok(body) => return Ok(body),
-                Err(e) => last_err = Some(e),
+                Err(e) => {
+                    warn!(
+                        "[DoH Auth] Fallback handshake resolver {} failed: {:#}",
+                        resolver_url, e
+                    );
+                    last_err = Some(e);
+                }
             }
         }
 
@@ -2048,7 +2249,7 @@ impl ResolverPool {
                     .await
                 {
                     Ok(body) => {
-                        let _ = process_downlink_dns_body(
+                        if let Err(e) = process_downlink_dns_body(
                             &body,
                             &cip,
                             session_id,
@@ -2058,10 +2259,17 @@ impl ResolverPool {
                             &dl_tx,
                             &pc,
                         )
-                        .await;
+                        .await
+                        {
+                            warn!(
+                                "[DoH DL] Piggybacked downlink processing error ({}): {:#}",
+                                url_c, e
+                            );
+                        }
                         let _ = tx_c.send(Ok(())).await;
                     }
                     Err(e) => {
+                        warn!("[DoH TX] Resolver {} data chunk failed: {:#}", url_c, e);
                         let _ = tx_c.send(Err(e)).await;
                     }
                 }
@@ -2099,7 +2307,7 @@ impl ResolverPool {
                     .await
                 {
                     Ok(body) => {
-                        let _ = process_downlink_dns_body(
+                        if let Err(e) = process_downlink_dns_body(
                             &body,
                             &cip,
                             session_id,
@@ -2109,10 +2317,20 @@ impl ResolverPool {
                             &dl_tx,
                             &pc,
                         )
-                        .await;
+                        .await
+                        {
+                            warn!(
+                                "[DoH DL] Piggybacked staggered downlink processing error ({}): {:#}",
+                                url_c, e
+                            );
+                        }
                         let _ = tx_c.send(Ok(())).await;
                     }
                     Err(e) => {
+                        warn!(
+                            "[DoH TX] Staggered backup resolver {} data chunk failed: {:#}",
+                            url_c, e
+                        );
                         let _ = tx_c.send(Err(e)).await;
                     }
                 }
@@ -2140,7 +2358,7 @@ impl ResolverPool {
                     .await
                 {
                     Ok(body) => {
-                        let _ = process_downlink_dns_body(
+                        if let Err(e) = process_downlink_dns_body(
                             &body,
                             cipher,
                             session_id,
@@ -2150,11 +2368,20 @@ impl ResolverPool {
                             tun_dl_tx,
                             pacer,
                         )
-                        .await;
+                        .await
+                        {
+                            warn!(
+                                "[DoH DL] Inline-retry downlink processing error ({}): {:#}",
+                                resolver_url, e
+                            );
+                        }
                         return Ok(());
                     }
                     Err(e) => {
-                        debug!("[DoH] Resolver {} failed on retry: {}", resolver_url, e);
+                        warn!(
+                            "[DoH TX] Resolver {} failed on inline retry: {:#}",
+                            resolver_url, e
+                        );
                         last_err = Some(e);
                     }
                 }
@@ -2182,7 +2409,7 @@ impl ResolverPool {
             {
                 Ok(body) => return Ok(body),
                 Err(e) => {
-                    debug!("[DoH] Resolver {} failed: {}", resolver_url, e);
+                    warn!("[DoH] Resolver {} failed: {:#}", resolver_url, e);
                     last_err = Some(e);
                 }
             }
@@ -2214,7 +2441,7 @@ impl ResolverPool {
             {
                 Ok(body) => return Ok(body),
                 Err(e) => {
-                    debug!("[DoH] Resolver {} poll failed: {}", resolver_url, e);
+                    warn!("[DoH] Resolver {} poll failed: {:#}", resolver_url, e);
                     last_err = Some(e);
                 }
             }
@@ -2643,7 +2870,7 @@ impl AuthChannel for DohAuthChannel {
                 }
                 Err(e) => {
                     warn!(
-                        "[DoH Auth] All resolvers failed for handshake chunk {}/{}: {}",
+                        "[DoH Auth] All resolvers failed for handshake chunk {}/{}: {:#}",
                         idx + 1,
                         total,
                         e
@@ -2944,7 +3171,12 @@ impl ClientTransport for DohTransport {
             let writer_shutdown_notify = shutdown_notify.clone();
             tokio::spawn(async move {
                 while let Some(buf) = tun_dl_rx.recv().await {
-                    if tunnel_write.write_all(&buf).await.is_err() {
+                    if let Err(e) = tunnel_write.write_all(&buf).await {
+                        warn!(
+                            "[DoH] tunnel_write error ({}B): {:#}",
+                            buf.len(),
+                            anyhow::Error::from(e)
+                        );
                         break;
                     }
                 }
@@ -2958,17 +3190,32 @@ impl ClientTransport for DohTransport {
         let reader_shutdown_flag = shutdown_flag.clone();
         let reader_shutdown_notify = shutdown_notify.clone();
         let tunnel_reader_task = tokio::spawn(async move {
-            while let Ok(Some(packet)) = read_next_packet(&mut tunnel_read).await {
-                match inspect_outbound_tunnel_packet(&packet) {
-                    TunnelPacketAction::Forward => {
-                        queue_writer.push(packet);
+            loop {
+                match read_next_packet(&mut tunnel_read).await {
+                    Ok(Some(packet)) => match inspect_outbound_tunnel_packet(&packet) {
+                        TunnelPacketAction::Forward => {
+                            queue_writer.push(packet);
+                        }
+                        TunnelPacketAction::Drop => {}
+                        TunnelPacketAction::SyntheticReply(reply_pkt) => {
+                            let mut frame_buf = BytesMut::with_capacity(4 + reply_pkt.len());
+                            frame_packet_into(&mut frame_buf, &reply_pkt);
+                            // Non-blocking try_send so synthetic QUIC/AAAA bursts never stall TUN reads
+                            if let Err(e) = reader_tun_dl_tx.try_send(frame_buf) {
+                                warn!(
+                                    "[DoH] Dropped SyntheticReply (tun_dl_tx): {:#}",
+                                    anyhow::Error::from(e)
+                                );
+                            }
+                        }
+                    },
+                    Ok(None) => {
+                        info!("[DoH] tunnel_read reached EOF; shutting down DoH transport.");
+                        break;
                     }
-                    TunnelPacketAction::Drop => {}
-                    TunnelPacketAction::SyntheticReply(reply_pkt) => {
-                        let mut frame_buf = BytesMut::with_capacity(4 + reply_pkt.len());
-                        frame_packet_into(&mut frame_buf, &reply_pkt);
-                        // Non-blocking try_send so synthetic QUIC/AAAA bursts never stall TUN reads
-                        let _ = reader_tun_dl_tx.try_send(frame_buf);
+                    Err(e) => {
+                        warn!("[DoH] tunnel_read failed: {:#}", e);
+                        break;
                     }
                 }
             }
@@ -3042,7 +3289,7 @@ impl ClientTransport for DohTransport {
 
                         tokio::spawn(async move {
                             let _permit = permit;
-                            let _ = p
+                            if let Err(e) = p
                                 .send_data_chunk_hedged(
                                     &c,
                                     &chunk,
@@ -3059,7 +3306,10 @@ impl ClientTransport for DohTransport {
                                     &dl_tx,
                                     &pc,
                                 )
-                                .await;
+                                .await
+                            {
+                                warn!("[DoH TX-Retrans] Chunk retransmit failed: {:#}", e);
+                            }
                         });
                     }
                 }
@@ -3141,7 +3391,7 @@ impl ClientTransport for DohTransport {
                                 )
                                 .await
                             {
-                                debug!("[DoH TX-Prio] Uplink chunk failed: {}", e);
+                                warn!("[DoH TX-Prio] Uplink chunk failed: {:#}", e);
                             }
                         });
                     }
@@ -3266,8 +3516,8 @@ impl ClientTransport for DohTransport {
                                 )
                                 .await
                             {
-                                debug!(
-                                    "[DoH TX] Bulk uplink chunk failed across resolvers: {}",
+                                warn!(
+                                    "[DoH TX-Bulk] Bulk uplink chunk failed across resolvers: {:#}",
                                     e
                                 );
                             }
@@ -3413,16 +3663,19 @@ impl ClientTransport for DohTransport {
                                             }
                                         }
                                     }
-                                    Err(_) => {
+                                    Err(e) => {
                                         rx_shutdown_flag.store(true, Ordering::Release);
                                         rx_shutdown_notify.notify_waiters();
-                                        warn!("[DoH RX] Tunnel stream closed; exiting poller.");
+                                        warn!(
+                                            "[DoH RX-{}] Downlink processing error (exiting poller): {:#}",
+                                            worker_id, e
+                                        );
                                         break;
                                     }
                                 }
                             }
                             Err(e) => {
-                                debug!("[DoH RX-{}] Poll request failed: {}", worker_id, e);
+                                warn!("[DoH RX-{}] Poll request failed: {:#}", worker_id, e);
                                 tokio::select! {
                                     _ = tokio::time::sleep(Duration::from_millis(err_backoff_ms)) => {}
                                     _ = rx_shutdown_notify.notified() => break,
@@ -3434,6 +3687,99 @@ impl ClientTransport for DohTransport {
                     debug!("[DoH RX-{}] Poll worker exited", worker_id);
                 });
             }
+        }
+
+        // 4. Periodic 5s diagnostic heartbeat for DoH/DNS-53 rollout visibility
+        {
+            let st_flag = shutdown_flag.clone();
+            let st_notify = shutdown_notify.clone();
+            let st_pool = resolver_pool.clone();
+            let st_queue = uplink_queue.clone();
+            let st_ul_arq = uplink_arq.clone();
+            let st_dl = downlink_state.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                        _ = st_notify.notified() => break,
+                    }
+                    if st_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let (prio_q, bulk_q, prio_ovf, bulk_ovf, codel_drops) = st_queue.snapshot_stats();
+                    let (ul_inflight, ul_retrans_q, ul_cum_ack, ul_rto_ms, ul_exp, ul_evict, ul_q_drop, ul_retrans_tot) = {
+                        let ul = st_ul_arq.lock().unwrap();
+                        (
+                            ul.inflight.len(),
+                            ul.retransmit_chunks.len(),
+                            ul.cum_ack,
+                            ul.current_rto.as_millis(),
+                            ul.dropped_expired_pkts,
+                            ul.dropped_window_evict,
+                            ul.dropped_retrans_q_full,
+                            ul.total_retrans_chunks,
+                        )
+                    };
+                    let (dl_cum_ack, dl_high, dl_gaps, dl_partials, dl_gap_skips, dl_win_skips, dl_frag_ttl, dl_frag_inv) = {
+                        let dl = st_dl.lock().await;
+                        (
+                            dl.cum_ack_seq,
+                            dl.highest_rx_seq,
+                            dl.missing_gaps.len(),
+                            dl.partials.len(),
+                            dl.dropped_gap_skips,
+                            dl.dropped_window_skips,
+                            dl.dropped_frag_ttl,
+                            dl.dropped_frag_invalid,
+                        )
+                    };
+                    let now_ms = now_epoch_ms();
+                    let total_res = st_pool.urls.len();
+                    let mut healthy_res = 0usize;
+                    let mut total_sent = 0u64;
+                    let mut total_fail = 0u64;
+                    for i in 0..total_res {
+                        if now_ms >= st_pool.cooldown_until_ms[i].load(Ordering::Relaxed) {
+                            healthy_res += 1;
+                        }
+                        total_sent += st_pool.total_sent[i].load(Ordering::Relaxed);
+                        total_fail += st_pool.total_failed[i].load(Ordering::Relaxed);
+                    }
+                    let aimd_cur = st_pool.aimd_limit.load(Ordering::Relaxed);
+                    let bulk_in = st_pool.bulk_inflight.load(Ordering::Relaxed);
+                    info!(
+                        "[DoH Stats] resolvers={}/{} sent={} fail={} aimd={}/{} bulk_in={} | ul(q={}/{} inflight={} retx_q={} retx_tot={} ack={} rto={}ms drops[exp={} evict={} rq_full={} codel={} bulk_ovf={} prio_ovf={}]) | dl(ack={} high={} gaps={} partials={} drops[gap={} win={} frag_ttl={} frag_inv={}])",
+                        healthy_res,
+                        total_res,
+                        total_sent,
+                        total_fail,
+                        aimd_cur,
+                        st_pool.aimd_max,
+                        bulk_in,
+                        prio_q,
+                        bulk_q,
+                        ul_inflight,
+                        ul_retrans_q,
+                        ul_retrans_tot,
+                        ul_cum_ack,
+                        ul_rto_ms,
+                        ul_exp,
+                        ul_evict,
+                        ul_q_drop,
+                        codel_drops,
+                        bulk_ovf,
+                        prio_ovf,
+                        dl_cum_ack,
+                        dl_high,
+                        dl_gaps,
+                        dl_partials,
+                        dl_gap_skips,
+                        dl_win_skips,
+                        dl_frag_ttl,
+                        dl_frag_inv,
+                    );
+                }
+            });
         }
 
         info!("[DoH] Transport session fully established.");
