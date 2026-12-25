@@ -9,7 +9,7 @@ Yandex Disk Ring-Buffer Full-Duplex Soak Test for ANet (Cloud-Disk Transport Pro
 Архитектура на 1 аккаунте (N=1):
   - Папка `up/` (Client -> Server) и папка `dn/` (Server -> Client) внутри `--root-dir`.
   - Фиксированное кольцо из K слотов (`s00.txt .. s{K-1}.txt`) с перезаписью (`overwrite=true`)
-    и расширением `.txt` (плюс браузерный User-Agent для обхода троттлинга расширений).
+    и расширением `.txt` (плюс браузерный User-Agent для снижения риска троттлинга по расширению).
   - Без `IDLE`: чтение работает через адаптивный поллинг `GET /v1/disk/resources`
     с отслеживанием изменений `(md5, modified, size)` без лишних запросов stat по файлам.
   - Zero-Overwrite управление окном: клиент не перезаписывает слот `seq`, пока сервер не
@@ -841,7 +841,7 @@ async def main():
         "--payload-mode",
         choices=["raw", "ascii"],
         default="raw",
-        help="Тип содержимого: raw (бинарный шифротекст-имитация) или ascii (A/B проверка DPI magic header)",
+        help="Тип содержимого: raw (бинарный шифротекст-имитация) или ascii (A/B проверка заголовка)",
     )
     parser.add_argument("--duration-mins", type=float, default=2.0, help="Длительность теста в минутах")
     parser.add_argument("--no-cleanup", action="store_true", help="Не удалять тестовую папку после завершения")
