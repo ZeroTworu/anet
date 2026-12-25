@@ -14,7 +14,7 @@ use anet_common::transport::{unwrap_packet, wrap_packet_slice};
 use bytes::Bytes;
 use dashmap::DashMap;
 use futures::stream::{self, StreamExt};
-use log::{debug, info, warn};
+use log::{error, info, warn};
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::str::FromStr;
@@ -208,6 +208,7 @@ async fn run_client_downlink_batcher(
     throttle_backoff: Duration,
 ) {
     let mut batcher = PacketBatcher::new(max_batch_bytes, coalesce_ms);
+    let mut sent_batches = 0u64;
     info!(
         "[Maild Downlink] Started Self-Clocking Downlink Batcher for session {} ({})",
         client_info.session_id, client_info.assigned_ip
@@ -257,6 +258,8 @@ async fn run_client_downlink_batcher(
 
         // Fair/Self-Clocking acquisition of an account slot & ring slot
         let mut chosen: Option<(Arc<ServerAccountRing>, OwnedSemaphorePermit, u64, usize)> = None;
+        let wait_started = Instant::now();
+        let mut last_stall_log = Instant::now();
         while !session_entry.stop_flag.load(Ordering::Relaxed) {
             let rings = session_entry.session_pool.rings.read().await.clone();
             if !rings.is_empty() {
@@ -288,6 +291,31 @@ async fn run_client_downlink_batcher(
             if chosen.is_some() {
                 break;
             }
+            if wait_started.elapsed() >= Duration::from_secs(2)
+                && last_stall_log.elapsed() >= Duration::from_secs(2)
+            {
+                last_stall_log = Instant::now();
+                let mut state_summary = Vec::with_capacity(rings.len());
+                for r in &rings {
+                    let tx_w = r.tx_window.lock().await;
+                    state_summary.push(format!(
+                        "Acc#{}[healthy={},permits={},tx_next={},tx_ack={},inflight={}]",
+                        r.account_idx,
+                        r.healthy.load(Ordering::Acquire),
+                        r.scheduler.upload_sem.available_permits(),
+                        tx_w.next_seq,
+                        tx_w.ack_seq,
+                        tx_w.inflight_count()
+                    ));
+                }
+                warn!(
+                    "[Maild Downlink][{}] Stalled waiting {:.1}s for free ring/slot (queued={}B): {}",
+                    client_info.session_id,
+                    wait_started.elapsed().as_secs_f32(),
+                    batcher.current_bytes(),
+                    state_summary.join(", ")
+                );
+            }
             tokio::select! {
                 _ = session_entry.session_pool.pool_updated.notified() => {}
                 _ = tokio::time::sleep(Duration::from_millis(20)) => {}
@@ -317,6 +345,7 @@ async fn run_client_downlink_batcher(
             poll_active_window_ms,
             meta_rps_budget,
         );
+        let raw_len = raw_batch.len();
         let env = RingEnvelope {
             flags: RING_FLAG_HAS_POLL_HINT,
             poll_hint_ms,
@@ -325,6 +354,7 @@ async fn run_client_downlink_batcher(
             batch_payload: Bytes::from(raw_batch),
         };
         let encoded = env.encode_padded(&padding_buckets);
+        let wire_len = encoded.len();
         let astp_seq = client_info.sequence.fetch_add(1, Ordering::Relaxed);
         let encrypted = match wrap_packet_slice(
             &client_info.cipher,
@@ -335,11 +365,19 @@ async fn run_client_downlink_batcher(
         ) {
             Ok(b) => b,
             Err(e) => {
-                warn!("[Maild Downlink] wrap_packet_slice failed: {e}");
+                error!("[Maild Downlink][{}] wrap_packet_slice failed: {e:#}", client_info.session_id);
                 drop(permit);
                 continue;
             }
         };
+
+        sent_batches += 1;
+        if sent_batches <= 5 || sent_batches % 50 == 0 {
+            info!(
+                "[Maild Downlink][{}][Acc #{}] Batch #{}: ring_seq={}, slot={}, ring_ack={}, batch={}B, wire={}B, poll_hint={}ms",
+                client_info.session_id, ring.account_idx, sent_batches, ring_seq, ring_slot, ring_ack, raw_len, wire_len, poll_hint_ms
+            );
+        }
 
         let slot_path = format!("{}/{}", ring.dn_dir, format_slot_filename(&naming, ring_slot));
         let sess_c = session_entry.clone();
@@ -356,6 +394,12 @@ async fn run_client_downlink_batcher(
                     .await
                 {
                     Ok(_) => {
+                        if attempt > 1 {
+                            info!(
+                                "[Maild Downlink][{}][Acc #{}] Upload recovered on attempt {} ({})",
+                                ring.session_id, ring.account_idx, attempt, slot_path
+                            );
+                        }
                         ring.healthy.store(true, Ordering::Release);
                         break;
                     }
@@ -365,8 +409,8 @@ async fn run_client_downlink_batcher(
                         ..
                     }) => {
                         warn!(
-                            "[Maild Downlink][Acc #{}] Rate limit/captcha uploading {}: {message}",
-                            ring.account_idx, slot_path
+                            "[Maild Downlink][{}][Acc #{}] Rate limit/captcha uploading {} (attempt {}): {message}",
+                            ring.session_id, ring.account_idx, slot_path, attempt
                         );
                         if is_captcha {
                             ring.healthy.store(false, Ordering::Release);
@@ -377,12 +421,17 @@ async fn run_client_downlink_batcher(
                         }
                     }
                     Err(e) => {
-                        debug!(
-                            "[Maild Downlink][Acc #{}] Upload attempt {} failed ({}): {e}",
-                            ring.account_idx, attempt, slot_path
-                        );
                         if attempt >= 3 {
+                            error!(
+                                "[Maild Downlink][{}][Acc #{}] Upload attempt {} failed ({}, marking unhealthy): {e:#}",
+                                ring.session_id, ring.account_idx, attempt, slot_path
+                            );
                             ring.healthy.store(false, Ordering::Release);
+                        } else {
+                            warn!(
+                                "[Maild Downlink][{}][Acc #{}] Upload attempt {} failed ({}): {e:#}",
+                                ring.session_id, ring.account_idx, attempt, slot_path
+                            );
                         }
                         tokio::time::sleep(delay).await;
                     }
@@ -448,19 +497,30 @@ async fn process_ring_entries(
                                 decoded.push(env);
                             }
                             Err(e) => {
-                                debug!("[Maild Uplink] RingEnvelope decode error: {e}");
+                                error!(
+                                    "[Maild Uplink][{}][Acc #{}] RingEnvelope decode error on {}: {e:#}",
+                                    ring.session_id, ring.account_idx, entry.name
+                                );
                             }
                         },
                         Err(e) => {
-                            debug!(
-                                "[Maild Uplink] AEAD unwrap failed for {} on {}: {e}",
-                                ring.session_id, entry.name
+                            error!(
+                                "[Maild Uplink][{}][Acc #{}] AEAD unwrap failed on {}: {e:#}",
+                                ring.session_id, ring.account_idx, entry.name
                             );
                         }
                     },
-                    Err(MaildApiError::NotFound(_)) => {}
+                    Err(MaildApiError::NotFound(m)) => {
+                        warn!(
+                            "[Maild Uplink][{}][Acc #{}] Chunk {} disappeared/404: {m}",
+                            ring.session_id, ring.account_idx, entry.home
+                        );
+                    }
                     Err(e) => {
-                        debug!("[Maild Uplink] Download chunk {} failed: {e}", entry.name);
+                        warn!(
+                            "[Maild Uplink][{}][Acc #{}] Download chunk {} failed: {e:#}",
+                            ring.session_id, ring.account_idx, entry.home
+                        );
                     }
                 }
             }
@@ -476,16 +536,32 @@ async fn process_ring_entries(
                 ack_advanced = true;
             }
             if env.is_bind_only() {
+                info!(
+                    "[Maild Uplink][{}][Acc #{}] Received BIND_ONLY frame (ring_seq={}, ring_ack={})",
+                    ring.session_id, ring.account_idx, env.ring_seq, env.ring_ack
+                );
                 if env.ring_seq != u64::MAX {
                     let _ = ring.rx_window.lock().await.on_recv(env.ring_seq);
                 }
                 continue;
             }
             if env.is_ack_only() {
+                if env.ring_ack <= 5 || env.ring_ack % 50 == 0 {
+                    info!(
+                        "[Maild Uplink][{}][Acc #{}] Received standalone ACK (ring_ack={})",
+                        ring.session_id, ring.account_idx, env.ring_ack
+                    );
+                }
                 continue;
             }
             if !ring.rx_window.lock().await.on_recv(env.ring_seq) {
                 continue;
+            }
+            if env.ring_seq < 5 || env.ring_seq % 50 == 0 {
+                info!(
+                    "[Maild Uplink][{}][Acc #{}] Decoded batch: ring_seq={}, ring_ack={}, payload={}B",
+                    ring.session_id, ring.account_idx, env.ring_seq, env.ring_ack, env.batch_payload.len()
+                );
             }
             had_new_data = true;
             for pkt in unpack_batch(&env.batch_payload) {
@@ -564,19 +640,26 @@ async fn process_ring_entries(
                     let ring_c = ring.clone();
                     tokio::spawn(async move {
                         let _held = permit;
-                        if ring_c
+                        match ring_c
                             .scheduler
                             .client
                             .upload_chunk(&ctrl_path, encrypted)
                             .await
-                            .is_ok()
                         {
-                            ring_c
-                                .last_acked_rx
-                                .fetch_max(cur_rx_contig, Ordering::Release);
-                            ring_c
-                                .last_ack_sent_ms
-                                .store(now_epoch_ms(), Ordering::Release);
+                            Ok(_) => {
+                                ring_c
+                                    .last_acked_rx
+                                    .fetch_max(cur_rx_contig, Ordering::Release);
+                                ring_c
+                                    .last_ack_sent_ms
+                                    .store(now_epoch_ms(), Ordering::Release);
+                            }
+                            Err(e) => {
+                                warn!(
+                                    "[Maild Downlink][{}][Acc #{}] Standalone ACK upload failed ({}): {e:#}",
+                                    ring_c.session_id, ring_c.account_idx, ctrl_path
+                                );
+                            }
                         }
                         ring_c.ack_inflight.store(false, Ordering::Release);
                     });
@@ -828,7 +911,7 @@ async fn run_account_scheduler_loop(
                                                 if let Err(e) =
                                                     scheduler.client.upload_chunk(&p4_path, resp_bytes).await
                                                 {
-                                                    warn!("[Maild Auth] Phase 4 upload failed: {e}");
+                                                    error!("[Maild Auth] Phase 4 upload failed: {e:#}");
                                                 }
                                             }
                                         }
@@ -838,7 +921,7 @@ async fn run_account_scheduler_loop(
                                     }
                                 }
                                 Err(e) => {
-                                    warn!("[Maild Auth][Acc #{}] Phase 3 download error for {}: {e}", scheduler.account_idx, entry.home);
+                                    warn!("[Maild Auth][Acc #{}] Phase 3 download error for {}: {e:#}", scheduler.account_idx, entry.home);
                                 }
                             }
                             continue;
@@ -893,7 +976,7 @@ async fn run_account_scheduler_loop(
                                             if let Err(e) =
                                                 scheduler.client.upload_chunk(&p2_path, resp_bytes).await
                                             {
-                                                warn!("[Maild Auth][Acc #{}] Phase 2 upload failed ({}): {e}", scheduler.account_idx, p2_path);
+                                                error!("[Maild Auth][Acc #{}] Phase 2 upload failed ({}): {e:#}", scheduler.account_idx, p2_path);
                                             } else {
                                                 info!("[Maild Auth][Acc #{}] Processed Phase 1 -> uploaded Phase 2 ({})", scheduler.account_idx, p2_name);
                                             }
@@ -978,7 +1061,7 @@ async fn run_account_scheduler_loop(
                     next_root_poll = Instant::now() + throttle_backoff;
                 }
                 Err(e) => {
-                    warn!("[Maild Server][Acc #{}] Root poll error ({}): {e}", scheduler.account_idx, root_dir);
+                    warn!("[Maild Server][Acc #{}] Root poll error ({}): {e:#}", scheduler.account_idx, root_dir);
                     next_root_poll = Instant::now() + Duration::from_secs(2);
                 }
             }
@@ -1072,9 +1155,9 @@ async fn run_account_scheduler_loop(
                     *ring.next_poll_at.lock().await = Instant::now() + throttle_backoff;
                 }
                 Err(e) => {
-                    debug!(
-                        "[Maild Server][Acc #{}] Uplink poll error for {}: {e}",
-                        scheduler.account_idx, ring.session_id
+                    warn!(
+                        "[Maild Server][Acc #{}] Uplink poll error for {} ({}): {e:#}",
+                        scheduler.account_idx, ring.session_id, ring.up_dir
                     );
                     *ring.next_poll_at.lock().await = Instant::now() + Duration::from_millis(500);
                 }

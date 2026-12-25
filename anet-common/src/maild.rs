@@ -3,7 +3,7 @@ use crate::consts::TRANSPORT_ENVELOPE_OVERHEAD;
 use crate::http_help::BrowserProfile;
 use anyhow::{Context, Result};
 use bytes::{BufMut, Bytes, BytesMut};
-use log::{debug, warn};
+use log::{debug, error, info, warn};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use reqwest::{Client, StatusCode};
@@ -893,6 +893,11 @@ impl MaildCloudClient {
         }
         ips.sort_unstable();
         ips.dedup();
+        let dl_list = self.prewarmed_download_bases.read().unwrap().clone();
+        info!(
+            "[MaildCloudClient][{}] Prewarmed shards (dl_bases={:?}) -> bypass IPs: {:?}",
+            self.account.email, dl_list, ips
+        );
         ips
     }
 
@@ -1021,13 +1026,13 @@ impl MaildCloudClient {
         let resp = req
             .send()
             .await
-            .map_err(|e| MaildApiError::Network(format!("o2.mail.ru/token: {e}")))?;
+            .map_err(|e| MaildApiError::Network(format!("o2.mail.ru/token: {e:#}")))?;
         let status = resp.status();
         let headers = resp.headers().clone();
         let raw = resp
             .bytes()
             .await
-            .map_err(|e| MaildApiError::Network(format!("o2.mail.ru/token read: {e}")))?;
+            .map_err(|e| MaildApiError::Network(format!("o2.mail.ru/token read: {e:#}")))?;
 
         if Self::detect_html_captcha(&headers, &raw) {
             return Err(MaildApiError::RateLimited {
@@ -1045,7 +1050,11 @@ impl MaildCloudClient {
         }
         let parsed: TokenResponseJson = serde_json::from_slice(&raw).map_err(|e| {
             let preview = String::from_utf8_lossy(&raw[..raw.len().min(180)]);
-            MaildApiError::AuthFailed(format!("Invalid OAuth JSON ({status}): {e} | {preview}"))
+            error!(
+                "[MaildOAuth][{}] Invalid OAuth JSON ({status}): {e:#} | {preview}",
+                self.account.email
+            );
+            MaildApiError::AuthFailed(format!("Invalid OAuth JSON ({status}): {e:#} | {preview}"))
         })?;
         let Some(access_token) = parsed.access_token.filter(|s| !s.is_empty()) else {
             let err_desc = parsed
@@ -1116,13 +1125,13 @@ impl MaildCloudClient {
         let resp = req
             .send()
             .await
-            .map_err(|e| MaildApiError::Network(format!("dispatcher/{endpoint}: {e}")))?;
+            .map_err(|e| MaildApiError::Network(format!("dispatcher/{endpoint}: {e:#}")))?;
         let status = resp.status();
         let headers = resp.headers().clone();
         let raw = resp
             .bytes()
             .await
-            .map_err(|e| MaildApiError::Network(format!("dispatcher/{endpoint} read: {e}")))?;
+            .map_err(|e| MaildApiError::Network(format!("dispatcher/{endpoint} read: {e:#}")))?;
         if Self::detect_html_captcha(&headers, &raw) {
             return Err(MaildApiError::RateLimited {
                 status: status.as_u16(),
@@ -1186,13 +1195,13 @@ impl MaildCloudClient {
             let resp = req
                 .send()
                 .await
-                .map_err(|e| MaildApiError::Network(format!("{method}: {e}")))?;
+                .map_err(|e| MaildApiError::Network(format!("{method}: {e:#}")))?;
             let status = resp.status();
             let headers = resp.headers().clone();
             let raw = resp
                 .bytes()
                 .await
-                .map_err(|e| MaildApiError::Network(format!("{method} read: {e}")))?;
+                .map_err(|e| MaildApiError::Network(format!("{method} read: {e:#}")))?;
 
             if status == StatusCode::UNAUTHORIZED && attempt == 0 {
                 token = self.get_access_token(true).await?;
@@ -1443,13 +1452,13 @@ impl MaildCloudClient {
         let resp = req
             .send()
             .await
-            .map_err(|e| MaildApiError::Network(format!("upload PUT: {e}")))?;
+            .map_err(|e| MaildApiError::Network(format!("upload PUT: {e:#}")))?;
         let status = resp.status();
         let headers = resp.headers().clone();
         let raw = resp
             .bytes()
             .await
-            .map_err(|e| MaildApiError::Network(format!("upload read: {e}")))?;
+            .map_err(|e| MaildApiError::Network(format!("upload read: {e:#}")))?;
         Ok((status, headers, raw))
     }
 
@@ -1486,6 +1495,10 @@ impl MaildCloudClient {
                 });
             }
             if status.is_server_error() {
+                warn!(
+                    "[MaildCloudClient][{}] Upload shard HTTP {status} ({}), invalidating shard cache: {}",
+                    self.account.email, upload_base, Self::html_preview(&raw)
+                );
                 self.invalidate_shards().await;
                 return Err(MaildApiError::ShardError(format!(
                     "upload shard HTTP {status}"
@@ -1579,13 +1592,13 @@ impl MaildCloudClient {
         let resp = req
             .send()
             .await
-            .map_err(|e| MaildApiError::Network(format!("download GET: {e}")))?;
+            .map_err(|e| MaildApiError::Network(format!("download GET: {e:#}")))?;
         let status = resp.status();
         let headers = resp.headers().clone();
         let raw = resp
             .bytes()
             .await
-            .map_err(|e| MaildApiError::Network(format!("download read: {e}")))?;
+            .map_err(|e| MaildApiError::Network(format!("download read: {e:#}")))?;
         Ok((status, headers, raw))
     }
 
@@ -1617,6 +1630,10 @@ impl MaildCloudClient {
                 });
             }
             if status.is_server_error() {
+                warn!(
+                    "[MaildCloudClient][{}] Download shard HTTP {status} ({}), invalidating shard cache: {}",
+                    self.account.email, download_base, Self::html_preview(&raw)
+                );
                 self.invalidate_shards().await;
                 return Err(MaildApiError::ShardError(format!(
                     "download shard HTTP {status}"
@@ -1658,6 +1675,10 @@ impl MaildCloudClient {
                 )));
             }
             if cur_mode != start_mode {
+                info!(
+                    "[MaildCloudClient][{}] Switched download_mode {} -> {} on {}",
+                    self.account.email, start_mode, cur_mode, download_base
+                );
                 self.download_mode.store(cur_mode, Ordering::Relaxed);
             }
             return Ok(raw);

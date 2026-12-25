@@ -18,7 +18,7 @@ use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use futures::stream::{self, StreamExt};
-use log::{debug, info, warn};
+use log::{error, info, warn};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -95,7 +95,7 @@ impl AuthChannel for MaildAuthChannel {
             self.client
                 .upload_chunk(&p1_path, data)
                 .await
-                .map_err(|e| anyhow!("Mail.ru Phase 1 upload failed: {e}"))?;
+                .map_err(|e| anyhow!("Mail.ru Phase 1 upload failed: {e:#}"))?;
             info!("[MaildAuth] Uploaded Phase 1 ({}) -> waiting for server reply", p1_name);
             return Ok(());
         }
@@ -105,7 +105,7 @@ impl AuthChannel for MaildAuthChannel {
         self.client
             .upload_chunk(&p3_path, data)
             .await
-            .map_err(|e| anyhow!("Mail.ru Phase 3 upload failed: {e}"))?;
+            .map_err(|e| anyhow!("Mail.ru Phase 3 upload failed: {e:#}"))?;
         info!("[MaildAuth] Uploaded Phase 3 chunk -> waiting for Phase 4");
         Ok(())
     }
@@ -138,17 +138,17 @@ impl AuthChannel for MaildAuthChannel {
                             .client
                             .download_chunk(&found.home)
                             .await
-                            .map_err(|e| anyhow!("Mail.ru Auth phase {next_phase} download error: {e}"))?;
+                            .map_err(|e| anyhow!("Mail.ru Auth phase {next_phase} download error: {e:#}"))?;
                         let _ = self.client.remove_path(&target_path).await;
                         return Ok(raw);
                     }
                 }
                 Err(e) if e.is_rate_limit_or_captcha() => {
-                    warn!("[MaildAuth] Rate limit/captcha while polling handshake: {e}");
+                    warn!("[MaildAuth] Rate limit/captcha while polling handshake: {e:#}");
                     tokio::time::sleep(Duration::from_millis(800)).await;
                 }
                 Err(e) => {
-                    warn!("[MaildAuth] Poll list error while waiting for handshake reply: {e}");
+                    warn!("[MaildAuth] Poll list error while waiting for handshake reply: {e:#}");
                 }
             }
             if Instant::now() >= deadline {
@@ -295,6 +295,14 @@ async fn upload_with_retries(
         attempts += 1;
         match client.upload_chunk(slot_path, payload.clone()).await {
             Ok(_) => {
+                if attempts > 1 {
+                    info!(
+                        "[Maild Uplink][{}] Upload recovered on attempt {} for {}",
+                        client.email(),
+                        attempts,
+                        slot_path
+                    );
+                }
                 healthy.store(true, Ordering::Release);
                 return true;
             }
@@ -304,9 +312,10 @@ async fn upload_with_retries(
                 ..
             }) => {
                 warn!(
-                    "[Maild Client][{}] Rate limit/captcha on upload {}: {message}",
+                    "[Maild Client][{}] Rate limit/captcha on upload {} (attempt {}): {message}",
                     client.email(),
-                    slot_path
+                    slot_path,
+                    attempts
                 );
                 if is_captcha {
                     healthy.store(false, Ordering::Release);
@@ -317,14 +326,21 @@ async fn upload_with_retries(
                 }
             }
             Err(e) => {
-                debug!(
-                    "[Maild Client][{}] Upload attempt {} failed for {}: {e}",
-                    client.email(),
-                    attempts,
-                    slot_path
-                );
                 if attempts >= 3 {
+                    error!(
+                        "[Maild Client][{}] Upload attempt {} failed for {} (marking unhealthy): {e:#}",
+                        client.email(),
+                        attempts,
+                        slot_path
+                    );
                     healthy.store(false, Ordering::Release);
+                } else {
+                    warn!(
+                        "[Maild Client][{}] Upload attempt {} failed for {}: {e:#}",
+                        client.email(),
+                        attempts,
+                        slot_path
+                    );
                 }
                 tokio::time::sleep(delay).await;
             }
@@ -354,6 +370,7 @@ async fn run_client_uplink_dispatcher(
 ) {
     let mut batcher = PacketBatcher::new(max_batch_bytes, coalesce_ms);
     let mut rr_cursor = 0usize;
+    let mut sent_batches = 0u64;
     info!(
         "[Maild Uplink] Started Self-Clocking Ring Dispatcher (Accounts: {}, MaxBatch: {} KiB, Coalesce: {} ms)",
         slots.len(),
@@ -418,6 +435,8 @@ async fn run_client_uplink_dispatcher(
 
         // Acquire an account slot with available upload concurrency AND free ring window slot
         let mut chosen: Option<(usize, OwnedSemaphorePermit, u64, usize)> = None;
+        let wait_started = Instant::now();
+        let mut last_stall_log = Instant::now();
         while !stop_flag.load(Ordering::Relaxed) {
             let any_healthy = slots.iter().any(|s| s.healthy.load(Ordering::Acquire));
             for offset in 0..slots.len() {
@@ -440,6 +459,30 @@ async fn run_client_uplink_dispatcher(
             }
             if chosen.is_some() {
                 break;
+            }
+            if wait_started.elapsed() >= Duration::from_secs(2)
+                && last_stall_log.elapsed() >= Duration::from_secs(2)
+            {
+                last_stall_log = Instant::now();
+                let mut state_summary = Vec::with_capacity(slots.len());
+                for s in &slots {
+                    let tx_w = s.tx_window.lock().await;
+                    state_summary.push(format!(
+                        "Acc#{}[healthy={},permits={},tx_next={},tx_ack={},inflight={}]",
+                        s.index,
+                        s.healthy.load(Ordering::Acquire),
+                        s.upload_sem.available_permits(),
+                        tx_w.next_seq,
+                        tx_w.ack_seq,
+                        tx_w.inflight_count()
+                    ));
+                }
+                warn!(
+                    "[Maild Uplink] Stalled waiting {:.1}s for free slot/window (queued={}B): {}",
+                    wait_started.elapsed().as_secs_f32(),
+                    batcher.current_bytes(),
+                    state_summary.join(", ")
+                );
             }
             tokio::select! {
                 biased;
@@ -471,6 +514,7 @@ async fn run_client_uplink_dispatcher(
         tunnel_last_activity_ms.store(now_ms, Ordering::Relaxed);
         tunnel_reader_wake_notify.notify_waiters();
 
+        let raw_len = raw_batch.len();
         let env = RingEnvelope {
             flags: 0,
             poll_hint_ms: 0,
@@ -479,15 +523,24 @@ async fn run_client_uplink_dispatcher(
             batch_payload: Bytes::from(raw_batch),
         };
         let encoded = env.encode_padded(&padding_buckets);
+        let wire_len = encoded.len();
         let astp_seq = sequence.fetch_add(1, Ordering::Relaxed);
         let encrypted = match wrap_packet_slice(&cipher, &nonce_prefix, astp_seq, &encoded, 0) {
             Ok(b) => b,
             Err(e) => {
-                warn!("[Maild Uplink] wrap_packet_slice failed: {e}");
+                error!("[Maild Uplink] wrap_packet_slice failed: {e:#}");
                 drop(permit);
                 continue;
             }
         };
+
+        sent_batches += 1;
+        if sent_batches <= 5 || sent_batches % 50 == 0 {
+            info!(
+                "[Maild Uplink][Acc #{}] Batch #{}: ring_seq={}, slot={}, ring_ack={}, batch={}B, wire={}B",
+                slot.index, sent_batches, ring_seq, ring_slot, ring_ack, raw_len, wire_len
+            );
+        }
 
         let slot_path = format!("{}/{}", slot.up_dir, format_slot_filename(&naming, ring_slot));
         let stop_c = stop_flag.clone();
@@ -533,6 +586,8 @@ async fn run_client_account_poller(
     let mut write_buf = BytesMut::with_capacity(64 * 1024);
     let mut force_immediate = false;
     let mut dl_fail_streak = 0u32;
+    let mut rx_batches = 0u64;
+    let mut poll_err_streak = 0u32;
     let ack_threshold = ((max_inflight / 2).max(2)) as u64;
 
     info!(
@@ -561,12 +616,23 @@ async fn run_client_account_poller(
 
         let entries = match slot.client.list_folder(&slot.dn_dir).await {
             Ok(list) => {
+                if poll_err_streak > 0 {
+                    info!(
+                        "[Maild Downlink][Acc #{}] Folder polling recovered after {} error(s)",
+                        slot.index, poll_err_streak
+                    );
+                    poll_err_streak = 0;
+                }
                 if dl_fail_streak < 3 {
                     slot.healthy.store(true, Ordering::Release);
                 }
                 list
             }
             Err(e) if e.is_not_found() => {
+                warn!(
+                    "[Maild Downlink][Acc #{}] dn_dir {} not found yet: {e:#}",
+                    slot.index, slot.dn_dir
+                );
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 continue;
             }
@@ -579,7 +645,11 @@ async fn run_client_account_poller(
                 continue;
             }
             Err(e) => {
-                debug!("[Maild Downlink][Acc #{}] Poll error: {e}", slot.index);
+                poll_err_streak = poll_err_streak.saturating_add(1);
+                warn!(
+                    "[Maild Downlink][Acc #{}] Poll error #{} on {}: {e:#}",
+                    slot.index, poll_err_streak, slot.dn_dir
+                );
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 continue;
             }
@@ -620,21 +690,31 @@ async fn run_client_account_poller(
                                     decoded_envelopes.push(env);
                                 }
                                 Err(e) => {
-                                    debug!("[Maild Downlink] RingEnvelope decode error: {e}");
+                                    error!("[Maild Downlink][Acc #{}] RingEnvelope decode error on {}: {e:#}", slot.index, entry.name);
                                 }
                             },
                             Err(e) => {
-                                debug!("[Maild Downlink] AEAD unwrap error on {}: {e}", entry.name);
+                                error!("[Maild Downlink][Acc #{}] AEAD unwrap error on {}: {e:#}", slot.index, entry.name);
                             }
                         }
                     }
-                    Err(MaildApiError::NotFound(_)) => {}
+                    Err(MaildApiError::NotFound(m)) => {
+                        warn!("[Maild Downlink][Acc #{}] Chunk {} disappeared/404: {m}", slot.index, entry.home);
+                    }
                     Err(e) => {
                         dl_fail_streak = dl_fail_streak.saturating_add(1);
                         if dl_fail_streak >= 3 {
+                            error!(
+                                "[Maild Downlink][Acc #{}] Download chunk {} failed (streak={}, marking unhealthy): {e:#}",
+                                slot.index, entry.home, dl_fail_streak
+                            );
                             slot.healthy.store(false, Ordering::Release);
+                        } else {
+                            warn!(
+                                "[Maild Downlink][Acc #{}] Download chunk {} failed (streak={}): {e:#}",
+                                slot.index, entry.home, dl_fail_streak
+                            );
                         }
-                        debug!("[Maild Downlink] Download chunk {} failed: {e}", entry.name);
                     }
                 }
             }
@@ -652,6 +732,12 @@ async fn run_client_account_poller(
                     ack_advanced = true;
                 }
                 if env.is_ack_only() || env.is_bind_only() {
+                    if rx_batches < 5 {
+                        info!(
+                            "[Maild Downlink][Acc #{}] Control frame: flags=0x{:02x}, ring_ack={}, poll_hint={}ms",
+                            slot.index, env.flags, env.ring_ack, env.poll_hint_ms
+                        );
+                    }
                     continue;
                 }
                 let is_new = slot.rx_window.lock().await.on_recv(env.ring_seq);
@@ -660,6 +746,13 @@ async fn run_client_account_poller(
                 }
                 got_new_data = true;
                 let packets = unpack_batch(&env.batch_payload);
+                rx_batches += 1;
+                if rx_batches <= 5 || rx_batches % 50 == 0 {
+                    info!(
+                        "[Maild Downlink][Acc #{}] Batch #{}: ring_seq={}, ring_ack={}, payload={}B, pkts={}",
+                        slot.index, rx_batches, env.ring_seq, env.ring_ack, env.batch_payload.len(), packets.len()
+                    );
+                }
                 write_buf.clear();
                 for pkt in packets {
                     if pkt.len() >= 20 {
@@ -717,11 +810,19 @@ async fn run_client_account_poller(
                         let slot_c = slot.clone();
                         tokio::spawn(async move {
                             let _held = permit;
-                            if slot_c.client.upload_chunk(&ctrl_path, encrypted).await.is_ok() {
-                                slot_c.last_acked_rx.fetch_max(cur_rx_contig, Ordering::Release);
-                                slot_c
-                                    .last_ack_sent_ms
-                                    .store(now_epoch_ms(), Ordering::Release);
+                            match slot_c.client.upload_chunk(&ctrl_path, encrypted).await {
+                                Ok(_) => {
+                                    slot_c.last_acked_rx.fetch_max(cur_rx_contig, Ordering::Release);
+                                    slot_c
+                                        .last_ack_sent_ms
+                                        .store(now_epoch_ms(), Ordering::Release);
+                                }
+                                Err(e) => {
+                                    warn!(
+                                        "[Maild Uplink][Acc #{}] Standalone ACK upload failed ({}): {e:#}",
+                                        slot_c.index, ctrl_path
+                                    );
+                                }
                             }
                             slot_c.ack_inflight.store(false, Ordering::Release);
                         });
@@ -866,6 +967,7 @@ impl ClientTransport for MaildCloudTransport {
         }
         bypass_ips.sort_unstable();
         bypass_ips.dedup();
+        info!("[Maild Client] Final bypass_ips ({}): {:?}", bypass_ips.len(), bypass_ips);
 
         info!(
             "[Maild Client] Handshake succeeded on primary account {}! Assigned IP: {}, Session: {}",
@@ -888,10 +990,10 @@ impl ClientTransport for MaildCloudTransport {
             ));
 
             if let Err(e) = cli.ensure_dir_recursive(&up_dir).await {
-                warn!("[Maild Client] Failed to create up_dir for {}: {e}", acc.email);
+                warn!("[Maild Client] Failed to create up_dir {} for {}: {e:#}", up_dir, acc.email);
             }
             if let Err(e) = cli.ensure_dir_recursive(&dn_dir).await {
-                warn!("[Maild Client] Failed to create dn_dir for {}: {e}", acc.email);
+                warn!("[Maild Client] Failed to create dn_dir {} for {}: {e:#}", dn_dir, acc.email);
             }
 
             let tx_win = TxRingWindow::new(ring_slots, max_inflight);
@@ -914,9 +1016,9 @@ impl ClientTransport for MaildCloudTransport {
                     let bind_path =
                         format!("{up_dir}/{}", format_slot_filename(&naming, ring_slots));
                     if let Err(e) = cli.upload_chunk(&bind_path, encrypted).await {
-                        warn!(
-                            "[Maild Client] Secondary account {} bind frame failed: {e}",
-                            acc.email
+                        error!(
+                            "[Maild Client] Secondary account {} bind frame failed ({}): {e:#}",
+                            acc.email, bind_path
                         );
                     } else {
                         info!(
@@ -979,7 +1081,7 @@ impl ClientTransport for MaildCloudTransport {
                     }
                     Ok(None) => break,
                     Err(e) => {
-                        warn!("[Maild Uplink] TUN read error: {e}");
+                        error!("[Maild Uplink] TUN read error: {e:#}");
                         break;
                     }
                 }
@@ -993,7 +1095,7 @@ impl ClientTransport for MaildCloudTransport {
         let tun_writer_task = tokio::spawn(async move {
             while let Some(chunk) = downlink_tun_rx.recv().await {
                 if let Err(e) = tunnel_write.write_all(&chunk).await {
-                    warn!("[Maild Downlink] TUN write error: {e}");
+                    error!("[Maild Downlink] TUN write error: {e:#}");
                     stop_tun_writer.store(true, Ordering::SeqCst);
                     break;
                 }
