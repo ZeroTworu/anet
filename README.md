@@ -2,6 +2,10 @@
 
 ![Language](https://img.shields.io/badge/rust-1.98%2B-orange)
 ![Protocol](https://img.shields.io/badge/protocol-ASTP_v0.6-blue)
+<p>
+<img src="./anet-webui/public/anet-logo.png" height="80" />
+<img src="./anet-webui/public/ai-powered.png" height="120" />
+</p>
 
 **ANet** — это инструмент для организации приватного, защищенного информационного пространства между близкими людьми. Мы строим цифровые мосты там, где обычные пути недоступны.
 
