@@ -245,7 +245,7 @@ impl CompiledRulesApi {
         // 5. Считаем SHA-256 хэш как ETag и сохраняем в in-memory кэш
         let mut hasher = Sha256::new();
         hasher.update(&bytes);
-        let etag = format!("\"{:x}\"", hasher.finalize());
+        let etag = format!("\"{}\"", crate::api::freekassa::hex_encode(&hasher.finalize()));
 
         put_cached_abc(
             route_map_id,
