@@ -12,7 +12,7 @@ use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use bytes::{Buf, Bytes, BytesMut};
 use log::{debug, info, warn};
-use rand::Rng;
+use rand::RngExt;
 use reqwest::{Client, Method, StatusCode, Url};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -293,7 +293,7 @@ fn compute_retry_delay(attempt: u32, base_ms: u64, max_ms: u64) -> Duration {
     let shift = attempt.min(10);
     let exp = base_ms.saturating_mul(1u64 << shift).min(max_ms.max(base_ms));
     let min = (exp / 2).max(10);
-    let jitter_ms = rand::rngs::OsRng.gen_range(min..=exp.max(min));
+    let jitter_ms = rand::rng().random_range(min..=exp.max(min));
     Duration::from_millis(jitter_ms)
 }
 

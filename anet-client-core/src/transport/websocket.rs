@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use bytes::{BufMut, Bytes, BytesMut};
 use futures::{Sink, SinkExt, StreamExt};
 use log::{debug, info, warn};
-use rand::Rng;
+use rand::RngExt;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -494,7 +494,7 @@ where
             {
                 profile.store_response_cookies(url, resp.headers());
                 let mut body = resp.into_body();
-                let keep_secs = rand::rngs::OsRng.gen_range(30u64..=90u64);
+                let keep_secs = rand::rng().random_range(30u64..=90u64);
                 tokio::spawn(async move {
                     let _hold_h2 = ready_decoy;
                     let mut drained = 0usize;
@@ -624,7 +624,7 @@ async fn open_ws_socket(
                             targets.endpoint_label
                         );
                         // Браузерная пауза между загрузкой страницы по H2 и вызовом `new WebSocket(...)`.
-                        let bootstrap_ms = rand::rngs::OsRng.gen_range(80u64..=220u64);
+                        let bootstrap_ms = rand::rng().random_range(80u64..=220u64);
                         tokio::time::sleep(Duration::from_millis(bootstrap_ms)).await;
                     }
                     Err(e) => {
@@ -859,7 +859,7 @@ async fn connect_pool_member(
 fn session_lifetime(server: &ServerConfig) -> Duration {
     let min = server.websocket_min_session_secs.max(30);
     let max = server.websocket_max_session_secs.max(min);
-    Duration::from_secs(rand::rngs::OsRng.gen_range(min..=max))
+    Duration::from_secs(rand::rng().random_range(min..=max))
 }
 
 async fn close_browser_session(managed: &mut ManagedWsSocket, ws_cfg: &ClientWsConfig) {
@@ -1307,7 +1307,7 @@ async fn run_slot_worker(
     // Разносим старт дополнительных слотов пула (90..220 мс * slot_idx),
     // чтобы они не устраивали синхронный SYN-шторм и подхватывали TLS 1.3 NewSessionTicket от слота 0.
     if initial_socket.is_none() && slot_idx > 0 {
-        let step_ms = rand::rngs::OsRng.gen_range(90u64..=220u64);
+        let step_ms = rand::rng().random_range(90u64..=220u64);
         let stagger = Duration::from_millis(step_ms.saturating_mul(slot_idx as u64));
         tokio::select! {
             biased;
@@ -1573,9 +1573,9 @@ async fn run_slot_worker(
                     slot_idx
                 );
                 let pause_ms = if pool_size > 1 {
-                    rand::rngs::OsRng.gen_range(150..=500)
+                    rand::rng().random_range(150..=500)
                 } else {
-                    rand::rngs::OsRng.gen_range(450..=1800)
+                    rand::rng().random_range(450..=1800)
                 };
                 tokio::select! {
                     biased;
@@ -1584,7 +1584,7 @@ async fn run_slot_worker(
                 }
             }
             SocketExit::Disconnected => {
-                let pause_ms = rand::rngs::OsRng.gen_range(250..=850);
+                let pause_ms = rand::rng().random_range(250..=850);
                 tokio::select! {
                     biased;
                     _ = global_stop_rx.changed() => break,
@@ -1715,7 +1715,7 @@ impl ClientTransport for WebSocketTransport {
             (0..pool_size).map(|_| AtomicBool::new(false)).collect(),
         );
         let use_round_robin = self.config.websocket.use_round_robin_scheduler();
-        let flow_seed: u64 = rand::rngs::OsRng.r#gen();
+        let flow_seed: u64 = rand::rng().random();
 
         let (downlink_tx, downlink_rx) = mpsc::channel::<(u64, Vec<(u64, Bytes)>)>(
             self.config.websocket.effective_downlink_queue_capacity(),

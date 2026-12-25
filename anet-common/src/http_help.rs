@@ -6,8 +6,8 @@ use crate::boring_tls::{
 use std::collections::HashMap;
 use std::sync::{LazyLock, RwLock};
 use http::{HeaderMap, HeaderName, HeaderValue, Request};
-use rand::seq::SliceRandom;
-use rand::Rng;
+use rand::seq::IndexedRandom;
+use rand::RngExt;
 use reqwest::cookie::CookieStore;
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
@@ -551,9 +551,9 @@ impl BrowserProfile {
     /// Создаёт профиль браузера с полной синхронизацией L4 (TLS ClientHello) и L7 (HTTP-заголовки и HTTP/2 SETTINGS)
     /// по переданному `TlsClientConfig` с учётом пользовательских переопределений `[[browser_profiles]]`.
     pub fn with_tls_config(mut tls_config: TlsClientConfig) -> Self {
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         if tls_config.random_seed == 0 {
-            tls_config.random_seed = rng.r#gen();
+            tls_config.random_seed = rng.random();
         }
 
         let concrete = tls_config.fingerprint.resolve_for_os(tls_config.random_seed);

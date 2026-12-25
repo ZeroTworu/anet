@@ -23,7 +23,8 @@ use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
 use log::{info, warn};
-use rand::{rngs::OsRng, rngs::StdRng, Rng, RngCore, SeedableRng};
+use rand::rand_core::UnwrapErr;
+use rand::{rngs::StdRng, rngs::SysRng, Rng, RngExt};
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -57,7 +58,7 @@ async fn emulate_rfb_server_handshake(
     }
 
     let mut challenge = [0u8; RFB_CHALLENGE_LEN];
-    OsRng.fill_bytes(&mut challenge);
+    UnwrapErr(SysRng).fill_bytes(&mut challenge);
     stream.write_all(&challenge).await?;
     stream.flush().await?;
 
@@ -207,7 +208,7 @@ async fn send_to_client(
     client_info: Arc<ClientTransportInfo>,
     stealth: StealthConfig,
 ) -> Result<()> {
-    let mut rng = StdRng::from_entropy();
+    let mut rng: StdRng = rand::make_rng();
     let padding_spec = stealth.padding_spec();
     let jitter_enabled = stealth.is_jitter_enabled();
     let mut pending = FuturesUnordered::<BoxFuture<'static, Bytes>>::new();
@@ -306,7 +307,7 @@ fn schedule_with_jitter(
 ) {
     let (min_ns, max_ns) = stealth.jitter_range_ns();
     let delay = if max_ns > min_ns {
-        rng.gen_range(min_ns..=max_ns)
+        rng.random_range(min_ns..=max_ns)
     } else {
         min_ns
     };

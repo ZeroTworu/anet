@@ -1,4 +1,4 @@
-use rand::Rng;
+use rand::RngExt;
 
 /// Максимальный резерв MTU в QUIC под случайный диапазон паддинга (`PaddingSpec::Range`),
 /// чтобы полноразмерные bulk-пакеты получали случайный разброс длин без IP-фрагментации.
@@ -116,7 +116,7 @@ impl PaddingSpec {
                 if lo == hi {
                     lo
                 } else {
-                    rand::thread_rng().gen_range(lo..=hi)
+                    rand::rng().random_range(lo..=hi)
                 }
             }
         }
@@ -132,7 +132,7 @@ impl PaddingSpec {
                 if min == max {
                     min
                 } else {
-                    rand::thread_rng().gen_range(min..=max)
+                    rand::rng().random_range(min..=max)
                 }
             }
         }
@@ -157,7 +157,7 @@ pub fn generate_random_padding(needed: u16) -> Vec<u8> {
     if needed == 0 {
         return Vec::new();
     }
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let mut buf = vec![0u8; needed as usize];
     rng.fill(&mut buf[..]);
     buf

@@ -21,8 +21,9 @@ use bytes::{BufMut, Bytes, BytesMut};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use log::{info, warn};
 use prost::Message;
-use rand::rngs::OsRng;
-use rand::{Rng, RngCore};
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
+use rand::{Rng, RngExt};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -128,7 +129,7 @@ impl AuthChannel for UdpAuthChannel {
                         break;
                     }
                 }
-                let post_stun_ms = OsRng.gen_range(3u64..=15u64);
+                let post_stun_ms = rand::rng().random_range(3u64..=15u64);
                 sleep(Duration::from_millis(post_stun_ms)).await;
             }
             // Для фрагментов хендшейка в DTLS гарантируем нелинейный разброс задержек 4..35 мс,
@@ -250,7 +251,7 @@ impl AuthHandler {
         server_pub_key_override: Option<&str>,
         resume_session_id: Option<String>,
     ) -> Result<Self> {
-        let ephemeral_secret = StaticSecret::random_from_rng(OsRng);
+        let ephemeral_secret = StaticSecret::random_from_rng(&mut UnwrapErr(SysRng));
 
         let private_key_bytes = BASE64_STANDARD
             .decode(&cfg.keys.private_key)
@@ -409,7 +410,7 @@ impl AuthHandler {
         let cipher = crypto_utils::create_handshake_cipher(&self.server_pub_key_bytes);
 
         let mut nonce = [0u8; NONCE_LEN];
-        OsRng.fill_bytes(&mut nonce);
+        UnwrapErr(SysRng).fill_bytes(&mut nonce);
 
         let ciphertext = cipher.encrypt(&nonce, Bytes::from(request_data))?;
 
@@ -557,7 +558,7 @@ impl AuthHandler {
 
         let req_cipher = Cipher::new(shared_key);
         let mut nonce_bytes = [0u8; NONCE_LEN];
-        OsRng.fill_bytes(&mut nonce_bytes);
+        UnwrapErr(SysRng).fill_bytes(&mut nonce_bytes);
         let ciphertext = req_cipher.encrypt(&nonce_bytes, Bytes::from(raw_auth_request))?;
 
         let encrypted_req = EncryptedAuthRequest {
@@ -579,7 +580,7 @@ impl AuthHandler {
         wrapped_msg.encode(&mut raw_wrapped)?;
 
         let mut obf_nonce = [0u8; NONCE_LEN];
-        OsRng.fill_bytes(&mut obf_nonce);
+        UnwrapErr(SysRng).fill_bytes(&mut obf_nonce);
 
         let obf_ciphertext = handshake_cipher.encrypt(&obf_nonce, Bytes::from(raw_wrapped))?;
 
@@ -727,7 +728,7 @@ mod tests {
     async fn test_phase_iv_auth_error_stops_immediately_without_retries() {
         let (handler, server_signing, server_pub_bytes) = make_test_handler_and_server_key();
 
-        let server_dh_secret = StaticSecret::random_from_rng(OsRng);
+        let server_dh_secret = StaticSecret::random_from_rng(&mut UnwrapErr(SysRng));
         let server_dh_pub = PublicKey::from(&server_dh_secret);
         let sig = sign_data(&server_signing, server_dh_pub.as_bytes());
 

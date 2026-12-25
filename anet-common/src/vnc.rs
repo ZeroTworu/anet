@@ -2,7 +2,7 @@ use crate::consts::{normalize_vnc_password, MAX_PACKET_SIZE};
 use anyhow::{anyhow, Context, Result};
 use base64::prelude::*;
 use bytes::{BufMut, Bytes, BytesMut};
-use rand::Rng;
+use rand::{Rng, RngExt};
 use sha2::{Digest, Sha256};
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -534,27 +534,27 @@ pub fn encode_client_startup_init() -> Bytes {
 /// Генерирует правдоподобное клиентское фоновое RFB-сообщение (`PointerEvent`,
 /// `FramebufferUpdateRequest` или пару `KeyEvent` down/up) для разбавления uplink-потока.
 pub fn build_random_decoy_frame<R: Rng + ?Sized>(rng: &mut R) -> Bytes {
-    match rng.gen_range(0u8..10) {
+    match rng.random_range(0u8..10) {
         0..=4 => {
-            let x = rng.gen_range(0..RFB_DESKTOP_WIDTH);
-            let y = rng.gen_range(0..RFB_DESKTOP_HEIGHT);
+            let x = rng.random_range(0..RFB_DESKTOP_WIDTH);
+            let y = rng.random_range(0..RFB_DESKTOP_HEIGHT);
             Bytes::copy_from_slice(&encode_pointer_event(0, x, y))
         }
         5..=7 => {
-            let (x, y, w, h) = if rng.gen_bool(0.7) {
+            let (x, y, w, h) = if rng.random_bool(0.7) {
                 (0, 0, RFB_DESKTOP_WIDTH, RFB_DESKTOP_HEIGHT)
             } else {
-                let x = rng.gen_range(0..(RFB_DESKTOP_WIDTH / 2));
-                let y = rng.gen_range(0..(RFB_DESKTOP_HEIGHT / 2));
-                let w = rng.gen_range(64..=(RFB_DESKTOP_WIDTH - x));
-                let h = rng.gen_range(64..=(RFB_DESKTOP_HEIGHT - y));
+                let x = rng.random_range(0..(RFB_DESKTOP_WIDTH / 2));
+                let y = rng.random_range(0..(RFB_DESKTOP_HEIGHT / 2));
+                let w = rng.random_range(64..=(RFB_DESKTOP_WIDTH - x));
+                let h = rng.random_range(64..=(RFB_DESKTOP_HEIGHT - y));
                 (x, y, w, h)
             };
             Bytes::copy_from_slice(&encode_framebuffer_update_request(true, x, y, w, h))
         }
         _ => {
             const KEYS: [u32; 6] = [0xffe1, 0xffe3, 0xff09, 0x0020, 0xff52, 0xff54];
-            let keysym = KEYS[rng.gen_range(0..KEYS.len())];
+            let keysym = KEYS[rng.random_range(0..KEYS.len())];
             let mut buf = BytesMut::with_capacity(16);
             buf.put_slice(&encode_key_event(true, keysym));
             buf.put_slice(&encode_key_event(false, keysym));

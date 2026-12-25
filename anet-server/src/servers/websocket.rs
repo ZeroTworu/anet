@@ -13,7 +13,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use dashmap::DashMap;
 use futures::{Sink, SinkExt, StreamExt};
 use log::{debug, info, warn};
-use rand::Rng;
+use rand::RngExt;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -508,7 +508,7 @@ async fn run_pool_socket(
                 continue;
             }
             _ = &mut ping_timer => {
-                let ping_payload = rand::rngs::OsRng.r#gen::<u32>().to_be_bytes().to_vec();
+                let ping_payload = rand::rng().random::<u32>().to_be_bytes().to_vec();
                 if send_ws_with_timeout(&mut ws_sink, Message::Ping(ping_payload.into()), write_timeout)
                     .await
                     .is_err()
@@ -713,7 +713,7 @@ async fn handle_session(
             let pool = Arc::new(WsSessionPool {
                 client_info: client_info.clone(),
                 padding_step: config.stealth.padding_spec(),
-                flow_seed: rand::rngs::OsRng.r#gen(),
+                flow_seed: rand::rng().random(),
                 next_slot_id: AtomicUsize::new(0),
                 slots: DashMap::new(),
                 flow_to_slot: DashMap::new(),

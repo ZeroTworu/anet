@@ -1111,10 +1111,10 @@ impl AhttpConfig {
     }
 
     pub fn random_reconnect_retry_delay(&self) -> std::time::Duration {
-        use rand::Rng;
+        use rand::RngExt;
         let min = self.reconnect_retry_min_ms.max(50);
         let max = self.reconnect_retry_max_ms.max(min);
-        std::time::Duration::from_millis(rand::rngs::OsRng.gen_range(min..=max))
+        std::time::Duration::from_millis(rand::rng().random_range(min..=max))
     }
 
     pub fn effective_session_id_query_param(&self) -> &str {
@@ -1254,24 +1254,24 @@ impl WebSocketConfig {
     }
 
     pub fn random_ping_interval(&self) -> std::time::Duration {
-        use rand::Rng;
+        use rand::RngExt;
         let min = self.ping_interval_min_secs.max(1);
         let max = self.ping_interval_max_secs.max(min);
-        std::time::Duration::from_secs(rand::rngs::OsRng.gen_range(min..=max))
+        std::time::Duration::from_secs(rand::rng().random_range(min..=max))
     }
 
     pub fn random_bind_retry_delay(&self) -> std::time::Duration {
-        use rand::Rng;
+        use rand::RngExt;
         let min = self.bind_retry_min_ms.max(50);
         let max = self.bind_retry_max_ms.max(min);
-        std::time::Duration::from_millis(rand::rngs::OsRng.gen_range(min..=max))
+        std::time::Duration::from_millis(rand::rng().random_range(min..=max))
     }
 
     pub fn random_reconnect_retry_delay(&self) -> std::time::Duration {
-        use rand::Rng;
+        use rand::RngExt;
         let min = self.reconnect_retry_min_ms.max(50);
         let max = self.reconnect_retry_max_ms.max(min);
-        std::time::Duration::from_millis(rand::rngs::OsRng.gen_range(min..=max))
+        std::time::Duration::from_millis(rand::rng().random_range(min..=max))
     }
 
     pub fn effective_reconnect_timeout(&self, server_timeout_secs: u64) -> std::time::Duration {

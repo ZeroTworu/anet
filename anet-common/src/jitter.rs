@@ -11,8 +11,7 @@ use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
 use log::{info, warn};
-use rand::Rng;
-use rand::SeedableRng;
+use rand::RngExt;
 use rand::rngs::StdRng;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,7 +33,7 @@ where
 {
     let (min_jitter_ns, max_jitter_ns) = config.jitter_range_ns();
     let jitter_enabled = max_jitter_ns > 0;
-    let mut rng = StdRng::from_entropy();
+    let mut rng: StdRng = rand::make_rng();
     let mut pending = FuturesUnordered::<BoxFuture<'static, Bytes>>::new();
     let mut input_open = true;
     let mut buf = BytesMut::with_capacity(COALESCE_BUDGET_BYTES);
@@ -117,7 +116,7 @@ where
     let padding_spec = config.padding_spec();
     let (min_jitter_ns, max_jitter_ns) = config.jitter_range_ns();
     let jitter_enabled = max_jitter_ns > 0;
-    let mut rng = StdRng::from_entropy();
+    let mut rng: StdRng = rand::make_rng();
     let mut pending = FuturesUnordered::<BoxFuture<'static, Bytes>>::new();
     let mut input_open = true;
     let mut buf = BytesMut::with_capacity(CRYPTO_COALESCE_BUDGET_BYTES);
@@ -236,7 +235,7 @@ fn schedule_with_jitter(
     let delay = if min_jitter_ns >= max_jitter_ns {
         max_jitter_ns
     } else {
-        rng.gen_range(min_jitter_ns..=max_jitter_ns)
+        rng.random_range(min_jitter_ns..=max_jitter_ns)
     };
     pending.push(
         async move {

@@ -13,8 +13,7 @@ use async_trait::async_trait;
 use log::{info, warn};
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{ClientConfig, Endpoint, EndpointConfig, RecvStream, SendStream, TokioRuntime};
-use rand::Rng;
-use rand::rngs::OsRng;
+use rand::RngExt;
 use rustls::{ClientConfig as RustlsClientConfig, RootCertStore};
 use rustls_pemfile::certs;
 use std::io::{Error as IoError, Result as IoResult};
@@ -194,7 +193,7 @@ impl ClientTransport for QuicTransport {
             let hop_task = tokio::spawn(async move {
                 loop {
                     let delay_secs = if max_secs > min_secs {
-                        OsRng.gen_range(min_secs..=max_secs)
+                        rand::rng().random_range(min_secs..=max_secs)
                     } else {
                         min_secs
                     };
@@ -211,7 +210,7 @@ impl ClientTransport for QuicTransport {
                             tune_udp_socket_buffers(&new_udp, QUIC_UDP_SOCKET_BUFFER_SIZE);
                             let new_dst_port = hop_ports.map(|(lo, hi)| {
                                 if hi > lo {
-                                    OsRng.gen_range(lo..=hi)
+                                    rand::rng().random_range(lo..=hi)
                                 } else {
                                     lo
                                 }

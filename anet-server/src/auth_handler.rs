@@ -10,8 +10,9 @@ use dashmap::DashMap;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use log::{info, warn};
 use prost::Message;
-use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
+use rand::Rng;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use anet_common::consts::{NONCE_LEN, PROTO_PAD_FIELD_OVERHEAD};
@@ -112,8 +113,8 @@ mod tests {
             .is_test(true)
             .filter_level(log::LevelFilter::Info)
             .try_init();
-        let client_signing = SigningKey::generate(&mut OsRng);
-        let server_signing = SigningKey::generate(&mut OsRng);
+        let client_signing = SigningKey::generate(&mut UnwrapErr(SysRng));
+        let server_signing = SigningKey::generate(&mut UnwrapErr(SysRng));
         let fingerprint = generate_key_fingerprint(&client_signing.verifying_key());
         let auth_provider = Arc::new(AuthProvider::new(
             vec![fingerprint],
@@ -180,8 +181,8 @@ mod tests {
 
     #[tokio::test]
     async fn expired_resume_falls_back_to_fresh_session_when_enabled() {
-        let client_signing = SigningKey::generate(&mut OsRng);
-        let server_signing = SigningKey::generate(&mut OsRng);
+        let client_signing = SigningKey::generate(&mut UnwrapErr(SysRng));
+        let server_signing = SigningKey::generate(&mut UnwrapErr(SysRng));
         let fingerprint = generate_key_fingerprint(&client_signing.verifying_key());
         let auth_provider = Arc::new(AuthProvider::new(
             vec![fingerprint],
@@ -232,8 +233,8 @@ mod tests {
 
     #[tokio::test]
     async fn expired_resume_denies_when_fallback_disabled() {
-        let client_signing = SigningKey::generate(&mut OsRng);
-        let server_signing = SigningKey::generate(&mut OsRng);
+        let client_signing = SigningKey::generate(&mut UnwrapErr(SysRng));
+        let server_signing = SigningKey::generate(&mut UnwrapErr(SysRng));
         let fingerprint = generate_key_fingerprint(&client_signing.verifying_key());
         let auth_provider = Arc::new(AuthProvider::new(
             vec![fingerprint],
@@ -289,8 +290,8 @@ mod tests {
         ServerAuthHandler,
         CoreConfig,
     ) {
-        let client_signing = SigningKey::generate(&mut OsRng);
-        let server_signing = SigningKey::generate(&mut OsRng);
+        let client_signing = SigningKey::generate(&mut UnwrapErr(SysRng));
+        let server_signing = SigningKey::generate(&mut UnwrapErr(SysRng));
         let fingerprint = generate_key_fingerprint(&client_signing.verifying_key());
         let allowed = if allow_client {
             vec![fingerprint]
@@ -574,9 +575,9 @@ mod tests {
     async fn phase_iii_replay_and_cross_client_resume_hijack_fail() {
         use anet_common::protocol::AuthRequest;
 
-        let client_a = SigningKey::generate(&mut OsRng);
-        let client_b = SigningKey::generate(&mut OsRng);
-        let server_signing = SigningKey::generate(&mut OsRng);
+        let client_a = SigningKey::generate(&mut UnwrapErr(SysRng));
+        let client_b = SigningKey::generate(&mut UnwrapErr(SysRng));
+        let server_signing = SigningKey::generate(&mut UnwrapErr(SysRng));
         let fp_a = generate_key_fingerprint(&client_a.verifying_key());
         let fp_b = generate_key_fingerprint(&client_b.verifying_key());
 
@@ -680,9 +681,9 @@ mod tests {
     async fn concurrent_handshakes_isolate_keys_ips_and_nonce_prefixes() {
         use anet_common::transport::{unwrap_packet, wrap_packet};
 
-        let client_1 = SigningKey::generate(&mut OsRng);
-        let client_2 = SigningKey::generate(&mut OsRng);
-        let server_signing = SigningKey::generate(&mut OsRng);
+        let client_1 = SigningKey::generate(&mut UnwrapErr(SysRng));
+        let client_2 = SigningKey::generate(&mut UnwrapErr(SysRng));
+        let server_signing = SigningKey::generate(&mut UnwrapErr(SysRng));
         let fp1 = generate_key_fingerprint(&client_1.verifying_key());
         let fp2 = generate_key_fingerprint(&client_2.verifying_key());
 
@@ -859,7 +860,7 @@ impl ServerAuthHandler {
         message.encode(&mut data)?;
 
         let mut nonce = [0u8; NONCE_LEN];
-        OsRng.fill_bytes(&mut nonce);
+        UnwrapErr(SysRng).fill_bytes(&mut nonce);
 
         let ciphertext = self.handshake_cipher.encrypt(&nonce, Bytes::from(data))?;
         let mut packet = BytesMut::with_capacity(NONCE_LEN + ciphertext.len());
@@ -934,7 +935,7 @@ impl ServerAuthHandler {
 
                 info!("[AUTH] Auth Phase 1 success: {}", remote_addr);
 
-                let server_ephemeral_secret = StaticSecret::random_from_rng(OsRng);
+                let server_ephemeral_secret = StaticSecret::random_from_rng(&mut UnwrapErr(SysRng));
                 let server_pub_key = PublicKey::from(&server_ephemeral_secret);
 
                 let client_dh_pub_array: [u8; 32] = req.public_key.as_slice().try_into().unwrap();
@@ -1304,7 +1305,7 @@ impl ServerAuthHandler {
 
         let cipher = Cipher::new(&temp_info.shared_key);
         let mut nonce_bytes = [0u8; NONCE_LEN];
-        OsRng.fill_bytes(&mut nonce_bytes);
+        UnwrapErr(SysRng).fill_bytes(&mut nonce_bytes);
         let ciphertext = cipher.encrypt(&nonce_bytes, Bytes::from(raw_resp))?;
 
         let mut outer_msg = AnetMessage {

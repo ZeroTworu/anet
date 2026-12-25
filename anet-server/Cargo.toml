@@ -31,7 +31,7 @@ http = { workspace = true }
 russh = { workspace = true }
 rtc = { workspace = true }
 webrtc = { workspace = true }
-sha2 = "0.10"
+sha2 = { workspace = true }
 urlencoding = "2"
 
 

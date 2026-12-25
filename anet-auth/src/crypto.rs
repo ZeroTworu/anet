@@ -1,7 +1,8 @@
 use anet_common::encryption::Cipher;
 use base64::prelude::*;
-use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
+use rand::Rng;
 use sha2::{Digest, Sha256};
 use std::env;
 
@@ -29,7 +30,7 @@ impl DbEncryptor {
     /// Шифрует строку и возвращает Base64-строку вида: [nonce_12_bytes][ciphertext]
     pub fn encrypt(&self, plaintext: &str) -> anyhow::Result<String> {
         let mut nonce = [0u8; 12];
-        OsRng.fill_bytes(&mut nonce);
+        UnwrapErr(SysRng).fill_bytes(&mut nonce);
 
         let ciphertext = self
             .cipher

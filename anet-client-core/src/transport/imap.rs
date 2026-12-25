@@ -14,8 +14,9 @@ use base64::prelude::*;
 use bytes::{Bytes, BytesMut};
 use futures::future::BoxFuture;
 use log::{debug, info, warn};
-use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
+use rand::Rng;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -1529,7 +1530,7 @@ impl ClientTransport for ImapTransport {
         let srv_id = compute_hex_id(&server_pub_bytes);
 
         let mut temp_id_bytes = [0u8; 4];
-        OsRng.fill_bytes(&mut temp_id_bytes);
+        UnwrapErr(SysRng).fill_bytes(&mut temp_id_bytes);
         let client_temp_id = temp_id_bytes
             .iter()
             .map(|b| format!("{b:02x}"))

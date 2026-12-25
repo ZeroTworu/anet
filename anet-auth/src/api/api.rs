@@ -5,7 +5,7 @@ use crate::entities::{
 };
 use crate::route_compiler::{CompiledRouteConfig, RouteRuleSpec, compile_route_map};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use rand::{RngCore, rngs::OsRng};
+use rand::{Rng, rand_core::UnwrapErr, rngs::SysRng};
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -18,7 +18,7 @@ pub fn hash_node_token(token: &str) -> String {
 
 pub fn generate_node_token() -> String {
     let mut bytes = [0_u8; 32];
-    OsRng.fill_bytes(&mut bytes);
+    UnwrapErr(SysRng).fill_bytes(&mut bytes);
     URL_SAFE_NO_PAD.encode(bytes)
 }
 

@@ -22,7 +22,7 @@ use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
 use log::{info, warn};
-use rand::{rngs::OsRng, rngs::StdRng, Rng, SeedableRng};
+use rand::{rngs::StdRng, RngExt};
 use russh::client::{connect_stream, Config as RusshClientConfig, Handle as RusshHandle, Handler};
 use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{Error as RusshError, SshId};
@@ -163,7 +163,7 @@ fn session_lifetime(server: &ServerConfig) -> Option<Duration> {
     }
     let min = server.ssh_min_session_secs.max(30);
     let max = server.ssh_max_session_secs.max(min);
-    Some(Duration::from_secs(OsRng.gen_range(min..=max)))
+    Some(Duration::from_secs(rand::rng().random_range(min..=max)))
 }
 
 async fn wait_rotation(duration: Option<Duration>) {
@@ -342,7 +342,7 @@ impl ClientTransport for SshTransport {
                 }
 
                 info!("[SSH] Periodic session rotation; reconnecting the same endpoint");
-                let gap_ms = OsRng.gen_range(350..=1200);
+                let gap_ms = rand::rng().random_range(350..=1200);
                 sleep(Duration::from_millis(gap_ms)).await;
 
                 let deadline = Instant::now() + Duration::from_secs(server.timeout_secs.max(10) * 3);
@@ -372,7 +372,7 @@ impl ClientTransport for SshTransport {
                         }
                         Err(_) => warn!("[SSH] Planned reconnect attempt timed out"),
                     }
-                    let delay_ms = OsRng.gen_range(350..=1400);
+                    let delay_ms = rand::rng().random_range(350..=1400);
                     sleep(Duration::from_millis(delay_ms)).await;
                 }
 
@@ -432,7 +432,7 @@ async fn send_to_server(
 ) -> Result<Option<(ReadHalf<DuplexStream>, FrameReader)>> {
     let padding_spec = stealth.padding_spec();
     let jitter_enabled = stealth.is_jitter_enabled();
-    let mut rng = StdRng::from_entropy();
+    let mut rng: StdRng = rand::make_rng();
     let mut pending = FuturesUnordered::<BoxFuture<'static, Bytes>>::new();
     let mut input_open = true;
     let mut buf = BytesMut::with_capacity(CRYPTO_COALESCE_BUDGET_BYTES);
@@ -606,7 +606,7 @@ fn schedule_with_jitter(
     let delay = if min_ns >= max_ns {
         max_ns
     } else {
-        rng.gen_range(min_ns..=max_ns)
+        rng.random_range(min_ns..=max_ns)
     };
     pending.push(
         async move {

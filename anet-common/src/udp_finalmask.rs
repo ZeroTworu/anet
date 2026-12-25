@@ -14,8 +14,7 @@ use crate::padding_utils::PaddingSpec;
 use crate::transport::{LARGE_PACKET_LEN_SENTINEL, unwrap_packet_in_place};
 use anyhow::{Result, anyhow};
 use bytes::{BufMut, Bytes, BytesMut};
-use rand::rngs::OsRng;
-use rand::{Rng, RngCore};
+use rand::{Rng, RngExt};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::net::SocketAddr;
@@ -244,7 +243,7 @@ fn crc32_ieee(data: &[u8]) -> u32 {
 #[inline]
 pub fn random_stun_tx_id() -> [u8; STUN_TX_ID_LEN] {
     let mut tx_id = [0u8; STUN_TX_ID_LEN];
-    OsRng.fill_bytes(&mut tx_id);
+    rand::rng().fill_bytes(&mut tx_id);
     tx_id
 }
 
@@ -433,10 +432,11 @@ struct RtpFrameState {
 
 impl RtpFrameState {
     fn new_randomized() -> Self {
+        let mut rng = rand::rng();
         let mut seed = [0u8; 8];
-        OsRng.fill_bytes(&mut seed);
+        rng.fill_bytes(&mut seed);
         let now = Instant::now();
-        let rtcp_delay_ms = OsRng.gen_range(2000u64..=5000u64);
+        let rtcp_delay_ms = rng.random_range(2000u64..=5000u64);
         let ts_base = u32::from_be_bytes([seed[4], seed[5], seed[6], seed[7]]);
         Self {
             seq: u16::from_be_bytes([seed[0], seed[1]]),
@@ -505,7 +505,7 @@ impl RtpClockState {
             let elapsed_ns = now.duration_since(st.origin).as_nanos();
             let wall_ticks = ((elapsed_ns.saturating_mul(RTP_CLOCK_TICKS_PER_MS as u128))
                 / 1_000_000u128) as u32;
-            let jitter = OsRng.gen_range(-RTP_FRAME_TIMESTAMP_JITTER..=RTP_FRAME_TIMESTAMP_JITTER);
+            let jitter = rand::rng().random_range(-RTP_FRAME_TIMESTAMP_JITTER..=RTP_FRAME_TIMESTAMP_JITTER);
             let candidate_ts = st
                 .ts_base
                 .wrapping_add(wall_ticks)
@@ -523,7 +523,7 @@ impl RtpClockState {
             let frame_pkts: u8 = if payload_len < 400 {
                 1
             } else {
-                OsRng.gen_range(3u8..=10u8)
+                rand::rng().random_range(3u8..=10u8)
             };
             st.packets_left_in_frame = frame_pkts;
             st.is_first_in_frame = true;
@@ -588,7 +588,8 @@ impl RtpClockState {
         if now < st.next_rtcp_at {
             return None;
         }
-        let next_ms = OsRng.gen_range(2000u64..=5000u64);
+        let mut rng = rand::rng();
+        let next_ms = rng.random_range(2000u64..=5000u64);
         st.next_rtcp_at = now + Duration::from_millis(next_ms);
 
         let send_sr = st.rtcp_send_sr_next;
@@ -598,7 +599,7 @@ impl RtpClockState {
         let oct_cnt = st.octets_sent;
         drop(st);
 
-        let include_sdes = OsRng.gen_bool(0.5);
+        let include_sdes = rng.random_bool(0.5);
         let mut buf = BytesMut::with_capacity(80);
 
         if send_sr {
@@ -622,10 +623,10 @@ impl RtpClockState {
         } else {
             // RTCP Receiver Report (RFC 3550 §6.4.2): V=2, P=0, RC=1, PT=201, len=7 (32 bytes)
             let mut peer_ssrc = [0u8; 4];
-            OsRng.fill_bytes(&mut peer_ssrc);
-            let jitter: u32 = OsRng.gen_range(40..=450);
-            let lsr: u32 = OsRng.next_u32();
-            let dlsr: u32 = OsRng.gen_range(1200..=18000);
+            rng.fill_bytes(&mut peer_ssrc);
+            let jitter: u32 = rng.random_range(40..=450);
+            let lsr: u32 = rng.next_u32();
+            let dlsr: u32 = rng.random_range(1200..=18000);
 
             buf.put_u8(0x81);
             buf.put_u8(RTCP_PT_RR);
@@ -643,7 +644,7 @@ impl RtpClockState {
         if include_sdes {
             // Compound RTCP SDES CNAME chunk (24 bytes total: 4B header + 4B SSRC + 2B item hdr + 12B cname + 2B end/pad)
             let mut cname_raw = [0u8; 6];
-            OsRng.fill_bytes(&mut cname_raw);
+            rng.fill_bytes(&mut cname_raw);
             let mut cname = [0u8; 12];
             const HEX: &[u8; 16] = b"0123456789abcdef";
             for i in 0..6 {

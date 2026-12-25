@@ -440,10 +440,10 @@ impl WebSocketServerConfig {
     }
 
     pub fn random_ping_interval(&self) -> std::time::Duration {
-        use rand::Rng;
+        use rand::RngExt;
         let min = self.ping_interval_min_secs.max(1);
         let max = self.ping_interval_max_secs.max(min);
-        std::time::Duration::from_secs(rand::rngs::OsRng.gen_range(min..=max))
+        std::time::Duration::from_secs(rand::rng().random_range(min..=max))
     }
 
     pub fn effective_pool_coalesce_budget(&self) -> usize {

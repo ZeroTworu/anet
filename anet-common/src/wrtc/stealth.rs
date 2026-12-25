@@ -1,4 +1,4 @@
-use rand::Rng;
+use rand::RngExt;
 
 const COMMON_GUEST_NAMES: &[&str] = &[
     "Алексей", "Дмитрий", "Михаил", "Сергей", "Иван", "Андрей",
@@ -8,22 +8,22 @@ const COMMON_GUEST_NAMES: &[&str] = &[
 
 /// Generates a realistic guest name for Ktalk conference without any VPN or node indicators.
 pub fn generate_random_guest_name() -> String {
-    let mut rng = rand::thread_rng();
-    let style = rng.gen_range(0..3);
+    let mut rng = rand::rng();
+    let style = rng.random_range(0..3);
     match style {
         0 => {
             // "Гость 4821" style (standard anonymous guest in Kontur.Talk)
-            let num: u16 = rng.gen_range(1000..9999);
+            let num: u16 = rng.random_range(1000..9999);
             format!("Гость {num}")
         }
         1 => {
             // Realistic given name
-            let idx = rng.gen_range(0..COMMON_GUEST_NAMES.len());
+            let idx = rng.random_range(0..COMMON_GUEST_NAMES.len());
             COMMON_GUEST_NAMES[idx].to_string()
         }
         _ => {
             // "Пользователь 528" style
-            let num: u16 = rng.gen_range(100..999);
+            let num: u16 = rng.random_range(100..999);
             format!("Пользователь {num}")
         }
     }
@@ -32,7 +32,7 @@ pub fn generate_random_guest_name() -> String {
 /// Generates a standard RFC 4122 UUIDv4 string for WebRTC MediaStream and MediaStreamTrack IDs.
 pub fn generate_random_uuid_v4() -> String {
     let mut bytes = [0u8; 16];
-    rand::thread_rng().fill(&mut bytes);
+    rand::rng().fill(&mut bytes);
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     format!(

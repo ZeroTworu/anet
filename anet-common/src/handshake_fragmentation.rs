@@ -22,8 +22,7 @@
 
 use crate::config::StealthConfig;
 use log::debug;
-use rand::rngs::OsRng;
-use rand::Rng;
+use rand::RngExt;
 use std::collections::BTreeMap;
 use std::io;
 use std::time::Duration;
@@ -92,10 +91,10 @@ fn random_split_points(len: usize, n_chunks: u8) -> Vec<usize> {
         return vec![];
     }
 
-    let mut rng = OsRng;
+    let mut rng = rand::rng();
     let mut points: Vec<usize> = Vec::with_capacity(n_cuts);
     while points.len() < n_cuts {
-        let p = rng.gen_range(1..len);
+        let p = rng.random_range(1..len);
         if !points.contains(&p) {
             points.push(p);
         }
@@ -108,7 +107,7 @@ fn pick_chunk_count(cfg: &FragmentConfig) -> u8 {
     let lo = cfg.min_chunks.max(2);
     let hi = cfg.max_chunks.max(lo);
     if hi > lo {
-        OsRng.gen_range(lo..=hi)
+        rand::rng().random_range(lo..=hi)
     } else {
         lo
     }
@@ -120,7 +119,7 @@ async fn jittered_delay(cfg: &FragmentConfig) {
     }
     let lo = cfg.min_delay_ns.min(cfg.max_delay_ns);
     let hi = cfg.max_delay_ns.max(cfg.min_delay_ns);
-    let ns = if hi > lo { OsRng.gen_range(lo..=hi) } else { lo };
+    let ns = if hi > lo { rand::rng().random_range(lo..=hi) } else { lo };
     if ns > 0 {
         tokio::time::sleep(Duration::from_nanos(ns)).await;
     }

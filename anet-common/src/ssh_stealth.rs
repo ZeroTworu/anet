@@ -16,8 +16,7 @@ use anyhow::{ensure, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use log::debug;
-use rand::rngs::OsRng;
-use rand::Rng;
+use rand::RngExt;
 use russh::keys::ssh_key::private::Ed25519Keypair;
 use russh::keys::{Algorithm, EcdsaCurve, HashAlg, PrivateKey, PublicKey};
 use russh::{cipher, compression, kex, mac, Preferred};
@@ -232,10 +231,11 @@ fn plan_ssh_chunks(total_len: usize, cfg: &FragmentConfig) -> VecDeque<usize> {
         return out;
     }
 
+    let mut rng = rand::rng();
     let lo = cfg.min_chunks.max(2);
     let hi = cfg.max_chunks.max(lo);
     let n_chunks = if hi > lo {
-        OsRng.gen_range(lo..=hi)
+        rng.random_range(lo..=hi)
     } else {
         lo
     } as usize;
@@ -248,7 +248,7 @@ fn plan_ssh_chunks(total_len: usize, cfg: &FragmentConfig) -> VecDeque<usize> {
 
     let mut cuts = Vec::with_capacity(n_cuts);
     while cuts.len() < n_cuts {
-        let p = OsRng.gen_range(1..total_len);
+        let p = rng.random_range(1..total_len);
         if !cuts.contains(&p) {
             cuts.push(p);
         }
@@ -268,7 +268,7 @@ fn next_frag_delay_ns(cfg: &FragmentConfig) -> u64 {
     let lo = cfg.min_delay_ns.min(cfg.max_delay_ns);
     let hi = cfg.max_delay_ns.max(cfg.min_delay_ns);
     if hi > lo {
-        OsRng.gen_range(lo..=hi)
+        rand::rng().random_range(lo..=hi)
     } else {
         lo
     }

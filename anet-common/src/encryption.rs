@@ -1,4 +1,4 @@
-use aead::{Aead, AeadInPlace, KeyInit, Nonce, Tag};
+use aead::{Aead, AeadInOut, KeyInit, Nonce, Tag};
 use aes_gcm::Key;
 // use aes_gcm::Aes256Gcm;
 use bytes::Bytes;
@@ -41,7 +41,9 @@ impl Cipher {
 
     #[inline]
     pub fn encrypt(&self, nonce_bytes: &[u8], data: Bytes) -> Result<Bytes, EncryptionError> {
-        let nonce = Nonce::<CryptoAlgorithm>::from_slice(nonce_bytes);
+        let nonce: &Nonce<CryptoAlgorithm> = nonce_bytes
+            .try_into()
+            .map_err(|_| EncryptionError::EncryptionFailed)?;
 
         let ciphertext = self
             .cipher
@@ -53,7 +55,9 @@ impl Cipher {
 
     #[inline]
     pub fn decrypt(&self, nonce_bytes: &[u8], data: Bytes) -> Result<Bytes, EncryptionError> {
-        let nonce = Nonce::<CryptoAlgorithm>::from_slice(nonce_bytes);
+        let nonce: &Nonce<CryptoAlgorithm> = nonce_bytes
+            .try_into()
+            .map_err(|_| EncryptionError::DecryptionFailed)?;
 
         let plaintext = self
             .cipher
@@ -73,7 +77,9 @@ impl Cipher {
         aad: &[u8],
         buffer: &mut [u8],
     ) -> Result<(), EncryptionError> {
-        let nonce = Nonce::<CryptoAlgorithm>::from_slice(nonce_bytes);
+        let nonce: &Nonce<CryptoAlgorithm> = nonce_bytes
+            .try_into()
+            .map_err(|_| EncryptionError::DecryptionFailed)?;
         let len = buffer.len();
 
         // 16 байт - размер тега Poly1305 для ChaCha20Poly1305
@@ -83,11 +89,13 @@ impl Cipher {
 
         // Разделяем буфер на сообщение и тег
         let (msg, tag_bytes) = buffer.split_at_mut(len - 16);
-        let tag = Tag::<CryptoAlgorithm>::from_slice(tag_bytes);
+        let tag: &Tag<CryptoAlgorithm> = tag_bytes
+            .try_into()
+            .map_err(|_| EncryptionError::DecryptionFailed)?;
 
         // Используем detached версию, которая работает с сырыми слайсами
         self.cipher
-            .decrypt_in_place_detached(nonce, aad, msg, tag)
+            .decrypt_inout_detached(nonce, aad, msg.into(), tag)
             .map_err(|_| EncryptionError::DecryptionFailed)?;
 
         Ok(())
@@ -111,10 +119,12 @@ impl Cipher {
         aad: &[u8],
         buffer: &mut [u8],
     ) -> Result<[u8; 16], EncryptionError> {
-        let nonce = Nonce::<CryptoAlgorithm>::from_slice(nonce_bytes);
+        let nonce: &Nonce<CryptoAlgorithm> = nonce_bytes
+            .try_into()
+            .map_err(|_| EncryptionError::EncryptionFailed)?;
         let tag = self
             .cipher
-            .encrypt_in_place_detached(nonce, aad, buffer)
+            .encrypt_inout_detached(nonce, aad, buffer.into())
             .map_err(|_| EncryptionError::EncryptionFailed)?;
         Ok(tag.into())
     }
@@ -134,11 +144,13 @@ impl Cipher {
     /// Без знания `hp_key` маска неотличима от равномерного случайного шума.
     #[inline]
     pub fn header_protection_mask(&self, sample_tag: &[u8; 16]) -> [u8; 16] {
-        let nonce = Nonce::<CryptoAlgorithm>::from_slice(&sample_tag[4..16]);
+        let nonce: &Nonce<CryptoAlgorithm> = (&sample_tag[4..16])
+            .try_into()
+            .expect("12-byte nonce");
         let mut empty: [u8; 0] = [];
         let tag = self
             .hp_cipher
-            .encrypt_in_place_detached(nonce, &sample_tag[0..4], &mut empty)
+            .encrypt_inout_detached(nonce, &sample_tag[0..4], (&mut empty[..]).into())
             .expect("ChaCha20-Poly1305 header protection mask cannot fail on empty buffer");
         tag.into()
     }

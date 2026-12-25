@@ -15,7 +15,7 @@
 use anyhow::{anyhow, Context, Result};
 use base64::prelude::*;
 use bytes::Bytes;
-use rand::RngCore;
+use rand::Rng;
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -77,7 +77,7 @@ pub fn format_rfc2822_now() -> String {
 /// Генерирует 16-символьный случайный hex для `Message-ID`
 fn random_message_id_hex() -> String {
     let mut bytes = [0u8; 8];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     let mut s = String::with_capacity(16);
     for b in bytes {
         let _ = write!(&mut s, "{b:02x}");

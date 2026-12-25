@@ -1,13 +1,14 @@
 use crate::client_registry::ClientRegistry;
 use base64::{Engine as _, engine::general_purpose};
-use chacha20poly1305::aead::rand_core::RngCore;
-use rand::rngs::OsRng;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
+use rand::Rng;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 
 #[inline]
 pub fn generate_seid() -> String {
-    let mut rng = rand::thread_rng();
+    let mut rng = UnwrapErr(SysRng);
     let mut session_id = [0u8; 16];
     rng.fill_bytes(&mut session_id);
     // Используем безопасный URL-алфавит без падинга
@@ -29,7 +30,7 @@ pub fn extract_ip_dst(pkt: &[u8]) -> Option<Ipv4Addr> {
 
 #[inline]
 pub fn generate_unique_nonce_prefix(registry: Arc<ClientRegistry>) -> [u8; 4] {
-    let mut rng = OsRng;
+    let mut rng = UnwrapErr(SysRng);
     loop {
         let mut prefix = [0u8; 4];
         rng.fill_bytes(&mut prefix);

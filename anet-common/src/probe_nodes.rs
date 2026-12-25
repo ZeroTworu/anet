@@ -27,8 +27,9 @@ use ed25519_dalek::SigningKey;
 use futures::stream::FuturesUnordered;
 use futures::{SinkExt, StreamExt};
 use prost::Message as ProstMessage;
-use rand::RngCore;
-use rand::rngs::OsRng;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
+use rand::Rng;
 use russh::client::Handler;
 use std::collections::HashMap;
 use std::future::ready;
@@ -347,12 +348,12 @@ pub fn build_transport_probe_packet(server_pub_key_b64: &str) -> Result<(Bytes, 
     let cipher = create_handshake_cipher(&pub_key_bytes);
 
     let mut echo_nonce = vec![0u8; 12];
-    rand::thread_rng().fill_bytes(&mut echo_nonce);
+    rand::rng().fill_bytes(&mut echo_nonce);
 
     // Добиваем пакет паддингом (64 байта), чтобы зашифрованный датаграмм (116 байт)
     // гарантированно превышал MIN_HANDSHAKE_LEN (78 байт) в MultiKeyAnetUdpSocket на сервере.
     let mut padding = vec![0u8; 64];
-    rand::thread_rng().fill_bytes(&mut padding);
+    rand::rng().fill_bytes(&mut padding);
 
     let now_micros = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -371,7 +372,7 @@ pub fn build_transport_probe_packet(server_pub_key_b64: &str) -> Result<(Bytes, 
     msg.encode(&mut plain)?;
 
     let mut wire_nonce = [0u8; NONCE_LEN];
-    rand::thread_rng().fill_bytes(&mut wire_nonce);
+    rand::rng().fill_bytes(&mut wire_nonce);
 
     let ciphertext = cipher
         .encrypt(&wire_nonce, Bytes::from(plain))
@@ -391,17 +392,18 @@ pub fn build_dh_probe_packet(server_pub_key_b64: &str) -> Result<Bytes> {
     let pub_key_bytes = decode_pub_key_bytes(server_pub_key_b64)?;
     let cipher = create_handshake_cipher(&pub_key_bytes);
 
-    let ephemeral_secret = StaticSecret::random_from_rng(OsRng);
+    let mut sys_rng = UnwrapErr(SysRng);
+    let ephemeral_secret = StaticSecret::random_from_rng(&mut sys_rng);
     let client_dh_pub = PublicKey::from(&ephemeral_secret);
 
     let mut signing_bytes = [0u8; 32];
-    OsRng.fill_bytes(&mut signing_bytes);
+    sys_rng.fill_bytes(&mut signing_bytes);
     let signing_key = SigningKey::from_bytes(&signing_bytes);
     let client_verifying_key = signing_key.verifying_key();
     let client_signed_dh_key = sign_data(&signing_key, client_dh_pub.as_bytes());
 
     let mut padding = vec![0u8; 32];
-    OsRng.fill_bytes(&mut padding);
+    rand::rng().fill_bytes(&mut padding);
 
     let msg = Message {
         padding,
@@ -417,7 +419,7 @@ pub fn build_dh_probe_packet(server_pub_key_b64: &str) -> Result<Bytes> {
     msg.encode(&mut plain)?;
 
     let mut wire_nonce = [0u8; NONCE_LEN];
-    OsRng.fill_bytes(&mut wire_nonce);
+    sys_rng.fill_bytes(&mut wire_nonce);
 
     let ciphertext = cipher
         .encrypt(&wire_nonce, Bytes::from(plain))

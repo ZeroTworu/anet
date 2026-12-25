@@ -3,7 +3,7 @@ use bcrypt::{hash, verify, DEFAULT_COST};
 use chrono::{Duration as ChronoDuration, Utc};
 use poem::http::StatusCode;
 use poem_openapi::{payload::Json, Object, OpenApi};
-use rand::{rngs::OsRng, RngCore};
+use rand::{Rng, rand_core::UnwrapErr, rngs::SysRng};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set,
     TransactionTrait,
@@ -76,7 +76,7 @@ fn normalize_email(raw: &str) -> Result<String, poem::Error> {
 
 fn generate_verification_token() -> (String, String) {
     let mut bytes = [0_u8; 32];
-    OsRng.fill_bytes(&mut bytes);
+    UnwrapErr(SysRng).fill_bytes(&mut bytes);
     let raw_token = URL_SAFE_NO_PAD.encode(bytes);
     let token_hash = hex_encode(&Sha256::digest(raw_token.as_bytes()));
     (raw_token, token_hash)

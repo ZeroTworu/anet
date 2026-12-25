@@ -6,7 +6,7 @@ use boring::ssl::{
 use foreign_types::ForeignTypeRef;
 use boring::x509::store::X509StoreBuilder;
 use boring::x509::X509;
-use rand::Rng;
+use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -257,7 +257,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TlsHelloFragStream<S> {
                     let lo = cfg.min_len.max(1);
                     let hi = cfg.max_len.max(lo);
                     *chunk_rem = if hi > lo {
-                        rand::thread_rng().gen_range(lo..=hi)
+                        rand::rng().random_range(lo..=hi)
                     } else {
                         lo
                     };
@@ -277,7 +277,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TlsHelloFragStream<S> {
                             let d_lo = cfg.min_delay_ms;
                             let d_hi = cfg.max_delay_ms.max(d_lo);
                             let delay = if d_hi > d_lo {
-                                rand::thread_rng().gen_range(d_lo..=d_hi)
+                                rand::rng().random_range(d_lo..=d_hi)
                             } else {
                                 d_lo
                             };

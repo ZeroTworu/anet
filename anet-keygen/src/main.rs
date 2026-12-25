@@ -1,7 +1,8 @@
 use base64::prelude::*;
 use clap::{Parser, Subcommand};
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use rand::rngs::OsRng;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
 use sha2::{Digest, Sha256};
 
 #[derive(Parser)]
@@ -23,7 +24,7 @@ enum Commands {
 }
 
 fn generate_key_pair() -> (SigningKey, VerifyingKey, String) {
-    let mut csprng = OsRng;
+    let mut csprng = UnwrapErr(SysRng);
     let signing_key = SigningKey::generate(&mut csprng);
     let verifying_key = signing_key.verifying_key();
 

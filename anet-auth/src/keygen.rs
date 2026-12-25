@@ -1,6 +1,7 @@
 use base64::prelude::*;
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use rand::rngs::OsRng;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
 use sha2::{Digest, Sha256};
 
 pub struct GeneratedIdentity {
@@ -10,7 +11,7 @@ pub struct GeneratedIdentity {
 }
 
 pub fn generate_identity() -> GeneratedIdentity {
-    let mut csprng = OsRng;
+    let mut csprng = UnwrapErr(SysRng);
     let signing_key = SigningKey::generate(&mut csprng);
     let verifying_key = signing_key.verifying_key();
 

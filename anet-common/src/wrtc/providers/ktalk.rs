@@ -2,7 +2,7 @@ use crate::config::WrtcConfig;
 use crate::http_help::BrowserProfile;
 use crate::wrtc::providers::{ProviderKind, RoomBootstrapInfo};
 use crate::wrtc::stealth::generate_random_guest_name;
-use rand::Rng;
+use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -90,10 +90,10 @@ impl KonturTalkProvider {
     /// Генерирует 15-символьный алфавитно-цифровой `anonymousSecret`.
     pub fn generate_anonymous_secret() -> String {
         const CHARSET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         (0..15)
             .map(|_| {
-                let idx = rng.gen_range(0..CHARSET.len());
+                let idx = rng.random_range(0..CHARSET.len());
                 CHARSET[idx] as char
             })
             .collect()

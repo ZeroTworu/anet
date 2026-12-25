@@ -13,8 +13,9 @@ use zip::ZipArchive;
 use crate::server_config::{EncryptedServerConfigBundle, current_timestamp_secs};
 use anet_common::encryption::Cipher;
 use anet_common::http_help::BrowserProfile;
-use rand::RngCore;
-use rand::rngs::OsRng;
+use rand::rand_core::UnwrapErr;
+use rand::rngs::SysRng;
+use rand::Rng;
 use base64::prelude::*;
 
 #[derive(Deserialize, Clone, Debug)]
@@ -371,7 +372,7 @@ impl Updater {
    pub fn encrypt_config(content: &str, storage_key: &[u8; 32], etag: Option<String>) -> anyhow::Result<EncryptedServerConfigBundle> {
         let cipher = Cipher::new(storage_key);
         let mut nonce = [0u8; 12];
-        OsRng.fill_bytes(&mut nonce);
+        UnwrapErr(SysRng).fill_bytes(&mut nonce);
 
         let ciphertext = cipher.encrypt(&nonce, bytes::Bytes::from(content.as_bytes().to_vec()))?;
 

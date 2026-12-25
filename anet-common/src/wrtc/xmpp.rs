@@ -8,7 +8,7 @@ use crate::wrtc::providers::{ProviderKind, RoomBootstrapInfo, WrtcProviderRegist
 use crate::wrtc::stealth::generate_random_guest_name;
 use crate::wrtc::xmpp_xml::{parse_xmpp_stanzas, InboundXmpp, XmppBuilder, XmppIceServer};
 use futures::{SinkExt, StreamExt};
-use rand::Rng;
+use rand::RngExt;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
@@ -339,8 +339,8 @@ async fn try_resume_xmpp_stream(
 
 impl XmppSession {
     pub fn generate_endpoint_id() -> String {
-        let mut rng = rand::thread_rng();
-        let val: u32 = rng.r#gen();
+        let mut rng = rand::rng();
+        let val: u32 = rng.random();
         format!("{val:08x}")
     }
 
