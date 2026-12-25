@@ -794,12 +794,12 @@ async fn run_account_scheduler_loop(
                                             }
                                         }
                                         Err(e) => {
-                                            debug!("[Maild Auth] Phase 3 process error: {e}");
+                                            warn!("[Maild Auth][Acc #{}] Phase 3 process error for {}: {e:#}", scheduler.account_idx, entry.name);
                                         }
                                     }
                                 }
                                 Err(e) => {
-                                    debug!("[Maild Auth] Phase 3 download error: {e}");
+                                    warn!("[Maild Auth][Acc #{}] Phase 3 download error for {}: {e}", scheduler.account_idx, entry.home);
                                 }
                             }
                             continue;
@@ -809,48 +809,65 @@ async fn run_account_scheduler_loop(
                         if entry.size < MIN_HANDSHAKE_LEN as u64 || entry.size > 65536 {
                             continue;
                         }
-                        if let Ok(raw) = scheduler.client.download_chunk(&entry.home).await {
-                            if let Some(client_dh_pub) = auth_handler.peek_dh_client_pub(&raw) {
-                                let _ = scheduler.client.remove_path(&entry.home).await;
-                                if raw.len() < NONCE_LEN {
-                                    continue;
-                                }
-                                let eph_secret =
-                                    derive_handshake_eph_secret(&client_dh_pub, &raw[..NONCE_LEN]);
-                                let p2_name = derive_hs_filename(&eph_secret, &naming, b"p2");
-                                let p3_name = derive_hs_filename(&eph_secret, &naming, b"p3");
-                                let p4_name = derive_hs_filename(&eph_secret, &naming, b"p4");
-                                let fake_addr = virtual_addr_from_token(&client_dh_pub, safe_base_ip);
+                        match scheduler.client.download_chunk(&entry.home).await {
+                            Ok(raw) => {
+                                if let Some(client_dh_pub) = auth_handler.peek_dh_client_pub(&raw) {
+                                    let _ = scheduler.client.remove_path(&entry.home).await;
+                                    if raw.len() < NONCE_LEN {
+                                        continue;
+                                    }
+                                    let eph_secret =
+                                        derive_handshake_eph_secret(&client_dh_pub, &raw[..NONCE_LEN]);
+                                    let p2_name = derive_hs_filename(&eph_secret, &naming, b"p2");
+                                    let p3_name = derive_hs_filename(&eph_secret, &naming, b"p3");
+                                    let p4_name = derive_hs_filename(&eph_secret, &naming, b"p4");
+                                    let fake_addr = virtual_addr_from_token(&client_dh_pub, safe_base_ip);
 
-                                match auth_handler
-                                    .process_handshake_packet(raw, fake_addr, "maild")
-                                    .await
-                                {
-                                    Ok((Some(resp_bytes), _)) => {
-                                        scheduler.pending_hs.insert(
-                                            p3_name,
-                                            PendingHandshake {
-                                                fake_addr,
-                                                p2_name: p2_name.clone(),
-                                                p4_name,
-                                                created_at: Instant::now(),
-                                            },
-                                        );
-                                        let p2_path = naming.join_root(&p2_name);
-                                        scheduler
-                                            .server_reply_files
-                                            .insert(p2_name, Instant::now());
-                                        if let Err(e) =
-                                            scheduler.client.upload_chunk(&p2_path, resp_bytes).await
-                                        {
-                                            warn!("[Maild Auth] Phase 2 upload failed: {e}");
+                                    match auth_handler
+                                        .process_handshake_packet(raw, fake_addr, "maild")
+                                        .await
+                                    {
+                                        Ok((Some(resp_bytes), _)) => {
+                                            scheduler.pending_hs.insert(
+                                                p3_name,
+                                                PendingHandshake {
+                                                    fake_addr,
+                                                    p2_name: p2_name.clone(),
+                                                    p4_name,
+                                                    created_at: Instant::now(),
+                                                },
+                                            );
+                                            let p2_path = naming.join_root(&p2_name);
+                                            scheduler
+                                                .server_reply_files
+                                                .insert(p2_name.clone(), Instant::now());
+                                            if let Err(e) =
+                                                scheduler.client.upload_chunk(&p2_path, resp_bytes).await
+                                            {
+                                                warn!("[Maild Auth][Acc #{}] Phase 2 upload failed ({}): {e}", scheduler.account_idx, p2_path);
+                                            } else {
+                                                info!("[Maild Auth][Acc #{}] Processed Phase 1 -> uploaded Phase 2 ({})", scheduler.account_idx, p2_name);
+                                            }
+                                        }
+                                        Ok((None, _)) => {}
+                                        Err(e) => {
+                                            warn!("[Maild Auth][Acc #{}] Phase 1 rejected for {}: {e:#}", scheduler.account_idx, entry.name);
                                         }
                                     }
-                                    Ok((None, _)) => {}
-                                    Err(e) => {
-                                        debug!("[Maild Auth] Phase 1 ignored: {e}");
-                                    }
+                                } else {
+                                    warn!(
+                                        "[Maild Auth][Acc #{}] Candidate {} ({} B) failed ASTP peek_dh_client_pub (key mismatch or non-handshake file)",
+                                        scheduler.account_idx,
+                                        entry.name,
+                                        raw.len()
+                                    );
                                 }
+                            }
+                            Err(e) => {
+                                warn!(
+                                    "[Maild Auth][Acc #{}] Candidate download failed for {}: {e}",
+                                    scheduler.account_idx, entry.home
+                                );
                             }
                         }
                     }
@@ -863,8 +880,8 @@ async fn run_account_scheduler_loop(
                     next_root_poll = Instant::now() + throttle_backoff;
                 }
                 Err(e) => {
-                    debug!("[Maild Server][Acc #{}] Root poll error: {e}", scheduler.account_idx);
-                    next_root_poll = Instant::now() + Duration::from_secs(1);
+                    warn!("[Maild Server][Acc #{}] Root poll error ({}): {e}", scheduler.account_idx, root_dir);
+                    next_root_poll = Instant::now() + Duration::from_secs(2);
                 }
             }
 

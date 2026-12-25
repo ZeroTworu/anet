@@ -614,6 +614,7 @@ struct TokenResponseJson {
 const UPLOAD_MODE_BEARER: u8 = 0;
 const UPLOAD_MODE_QUERY_TOKEN: u8 = 1;
 const UPLOAD_MODE_QUERY_ACCESS_TOKEN: u8 = 2;
+const UPLOAD_MODE_PLAIN: u8 = 3;
 
 const DOWNLOAD_MODE_BEARER: u8 = 0;
 const DOWNLOAD_MODE_QUERY_TOKEN: u8 = 1;
@@ -709,6 +710,11 @@ impl MaildCloudClient {
             Some("https://cloud.mail.ru"),
             Some("https://cloud.mail.ru/"),
         )
+    }
+
+    fn apply_shard_headers(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        req.header("User-Agent", &self.profile.user_agent)
+            .header("Accept-Language", &self.profile.accept_language)
     }
 
     fn detect_html_captcha(headers: &reqwest::header::HeaderMap, body: &[u8]) -> bool {
@@ -1171,6 +1177,7 @@ impl MaildCloudClient {
                 let q = encode_form_pairs(&[("access_token", token)]);
                 self.http.put(format!("{upload_base}?{q}"))
             }
+            UPLOAD_MODE_PLAIN => self.http.put(upload_base),
             _ => {
                 let q = encode_form_pairs(&[("client_id", MAILD_OAUTH_CLIENT_ID)]);
                 self.http
@@ -1179,7 +1186,7 @@ impl MaildCloudClient {
             }
         };
         req = self
-            .apply_browser_headers(req)
+            .apply_shard_headers(req)
             .header("Content-Type", "application/octet-stream")
             .body(payload);
         let resp = req
@@ -1204,6 +1211,7 @@ impl MaildCloudClient {
         let (_, upload_base, _) = self.get_shards(false).await?;
         let mut token = self.get_access_token(false).await?;
         let mut cur_mode = self.upload_mode.load(Ordering::Relaxed);
+        let mut refreshed = false;
         let mut attempts = 0u8;
 
         let file_hash = loop {
@@ -1235,13 +1243,13 @@ impl MaildCloudClient {
             if matches!(
                 status,
                 StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST
-            ) && attempts <= 3
+            ) && attempts < 5
             {
-                if status == StatusCode::UNAUTHORIZED {
+                if status == StatusCode::UNAUTHORIZED && !refreshed {
+                    refreshed = true;
                     token = self.get_access_token(true).await?;
-                }
-                if attempts >= 2 {
-                    cur_mode = (cur_mode + 1) % 3;
+                } else {
+                    cur_mode = (cur_mode + 1) % 4;
                     self.upload_mode.store(cur_mode, Ordering::Relaxed);
                 }
                 continue;
@@ -1301,7 +1309,7 @@ impl MaildCloudClient {
                 .get(base_url)
                 .header("Authorization", format!("Bearer {token}")),
         };
-        let req = self.apply_browser_headers(req);
+        let req = self.apply_shard_headers(req);
         let resp = req
             .send()
             .await
@@ -1320,8 +1328,9 @@ impl MaildCloudClient {
         let rel_encoded = percent_encode_path_segments(remote_path);
         let mut token = self.get_access_token(false).await?;
         let mut cur_mode = self.download_mode.load(Ordering::Relaxed);
+        let mut refreshed = false;
 
-        for attempt in 0..3u8 {
+        for attempt in 0..4u8 {
             let (status, headers, raw) = self
                 .get_download_raw(&download_base, &rel_encoded, cur_mode, &token)
                 .await?;
@@ -1349,8 +1358,13 @@ impl MaildCloudClient {
                     "download shard HTTP {status}"
                 )));
             }
-            if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) && attempt < 2 {
-                if status == StatusCode::UNAUTHORIZED {
+            if matches!(
+                status,
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::BAD_REQUEST
+            ) && attempt < 3
+            {
+                if status == StatusCode::UNAUTHORIZED && !refreshed {
+                    refreshed = true;
                     token = self.get_access_token(true).await?;
                 } else {
                     cur_mode = (cur_mode + 1) % 3;

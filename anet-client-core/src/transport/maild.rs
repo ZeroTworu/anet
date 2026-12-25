@@ -96,7 +96,7 @@ impl AuthChannel for MaildAuthChannel {
                 .upload_chunk(&p1_path, data)
                 .await
                 .map_err(|e| anyhow!("Mail.ru Phase 1 upload failed: {e}"))?;
-            debug!("[MaildAuth] Uploaded Phase 1 blind rendezvous chunk");
+            info!("[MaildAuth] Uploaded Phase 1 ({}) -> waiting for server reply", p1_name);
             return Ok(());
         }
 
@@ -106,7 +106,7 @@ impl AuthChannel for MaildAuthChannel {
             .upload_chunk(&p3_path, data)
             .await
             .map_err(|e| anyhow!("Mail.ru Phase 3 upload failed: {e}"))?;
-        debug!("[MaildAuth] Uploaded Phase 3 blind rendezvous chunk");
+        info!("[MaildAuth] Uploaded Phase 3 chunk -> waiting for Phase 4");
         Ok(())
     }
 
@@ -124,7 +124,7 @@ impl AuthChannel for MaildAuthChannel {
             anyhow::bail!("Mail.ru AuthChannel recv called before send");
         }
         let target_path = self.naming.join_root(&target_name);
-        let wait_dur = timeout.max(self.command_timeout);
+        let wait_dur = timeout.max(self.command_timeout.min(Duration::from_secs(12)));
         let deadline = Instant::now() + wait_dur;
 
         loop {
@@ -148,7 +148,7 @@ impl AuthChannel for MaildAuthChannel {
                     tokio::time::sleep(Duration::from_millis(800)).await;
                 }
                 Err(e) => {
-                    debug!("[MaildAuth] Poll list error while waiting for handshake reply: {e}");
+                    warn!("[MaildAuth] Poll list error while waiting for handshake reply: {e}");
                 }
             }
             if Instant::now() >= deadline {
