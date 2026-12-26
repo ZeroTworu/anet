@@ -7,7 +7,7 @@
 > - Сопутствующие тесты crypto/auth — `@d5e627f`, `@9bafdc1`, `@3579de0`, `@4da7ece`, `@9846f5b`; в `@671ff30` патч-крейты исключены из корневого workspace для standalone-тестов `rtc-dtls`.
 
 > **Важно (правило для разработчика и LLM-агентов):**
-> - Этот файл — рабочий план и техническая спецификация. **НЕ коммитить** (`git add` к нему не применять).
+> - Этот файл — рабочий план и техническая спецификация. С 26.12.2026 версионируется в git (решение пользователя; ранее был исключён из коммитов).
 > - Все версии, фичи и места использования в этом документе сверены с репозиторием `ZeroTworu/anet` и метаданными `crates.io` (декабрь 2026).
 > - В `webrtc`/`rtc` и локальные патчи (`patches/rtc-turn`, `patches/reqwest-boring`) в рамках этого плана **не лезем**. При обновлении `Cargo.lock` обязательно учитывать CI-команду `cargo update -p rtc-turn -p reqwest-boring` (см. `.github/workflows/build-components.yaml`).
 > - Перед выполнением шагов проверить актуальное состояние `Cargo.toml` в своей ветке (локальный слепок может отличаться версиями `webrtc`/`rtc`/`netdev`/`tokio-tungstenite`, но набор и версии целевых крейтов ниже совпадают).
@@ -350,3 +350,15 @@ cargo test --package anet-common --package anet-client-core --package anet-serve
 - **Фиксы компиляции после миграции:** `@075f2ad` (`anet-common/src/encryption.rs` — reborrow `(&*tag_bytes)` для `TryFrom` в `hybrid-array`), `@480cde9` (`anet-auth/src/api/compiled_rules.rs` — SHA-256 ETag через `hex_encode`).
 - **Сопутствующие тесты crypto/auth:** `@d5e627f` (baseline unit/e2e для `anet-auth`, `anet-keygen`, `anet-common`, `anet-client-core`, `anet-server`), `@9bafdc1` (transient deny при пустом `auth_servers`), `@3579de0` (HTTP `AuthProvider`, socket/stream-каналы, replay/resume-hijack и конкурентные хендшейки, jitter-мост), `@4da7ece` (reassembly 2-байтных UDP-фрагментов в DTLS loopback), `@9846f5b` (удалены нерабочий HTTP `AuthProvider` mock и избыточный UDP/DTLS loopback-тест).
 - **CI/патчи:** `@671ff30` — `patches/h2`, `patches/reqwest-boring`, `patches/rtc-dtls`, `patches/rtc-turn` исключены из корневого workspace (`exclude = [...]`) для standalone-тестов `rtc-dtls`.
+
+### Дополнение 26.12.2026: `webrtc`/`rtc` `0.22.0-alpha.2`, DTLS 1.3 + `X25519MLKEM768` и живой захват Chrome 159 (ветка `dev/dtls`, рабочее дерево)
+
+- **Миграция WRTC:** `Cargo.toml`/`Cargo.lock` и `anet-common/src/wrtc/peer.rs` переведены на `webrtc`/`rtc`/`rtc-dtls`/`rtc-turn` `0.22.0-alpha.2` (коммит `f9d22b8` + незакоммиченные правки рабочего дерева). Локальный SNI-фикс перенесён в `patches/rtc-dtls`; `patches/rtc-turn` сохраняет `ANET_RTC_TURN_PATCHED`, `addrs()`, пропуск non-public `CreatePermission`, обработку `437` и повтор `ChannelBind` после таймаута (в тесте исправлены адреса на публичные `198.51.100.0/24`, иначе локальный фильтр их пропускает).
+- **DTLS 1.3 / PQC:** `rtc-dtls 0.22` включает DTLS 1.3 с fallback на 1.2 и `X25519MLKEM768`; в `webrtc::SettingEngineBuilder` доступны `with_dtls_version_range` и `with_dtls_named_curves`; статистика `tls_version` различает `FEFC`/`FEFD`.
+- **Тесты/сборка:** `patches/rtc-dtls` — `347` unit + интеграционные (`certificate_chains` 4, `client_flight_verified_once` 2, `completed_handshake` 2, `crypto_only_in_rtc_crypto` 3, `dtls12_wire` 7, `dtls13` 3, `retransmission_timer` 11, `rsa_pss` 2, `srtp_profile_selection` 2; `openssl_dtls13` 5 ignored); `patches/rtc-turn` — `176+1 passed`; `cargo test -p anet-common wrtc` — `11 passed`; `cargo check --workspace --exclude anet-ebpf --all-targets` — успешно.
+- **Живой захват Chrome `159.0.8154.112`** (обезличенный отчёт `contrib/docs/chrome159_live_capture.ru.md`, профиль WS — в `contrib/docs/wss.ru.md`):
+  - TLS 1.3 + `TLS_AES_256_GCM_SHA384 (0x1302)` + `X25519MLKEM768` (key_share 1120 байт), `ALPS 0x44cd`, `compress_certificate 0x001b` (Brotli), `ech_grease 0xfe0d`, `pre_shared_key` на одном `h2`-потоке; JA4 `t13d1517h2_8daaf6152771_cb7bf5808d99`.
+  - H2: client SETTINGS `1:65536, 2:0, 4:6291456, 6:262144`, pseudo-header order `m,a,s,p`, **0 кадров RFC 7540 `PRIORITY`** (только RFC 9218 `priority`, значения вариативны), 2 клиентских `PING` со счётчиком, `GOAWAY NO_ERROR`.
+  - DTLS: Chrome предложил `DTLS 1.3 (0xfefc)` + 1.2 и `X25519MLKEM768` + `x25519`, сервер выбрал **DTLS 1.2 + `x25519`** + `0xc02b` (fallback подтверждён; для DTLS 1.3 нужен отдельный локальный WebRTC-тест).
+  - WS: HTTP/1.1 Upgrade поверх TLS `http/1.1`, `permessage-deflate; client_max_window_bits`, без клиентских Ping, Pong ~0.1 мс, Close `1001`, subprotocol `xmpp`.
+- **Не закрыто/требует решения:** `trust_anchors 0xca34` (Chrome шлёт len 186, в ANet по умолчанию выключен), `mldsa44:mldsa65:mldsa87` в `CHROME_SIGALGS`, вариативный `priority` вместо фиксированного `"u=1, i"`, живая проверка DTLS 1.3 на peer с поддержкой 1.3, захваты Firefox 162 / Safari 27.2. Сырые pcap/keylog/netlog в git не добавляются.

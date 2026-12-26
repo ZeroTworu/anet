@@ -1003,7 +1003,7 @@ use stun::error_code::{CODE_STALE_NONCE, ErrorCode};
 const STALE_NONCE_SERVER: &str = "127.0.0.1:3478";
 const STALE_NONCE_LOCAL: &str = "127.0.0.1:50000";
 const STALE_NONCE_RELAYED: &str = "127.0.0.1:50001";
-const STALE_NONCE_PEER: &str = "127.0.0.1:60000";
+const STALE_NONCE_PEER: &str = "198.51.100.10:60000";
 
 /// A client holding one allocation, as `allocate()` leaves it, signed with nonce `"first"`.
 fn client_with_allocation(now: Instant) -> Result<(Client, RelayedAddr)> {
@@ -2569,9 +2569,9 @@ fn test_permission_covers_every_port_of_the_peer_ip() -> Result<()> {
     let base = Instant::now();
     let (mut client, relayed_addr) = client_with_allocation(base)?;
 
-    let peer: SocketAddr = "10.0.0.5:4000".parse().unwrap();
-    let same_ip_other_port: SocketAddr = "10.0.0.5:4001".parse().unwrap();
-    let other_ip: SocketAddr = "10.0.0.6:4000".parse().unwrap();
+    let peer: SocketAddr = "198.51.100.5:4000".parse().unwrap();
+    let same_ip_other_port: SocketAddr = "198.51.100.5:4001".parse().unwrap();
+    let other_ip: SocketAddr = "198.51.100.6:4000".parse().unwrap();
 
     grant_permission(&mut client, relayed_addr, base, peer)?;
     match client.poll_event() {
@@ -2619,19 +2619,19 @@ fn test_permission_refresh_sends_one_peer_address_per_ip() -> Result<()> {
         &mut client,
         relayed_addr,
         t(0),
-        "10.0.0.5:4000".parse().unwrap(),
+        "198.51.100.5:4000".parse().unwrap(),
     )?;
     assert_eq!(
         client
             .relay(relayed_addr)?
-            .create_permission(t(0), "10.0.0.5:4001".parse().unwrap())?,
+            .create_permission(t(0), "198.51.100.5:4001".parse().unwrap())?,
         None
     );
     grant_permission(
         &mut client,
         relayed_addr,
         t(0),
-        "10.0.0.6:5000".parse().unwrap(),
+        "198.51.100.6:5000".parse().unwrap(),
     )?;
 
     client.relay(relayed_addr)?.handle_timeout(t(120));
@@ -2663,8 +2663,8 @@ fn test_permission_refresh_sends_one_peer_address_per_ip() -> Result<()> {
     assert_eq!(
         ips,
         HashSet::from([
-            "10.0.0.5".parse::<std::net::IpAddr>().unwrap(),
-            "10.0.0.6".parse().unwrap(),
+            "198.51.100.5".parse::<std::net::IpAddr>().unwrap(),
+            "198.51.100.6".parse().unwrap(),
         ])
     );
 
@@ -2675,8 +2675,8 @@ fn test_permission_refresh_sends_one_peer_address_per_ip() -> Result<()> {
 fn test_pending_permission_is_shared_and_can_be_retried_after_failure() -> Result<()> {
     let now = Instant::now();
     let (mut client, relay) = client_with_allocation(now)?;
-    let first = "10.0.0.5:4000".parse().unwrap();
-    let second = "10.0.0.5:4001".parse().unwrap();
+    let first = "198.51.100.5:4000".parse().unwrap();
+    let second = "198.51.100.5:4001".parse().unwrap();
     let id = client.relay(relay)?.create_permission(now, first)?.unwrap();
     let request = next_request(&mut client).unwrap();
     assert_eq!(client.relay(relay)?.create_permission(now, second)?, None);
@@ -2716,12 +2716,12 @@ fn test_pending_permission_is_shared_and_can_be_retried_after_failure() -> Resul
 fn test_permission_refresh_and_nonce_retry_skip_pending_ips() -> Result<()> {
     let start = Instant::now();
     let (mut client, relay) = client_with_allocation(start)?;
-    let granted: SocketAddr = "10.0.0.5:4000".parse().unwrap();
+    let granted: SocketAddr = "198.51.100.5:4000".parse().unwrap();
     grant_permission(&mut client, relay, start, granted)?;
     let now = start + Duration::from_secs(120);
     client
         .relay(relay)?
-        .create_permission(now, "10.0.0.6:5000".parse().unwrap())?;
+        .create_permission(now, "198.51.100.6:5000".parse().unwrap())?;
     let _pending = next_request(&mut client).unwrap();
     client.relay(relay)?.handle_timeout(now);
     let refresh = next_request(&mut client).expect("refresh");
@@ -2754,7 +2754,7 @@ fn test_permission_expires_unless_a_refresh_succeeds() -> Result<()> {
     let start = Instant::now();
     let t = |s| start + Duration::from_secs(s);
     let (mut client, relay) = client_with_allocation(start)?;
-    let peer = "10.0.0.5:4000".parse().unwrap();
+    let peer = "198.51.100.5:4000".parse().unwrap();
     grant_permission(&mut client, relay, start, peer)?;
     client.relay(relay)?.refresh_permissions(t(120))?;
     let refresh = next_request(&mut client).unwrap();
@@ -2791,7 +2791,7 @@ fn test_channel_bind_renews_permission_for_other_ports() -> Result<()> {
         None,
         vec![],
     )?;
-    let other = "127.0.0.1:60001".parse().unwrap();
+    let other = "198.51.100.10:60001".parse().unwrap();
     client
         .relay(relay)?
         .send_to(start + Duration::from_secs(300), b"x", other)?;
@@ -2808,8 +2808,8 @@ fn test_channel_bind_renews_permission_for_other_ports() -> Result<()> {
 fn test_old_refresh_error_does_not_revoke_a_new_grant() -> Result<()> {
     let start = Instant::now();
     let (mut client, relay) = client_with_allocation(start)?;
-    let first = "10.0.0.5:4000".parse().unwrap();
-    let second = "10.0.0.5:4001".parse().unwrap();
+    let first = "198.51.100.5:4000".parse().unwrap();
+    let second = "198.51.100.5:4001".parse().unwrap();
     grant_permission(&mut client, relay, start, first)?;
     client
         .relay(relay)?

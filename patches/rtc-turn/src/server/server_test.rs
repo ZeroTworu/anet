@@ -653,7 +653,7 @@ fn existing_client_can_allocate_forward_and_release_without_network_io() {
     let provider = default_provider().unwrap();
     let server_addr: SocketAddr = "127.0.0.1:3478".parse().unwrap();
     let client_addr: SocketAddr = "127.0.0.1:12345".parse().unwrap();
-    let peer: SocketAddr = "127.0.0.1:9000".parse().unwrap();
+    let peer: SocketAddr = "198.51.100.1:9000".parse().unwrap();
     let relay_address: SocketAddr = "127.0.0.1:50000".parse().unwrap();
     let mut server = Server::new(
         ServerConfig::default(),

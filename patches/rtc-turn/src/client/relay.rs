@@ -847,11 +847,19 @@ impl Relay<'_> {
     /// Puts a binding whose ChannelBind went unanswered back where it was before the request,
     /// with its channel number: a first bind back to `Idle`, a refresh back to `Ready`. Either
     /// way the next send binds again.
-    pub(super) fn rewind_binding(&mut self, bind_addr: SocketAddr) {
+    pub(super) fn rewind_binding(&mut self, now: Instant, bind_addr: SocketAddr) {
         if let Some(b) = self.client.binding_mgr.get_by_addr(&bind_addr) {
             match b.state() {
                 BindingState::Request => b.set_state(BindingState::Idle),
-                BindingState::Refresh => b.set_state(BindingState::Ready),
+                BindingState::Refresh => {
+                    // The refresh went unanswered: keep using the existing channel, but mark
+                    // it due so the next send binds again instead of waiting a full interval.
+                    b.set_state(BindingState::Ready);
+                    match now.checked_sub(PERM_REFRESH_INTERVAL + Duration::from_nanos(1)) {
+                        Some(stale_at) => b.set_refreshed_at(stale_at),
+                        None => b.set_state(BindingState::Idle),
+                    }
+                }
                 _ => {}
             }
         }

@@ -396,9 +396,9 @@ fn test_insecure_skip_verify_omits_default_localhost_sni() -> Result<()> {
     assert_eq!(explicit_cfg.server_name, "custom.example");
 
     let cache = HandshakeCache::new();
-    let mut state1 = State::new(provider.clone(), true);
+    let mut state = State::new(provider.clone(), true);
     let pkts1 = Flight1 {}
-        .generate(&mut state1, &cache, &no_sni_cfg)
+        .generate(&mut state, &cache, &no_sni_cfg)
         .expect("Flight1 generate must succeed");
     assert!(!pkts1.is_empty());
     match &pkts1[0].record.content {
@@ -416,10 +416,9 @@ fn test_insecure_skip_verify_omits_default_localhost_sni() -> Result<()> {
         other => panic!("expected Handshake content, got {other:?}"),
     }
 
-    let mut state3 = State::new(provider.clone(), true);
-    state3.cookie = vec![1, 2, 3, 4];
+    state.cookie = vec![1, 2, 3, 4];
     let pkts3 = Flight3 {}
-        .generate(&mut state3, &cache, &no_sni_cfg)
+        .generate(&mut state, &cache, &no_sni_cfg)
         .expect("Flight3 generate must succeed");
     assert!(!pkts3.is_empty());
     match &pkts3[0].record.content {

@@ -49,7 +49,7 @@ use rand::random;
 use rtc::crypto::{self as rtc_crypto, SignatureScheme};
 use rtc::interceptor::{
     Interceptor, ReceiverReportBuilder, Registry, SenderReportBuilder, Slot, StreamInfo,
-    TaggedPacket, TwccReceiverBuilder,
+    TaggedInterceptorEvent, TaggedPacket, TwccReceiverBuilder,
 };
 use rtc::media_stream::MediaStreamTrack;
 use rtc::peer_connection::certificate::RTCCertificate;
@@ -615,24 +615,24 @@ fn build_video_rtcp_feedback(bwe_mode: WrtcBweMode) -> Vec<RTCPFeedback> {
     // generic `nack` вызывает повторную отправку пакетов с исходным SRTP index
     // и спам `srtp ...: duplicated` (3–7× на пакет). Оставляем только PLI/FIR + BWE.
     let mut fb = vec![
-        RTCPFeedback {
-            typ: "nack".to_owned(),
-            parameter: "pli".to_owned(),
-        },
-        RTCPFeedback {
-            typ: "ccm".to_owned(),
-            parameter: "fir".to_owned(),
-        },
+        RTCPFeedback::default()
+            .with_typ("nack".to_owned())
+            .with_parameter("pli".to_owned()),
+        RTCPFeedback::default()
+            .with_typ("ccm".to_owned())
+            .with_parameter("fir".to_owned()),
     ];
     match bwe_mode {
-        WrtcBweMode::Twcc => fb.push(RTCPFeedback {
-            typ: "transport-cc".to_owned(),
-            parameter: String::new(),
-        }),
-        WrtcBweMode::RtcpOnly => fb.push(RTCPFeedback {
-            typ: "goog-remb".to_owned(),
-            parameter: String::new(),
-        }),
+        WrtcBweMode::Twcc => fb.push(
+            RTCPFeedback::default()
+                .with_typ("transport-cc".to_owned())
+                .with_parameter(String::new()),
+        ),
+        WrtcBweMode::RtcpOnly => fb.push(
+            RTCPFeedback::default()
+                .with_typ("goog-remb".to_owned())
+                .with_parameter(String::new()),
+        ),
         WrtcBweMode::Off => {}
     }
     fb
@@ -640,10 +640,11 @@ fn build_video_rtcp_feedback(bwe_mode: WrtcBweMode) -> Vec<RTCPFeedback> {
 
 fn build_audio_rtcp_feedback(bwe_mode: WrtcBweMode) -> Vec<RTCPFeedback> {
     match bwe_mode {
-        WrtcBweMode::Twcc => vec![RTCPFeedback {
-            typ: "transport-cc".to_owned(),
-            parameter: String::new(),
-        }],
+        WrtcBweMode::Twcc => vec![
+            RTCPFeedback::default()
+                .with_typ("transport-cc".to_owned())
+                .with_parameter(String::new()),
+        ],
         WrtcBweMode::Off | WrtcBweMode::RtcpOnly => Vec::new(),
     }
 }
@@ -1114,12 +1115,10 @@ impl P2pSession {
             std::mem::take(&mut *pending)
         };
         for cand in buffered {
-            let init = RTCIceCandidateInit {
-                candidate: cand,
-                sdp_mid: Some(String::new()),
-                sdp_mline_index: Some(0),
-                ..Default::default()
-            };
+            let init = RTCIceCandidateInit::default()
+                .with_candidate(cand)
+                .with_sdp_mid(String::new())
+                .with_sdp_mline_index(0);
             if let Err(e) = self.pc.add_ice_candidate(init).await {
                 trace!("[P2P Direct] add_ice_candidate (buffered) warning: {e}");
             }
@@ -1146,12 +1145,10 @@ impl P2pSession {
                 return;
             }
         }
-        let init = RTCIceCandidateInit {
-            candidate: trimmed,
-            sdp_mid: Some(String::new()),
-            sdp_mline_index: Some(0),
-            ..Default::default()
-        };
+        let init = RTCIceCandidateInit::default()
+            .with_candidate(trimmed)
+            .with_sdp_mid(String::new())
+            .with_sdp_mline_index(0);
         if let Err(e) = self.pc.add_ice_candidate(init).await {
             trace!("[P2P Direct] add_ice_candidate warning: {e}");
         }
@@ -1602,10 +1599,10 @@ where
     I: SansioProtocol<
         TaggedPacket,
         TaggedPacket,
-        (),
+        TaggedInterceptorEvent,
         Rout = TaggedPacket,
         Wout = TaggedPacket,
-        Eout = (),
+        Eout = TaggedInterceptorEvent,
         Time = Instant,
         Error = RtcError,
     >,
@@ -1627,15 +1624,16 @@ where
     }
 }
 
-impl<I> SansioProtocol<TaggedPacket, TaggedPacket, ()> for JitteredRtcpReportInterceptor<I>
+impl<I> SansioProtocol<TaggedPacket, TaggedPacket, TaggedInterceptorEvent>
+    for JitteredRtcpReportInterceptor<I>
 where
     I: SansioProtocol<
             TaggedPacket,
             TaggedPacket,
-            (),
+            TaggedInterceptorEvent,
             Rout = TaggedPacket,
             Wout = TaggedPacket,
-            Eout = (),
+            Eout = TaggedInterceptorEvent,
             Time = Instant,
             Error = RtcError,
         > + Send
@@ -1643,7 +1641,7 @@ where
 {
     type Rout = TaggedPacket;
     type Wout = TaggedPacket;
-    type Eout = ();
+    type Eout = TaggedInterceptorEvent;
     type Error = RtcError;
     type Time = Instant;
 
@@ -1713,13 +1711,16 @@ where
     }
 }
 
-fn configure_rtcp_reports_with_jitter(registry: Registry, jitter_percent: u8) -> Registry {
+fn configure_rtcp_reports_with_jitter(
+    registry: Registry,
+    jitter_percent: u8,
+) -> Result<Registry, RtcError> {
     if jitter_percent == 0 {
         return configure_rtcp_reports(registry);
     }
     let interval = Duration::from_secs(1);
     let min_inner = JitteredRtcpReportInterceptor::<()>::min_interval_for(interval, jitter_percent);
-    registry
+    Ok(registry
         .with(
             Slot::ReceiverReport,
             JitteredRtcpReportInterceptor::new(
@@ -1737,7 +1738,7 @@ fn configure_rtcp_reports_with_jitter(registry: Registry, jitter_percent: u8) ->
                 min_inner,
                 jitter_percent,
             ),
-        )
+        ))
 }
 
 struct DeferredTurnsProxySpec {
@@ -1782,11 +1783,12 @@ fn materialize_tier_turns_proxies(
                 let local_url = handle.local_turn_url.clone();
                 let disp = format!("{} (via {local_url})", spec.remote_url);
                 proxies.push(handle);
-                tier.servers.push(RTCIceServer {
-                    urls: vec![local_url],
-                    username: spec.username,
-                    credential: spec.credential,
-                });
+                tier.servers.push(
+                    RTCIceServer::default()
+                        .with_urls(vec![local_url])
+                        .with_username(spec.username)
+                        .with_credential(spec.credential),
+                );
                 tier.display_urls.push(disp);
                 tier.has_turn = true;
             }
@@ -1888,11 +1890,12 @@ fn build_ice_server_tiers(
                         deferred_turns.push(make_spec(s));
                     } else if let Some((ref local_url, ref disp)) = proxy_by_idx[idx] {
                         has_turn = true;
-                        list.push(RTCIceServer {
-                            urls: vec![local_url.clone()],
-                            username: s.username.clone(),
-                            credential: s.credential.clone(),
-                        });
+                        list.push(
+                            RTCIceServer::default()
+                                .with_urls(vec![local_url.clone()])
+                                .with_username(s.username.clone())
+                                .with_credential(s.credential.clone()),
+                        );
                         display_urls.push(disp.clone());
                     }
                 }
@@ -1912,11 +1915,12 @@ fn build_ice_server_tiers(
                 .map(|u| rewrite_ice_url_with_ip(u, &s.host, cached_ips).unwrap_or_else(|| u.clone()))
                 .collect();
             display_urls.extend(rewritten_urls.iter().cloned());
-            list.push(RTCIceServer {
-                urls: rewritten_urls,
-                username: s.username.clone(),
-                credential: s.credential.clone(),
-            });
+            list.push(
+                RTCIceServer::default()
+                    .with_urls(rewritten_urls)
+                    .with_username(s.username.clone())
+                    .with_credential(s.credential.clone()),
+            );
         }
         (list, display_urls, has_turn, deferred_turns)
     };
@@ -2040,11 +2044,15 @@ pub async fn create_p2p_channel(
         let config = cfg_builder.build();
 
         let setting_engine = SettingEngineBuilder::new()
-            .with_ice_timeouts(
-                Some(Duration::from_millis(wrtc_cfg.ice_disconnected_timeout_ms)),
-                Some(Duration::from_millis(wrtc_cfg.ice_failed_timeout_ms)),
-                Some(Duration::from_millis(wrtc_cfg.ice_keepalive_interval_ms)),
-            )
+            .with_ice_disconnected_timeout(Some(Duration::from_millis(
+                wrtc_cfg.ice_disconnected_timeout_ms,
+            )))
+            .with_ice_failed_timeout(Some(Duration::from_millis(
+                wrtc_cfg.ice_failed_timeout_ms,
+            )))
+            .with_ice_keepalive_interval(Some(Duration::from_millis(
+                wrtc_cfg.ice_keepalive_interval_ms,
+            )))
             .with_turn_allocation_refresh_interval_cap(Duration::from_secs(
                 wrtc_cfg.turn_refresh_interval_secs.max(10),
             ))
@@ -2071,7 +2079,7 @@ pub async fn create_p2p_channel(
             .with_interceptor_registry(registry)
             .with_handler(handler)
             .with_runtime(Arc::new(TunedTokioRuntime {
-                inner: TokioRuntime,
+                inner: TokioRuntime::default(),
                 udp_socket_buffer_size: wrtc_cfg.udp_socket_buffer_size,
             }))
             .with_udp_addrs(allocate_distinct_udp_bind_addrs(
@@ -2119,13 +2127,11 @@ pub async fn create_p2p_channel(
 
     let pc: Arc<dyn PeerConnection> = Arc::new(pc_res);
 
-    let dc_init = RTCDataChannelInit {
-        ordered: false,
-        max_packet_life_time: None,
-        max_retransmits: Some(0),
-        protocol: "anet-tunnel-v1".to_string(),
-        negotiated: Some(0),
-    };
+    let dc_init = RTCDataChannelInit::default()
+        .with_ordered(false)
+        .with_max_retransmits(0)
+        .with_protocol("anet-tunnel-v1".to_string())
+        .with_negotiated(0);
 
     let dc: Arc<dyn DataChannel> = pc.create_data_channel("anet-data", Some(dc_init)).await?;
 
@@ -2930,30 +2936,28 @@ impl WrtcPeer {
             );
 
             let audio_rtcp_fb = build_audio_rtcp_feedback(effective_bwe_mode);
-            let audio_codec = RTCRtpCodecParameters {
-                rtp_codec: RTCRtpCodec {
-                    mime_type: MIME_TYPE_OPUS.to_owned(),
-                    clock_rate: WRTC_OPUS_CLOCK_RATE,
-                    channels: WRTC_OPUS_CHANNELS,
-                    sdp_fmtp_line: "".to_owned(),
-                    rtcp_feedback: audio_rtcp_fb.clone(),
-                },
-                payload_type: WRTC_OPUS_PAYLOAD_TYPE,
-                ..Default::default()
-            };
+            let audio_codec = RTCRtpCodecParameters::default()
+                .with_rtp_codec(
+                    RTCRtpCodec::default()
+                        .with_mime_type(MIME_TYPE_OPUS.to_owned())
+                        .with_clock_rate(WRTC_OPUS_CLOCK_RATE)
+                        .with_channels(WRTC_OPUS_CHANNELS)
+                        .with_sdp_fmtp_line(String::new())
+                        .with_rtcp_feedback(audio_rtcp_fb.clone()),
+                )
+                .with_payload_type(WRTC_OPUS_PAYLOAD_TYPE);
 
             let video_rtcp_fb = build_video_rtcp_feedback(effective_bwe_mode);
-            let video_codec = RTCRtpCodecParameters {
-                rtp_codec: RTCRtpCodec {
-                    mime_type: MIME_TYPE_VP8.to_owned(),
-                    clock_rate: WRTC_VP8_CLOCK_RATE,
-                    channels: 0,
-                    sdp_fmtp_line: "".to_owned(),
-                    rtcp_feedback: video_rtcp_fb.clone(),
-                },
-                payload_type: video_pt,
-                ..Default::default()
-            };
+            let video_codec = RTCRtpCodecParameters::default()
+                .with_rtp_codec(
+                    RTCRtpCodec::default()
+                        .with_mime_type(MIME_TYPE_VP8.to_owned())
+                        .with_clock_rate(WRTC_VP8_CLOCK_RATE)
+                        .with_channels(0)
+                        .with_sdp_fmtp_line(String::new())
+                        .with_rtcp_feedback(video_rtcp_fb.clone()),
+                )
+                .with_payload_type(video_pt);
 
             let remote_dc: Arc<Mutex<Option<Arc<dyn DataChannel>>>> = Arc::new(Mutex::new(None));
             let dc_open_notify = Arc::new(Notify::new());
@@ -3020,17 +3024,16 @@ impl WrtcPeer {
                     } else {
                         vec![]
                     };
-                    let param = RTCRtpCodecParameters {
-                        rtp_codec: RTCRtpCodec {
-                            mime_type: mime,
-                            clock_rate: clock,
-                            channels: pt.channels,
-                            sdp_fmtp_line: pt.effective_sdp_fmtp(),
-                            rtcp_feedback,
-                        },
-                        payload_type: pt.id,
-                        ..Default::default()
-                    };
+                    let param = RTCRtpCodecParameters::default()
+                        .with_rtp_codec(
+                            RTCRtpCodec::default()
+                                .with_mime_type(mime)
+                                .with_clock_rate(clock)
+                                .with_channels(pt.channels)
+                                .with_sdp_fmtp_line(pt.effective_sdp_fmtp())
+                                .with_rtcp_feedback(rtcp_feedback),
+                        )
+                        .with_payload_type(pt.id);
                     if media_engine.register_codec(param, RtpCodecKind::Audio).is_ok() {
                         registered_audio_pts.insert(pt.id);
                     }
@@ -3045,17 +3048,16 @@ impl WrtcPeer {
                     if let Some(apt) = pt.apt {
                         if registered_audio_pts.contains(&apt) {
                             let clock = if pt.clock_rate > 0 { pt.clock_rate } else { 48000 };
-                            let param = RTCRtpCodecParameters {
-                                rtp_codec: RTCRtpCodec {
-                                    mime_type: "audio/rtx".to_owned(),
-                                    clock_rate: clock,
-                                    channels: 0,
-                                    sdp_fmtp_line: format!("apt={apt}"),
-                                    rtcp_feedback: vec![],
-                                },
-                                payload_type: pt.id,
-                                ..Default::default()
-                            };
+                            let param = RTCRtpCodecParameters::default()
+                                .with_rtp_codec(
+                                    RTCRtpCodec::default()
+                                        .with_mime_type("audio/rtx".to_owned())
+                                        .with_clock_rate(clock)
+                                        .with_channels(0)
+                                        .with_sdp_fmtp_line(format!("apt={apt}"))
+                                        .with_rtcp_feedback(vec![]),
+                                )
+                                .with_payload_type(pt.id);
                             if media_engine.register_codec(param, RtpCodecKind::Audio).is_ok() {
                                 registered_audio_pts.insert(pt.id);
                             }
@@ -3078,17 +3080,16 @@ impl WrtcPeer {
                         other => format!("video/{other}"),
                     };
                     let clock = if pt.clock_rate > 0 { pt.clock_rate } else { 90000 };
-                    let param = RTCRtpCodecParameters {
-                        rtp_codec: RTCRtpCodec {
-                            mime_type: mime,
-                            clock_rate: clock,
-                            channels: 0,
-                            sdp_fmtp_line: pt.effective_sdp_fmtp(),
-                            rtcp_feedback: video_rtcp_fb.clone(),
-                        },
-                        payload_type: pt.id,
-                        ..Default::default()
-                    };
+                    let param = RTCRtpCodecParameters::default()
+                        .with_rtp_codec(
+                            RTCRtpCodec::default()
+                                .with_mime_type(mime)
+                                .with_clock_rate(clock)
+                                .with_channels(0)
+                                .with_sdp_fmtp_line(pt.effective_sdp_fmtp())
+                                .with_rtcp_feedback(video_rtcp_fb.clone()),
+                        )
+                        .with_payload_type(pt.id);
                     if media_engine.register_codec(param, RtpCodecKind::Video).is_ok() {
                         registered_video_pts.insert(pt.id);
                     }
@@ -3103,17 +3104,16 @@ impl WrtcPeer {
                     if let Some(apt) = pt.apt {
                         if registered_video_pts.contains(&apt) {
                             let clock = if pt.clock_rate > 0 { pt.clock_rate } else { 90000 };
-                            let param = RTCRtpCodecParameters {
-                                rtp_codec: RTCRtpCodec {
-                                    mime_type: "video/rtx".to_owned(),
-                                    clock_rate: clock,
-                                    channels: 0,
-                                    sdp_fmtp_line: format!("apt={apt}"),
-                                    rtcp_feedback: vec![],
-                                },
-                                payload_type: pt.id,
-                                ..Default::default()
-                            };
+                            let param = RTCRtpCodecParameters::default()
+                                .with_rtp_codec(
+                                    RTCRtpCodec::default()
+                                        .with_mime_type("video/rtx".to_owned())
+                                        .with_clock_rate(clock)
+                                        .with_channels(0)
+                                        .with_sdp_fmtp_line(format!("apt={apt}"))
+                                        .with_rtcp_feedback(vec![]),
+                                )
+                                .with_payload_type(pt.id);
                             if media_engine.register_codec(param, RtpCodecKind::Video).is_ok() {
                                 registered_video_pts.insert(pt.id);
                             }
@@ -3140,13 +3140,13 @@ impl WrtcPeer {
                 let registry = match effective_bwe_mode {
                     WrtcBweMode::Off => Registry::new(),
                     WrtcBweMode::RtcpOnly => {
-                        configure_rtcp_reports_with_jitter(Registry::new(), rtcp_jitter)
+                        configure_rtcp_reports_with_jitter(Registry::new(), rtcp_jitter)?
                     }
                     WrtcBweMode::Twcc => {
                         // Не включаем configure_nack без RFC 4588 RTX (отправка с rtx_ssrc + OSN unwrap),
                         // иначе при джиттере JVB/rtc переотправляют исходный SRTP index (дубли 3–7×).
                         let registry =
-                            configure_rtcp_reports_with_jitter(Registry::new(), rtcp_jitter);
+                            configure_rtcp_reports_with_jitter(Registry::new(), rtcp_jitter)?;
                         configure_twcc_sender_only(registry, &mut media_engine)?.with(
                             Slot::TwccReceiver,
                             TwccReceiverBuilder::new()
@@ -3165,11 +3165,15 @@ impl WrtcPeer {
 
                 let setting_engine = SettingEngineBuilder::new()
                     .with_answering_dtls_role(RTCDtlsRole::Client)
-                    .with_ice_timeouts(
-                        Some(Duration::from_millis(wrtc_cfg.ice_disconnected_timeout_ms)),
-                        Some(Duration::from_millis(wrtc_cfg.ice_failed_timeout_ms)),
-                        Some(Duration::from_millis(wrtc_cfg.ice_keepalive_interval_ms)),
-                    )
+                    .with_ice_disconnected_timeout(Some(Duration::from_millis(
+                        wrtc_cfg.ice_disconnected_timeout_ms,
+                    )))
+                    .with_ice_failed_timeout(Some(Duration::from_millis(
+                        wrtc_cfg.ice_failed_timeout_ms,
+                    )))
+                    .with_ice_keepalive_interval(Some(Duration::from_millis(
+                        wrtc_cfg.ice_keepalive_interval_ms,
+                    )))
                     .with_turn_allocation_refresh_interval_cap(Duration::from_secs(
                         wrtc_cfg.turn_refresh_interval_secs.max(10),
                     ))
@@ -3210,7 +3214,7 @@ impl WrtcPeer {
                     .with_interceptor_registry(registry)
                     .with_handler(handler)
                     .with_runtime(Arc::new(TunedTokioRuntime {
-                        inner: TokioRuntime,
+                        inner: TokioRuntime::default(),
                         udp_socket_buffer_size: wrtc_cfg.udp_socket_buffer_size,
                     }))
                     .with_udp_addrs(allocate_distinct_udp_bind_addrs(
@@ -3266,14 +3270,11 @@ impl WrtcPeer {
                     audio_track_id.clone(),
                     audio_track_id,
                     RtpCodecKind::Audio,
-                    vec![RTCRtpEncodingParameters {
-                        rtp_coding_parameters: RTCRtpCodingParameters {
-                            ssrc: Some(local_ssrc),
-                            ..Default::default()
-                        },
-                        codec: audio_codec.rtp_codec.clone(),
-                        ..Default::default()
-                    }],
+                    vec![RTCRtpEncodingParameters::default()
+                        .with_rtp_coding_parameters(
+                            RTCRtpCodingParameters::default().with_ssrc(local_ssrc),
+                        )
+                        .with_codec(audio_codec.rtp_codec.clone())],
                 );
                 let audio_track = Arc::new(TrackLocalStaticRTP::new(audio_track_desc));
                 let _ = pc
@@ -3285,14 +3286,11 @@ impl WrtcPeer {
                     video_track_id.clone(),
                     video_track_id,
                     RtpCodecKind::Video,
-                    vec![RTCRtpEncodingParameters {
-                        rtp_coding_parameters: RTCRtpCodingParameters {
-                            ssrc: Some(local_video_ssrc),
-                            ..Default::default()
-                        },
-                        codec: video_codec.rtp_codec.clone(),
-                        ..Default::default()
-                    }],
+                    vec![RTCRtpEncodingParameters::default()
+                        .with_rtp_coding_parameters(
+                            RTCRtpCodingParameters::default().with_ssrc(local_video_ssrc),
+                        )
+                        .with_codec(video_codec.rtp_codec.clone())],
                 );
                 let video_track = Arc::new(TrackLocalStaticRTP::new(video_track_desc));
                 let _ = pc
@@ -3303,13 +3301,9 @@ impl WrtcPeer {
                 let local_ep_for_dc = local_ep.clone();
                 let jvb_ctrl_dc_in = jvb_ctrl.clone();
                 if session.has_data_channel && use_sctp_dc {
-                    let dc_init = RTCDataChannelInit {
-                        ordered: true,
-                        max_packet_life_time: None,
-                        max_retransmits: None,
-                        protocol: "http://jitsi.org/protocols/colibri".to_string(),
-                        negotiated: None,
-                    };
+                    let dc_init = RTCDataChannelInit::default()
+                        .with_ordered(true)
+                        .with_protocol("http://jitsi.org/protocols/colibri".to_string());
                     match pc.create_data_channel("JVB data channel", Some(dc_init)).await {
                         Ok(dc) => {
                             let dc_is_open_in = dc_is_open.clone();
@@ -3364,8 +3358,8 @@ impl WrtcPeer {
                                             dc_is_open_in.store(false, Ordering::SeqCst);
                                             break;
                                         }
-                                        DataChannelEvent::OnError => {
-                                            warn!("[WRTC DataChannel] Error event received");
+                                        DataChannelEvent::OnError(err) => {
+                                            warn!("[WRTC DataChannel] Error event received: {err:?}");
                                         }
                                         DataChannelEvent::OnMessage(msg) => {
                                             if let Ok(colibri_msg) = serde_json::from_slice::<ColibriMessage>(&msg.data) {
@@ -3883,23 +3877,22 @@ impl WrtcPeer {
                             }
                             let seq = seq_c.fetch_add(1, Ordering::Relaxed);
                             let ts = ts_c.fetch_add(samples_per_packet, Ordering::Relaxed);
-                            let rtp_packet = RtpPacket {
-                                header: RtpHeader {
-                                    version: 2,
-                                    padding: false,
-                                    extension: false,
-                                    marker: false,
-                                    payload_type: WRTC_OPUS_PAYLOAD_TYPE,
-                                    sequence_number: seq,
-                                    timestamp: ts,
-                                    ssrc: local_ssrc,
-                                    csrc: vec![],
-                                    extension_profile: 0,
-                                    extensions: vec![],
-                                    extensions_padding: 0,
-                                },
-                                payload: silence_payload.clone(),
-                            };
+                            let rtp_packet = RtpPacket::new(
+                                RtpHeader::default()
+                                    .with_version(2)
+                                    .with_padding(false)
+                                    .with_extension(false)
+                                    .with_marker(false)
+                                    .with_payload_type(WRTC_OPUS_PAYLOAD_TYPE)
+                                    .with_sequence_number(seq)
+                                    .with_timestamp(ts)
+                                    .with_ssrc(local_ssrc)
+                                    .with_csrc(vec![])
+                                    .with_extension_profile(0)
+                                    .with_extensions(vec![])
+                                    .with_extensions_padding(0),
+                                silence_payload.clone(),
+                            );
                             if let Err(e) = track_keepalive.write_rtp(rtp_packet).await {
                                 trace!("[WRTC Media] Opus silence write_rtp transient error: {e}");
                             }
@@ -3995,23 +3988,22 @@ impl WrtcPeer {
                                 keepalive_payload.put_u8((pic_id & 0xFF) as u8);
                                 keepalive_payload.put_slice(&VP8_KEYFRAME_1080P_HEADER);
 
-                                let rtp_packet = RtpPacket {
-                                    header: RtpHeader {
-                                        version: 2,
-                                        padding: false,
-                                        extension: false,
-                                        marker: true,
-                                        payload_type: v_pt,
-                                        sequence_number: seq,
-                                        timestamp: ts,
-                                        ssrc: v_ssrc,
-                                        csrc: vec![],
-                                        extension_profile: 0,
-                                        extensions: vec![],
-                                        extensions_padding: 0,
-                                    },
-                                    payload: keepalive_payload.freeze(),
-                                };
+                                let rtp_packet = RtpPacket::new(
+                                    RtpHeader::default()
+                                        .with_version(2)
+                                        .with_padding(false)
+                                        .with_extension(false)
+                                        .with_marker(true)
+                                        .with_payload_type(v_pt)
+                                        .with_sequence_number(seq)
+                                        .with_timestamp(ts)
+                                        .with_ssrc(v_ssrc)
+                                        .with_csrc(vec![])
+                                        .with_extension_profile(0)
+                                        .with_extensions(vec![])
+                                        .with_extensions_padding(0),
+                                    keepalive_payload.freeze(),
+                                );
                                 let write_res = timeout(
                                     Duration::from_millis(250),
                                     video_track_keepalive.write_rtp(rtp_packet),
@@ -4577,23 +4569,22 @@ impl WrtcPeer {
         payload[24..26].copy_from_slice(&client_tag.to_be_bytes());
 
         let frozen = payload.freeze();
-        let rtp_packet = RtpPacket {
-            header: RtpHeader {
-                version: 2,
-                padding: false,
-                extension: false,
-                marker: true,
-                payload_type: self.video_payload_type,
-                sequence_number: seq,
-                timestamp: ts,
-                ssrc: self.video_ssrc,
-                csrc: vec![],
-                extension_profile: 0,
-                extensions: vec![],
-                extensions_padding: 0,
-            },
-            payload: frozen.clone(),
-        };
+        let rtp_packet = RtpPacket::new(
+            RtpHeader::default()
+                .with_version(2)
+                .with_padding(false)
+                .with_extension(false)
+                .with_marker(true)
+                .with_payload_type(self.video_payload_type)
+                .with_sequence_number(seq)
+                .with_timestamp(ts)
+                .with_ssrc(self.video_ssrc)
+                .with_csrc(vec![])
+                .with_extension_profile(0)
+                .with_extensions(vec![])
+                .with_extensions_padding(0),
+            frozen.clone(),
+        );
 
         let write_res = timeout(Duration::from_millis(250), track.write_rtp(rtp_packet)).await;
         if let Err(raw_err) = match write_res {
@@ -4832,6 +4823,26 @@ mod tests {
     use boring::x509::X509;
     use rtc::interceptor::SenderReportBuilder;
 
+    fn test_rtp_packet(ssrc: u32, sequence_number: u16, timestamp: u32) -> RtpPacket {
+        RtpPacket::new(
+            RtpHeader::default()
+                .with_version(2)
+                .with_payload_type(96)
+                .with_sequence_number(sequence_number)
+                .with_timestamp(timestamp)
+                .with_ssrc(ssrc),
+            Bytes::from_static(&[0x90, 0x80, 0x80, 0x01]),
+        )
+    }
+
+    fn test_tagged_packet(now: Instant, packet: RtpPacket) -> TaggedPacket {
+        TaggedPacket::new(
+            now,
+            Default::default(),
+            rtc::interceptor::AttributedPacket::new(rtc::interceptor::Packet::Rtp(packet)),
+        )
+    }
+
     #[test]
     fn test_jittered_duration_bounds_and_zero() {
         let base = Duration::from_secs(10);
@@ -4919,31 +4930,12 @@ mod tests {
         );
         assert!(interceptor.poll_timeout().is_none());
 
-        let stream_info = StreamInfo {
-            ssrc: 0x11223344,
-            clock_rate: 90_000,
-            ..Default::default()
-        };
+        let stream_info = StreamInfo::default()
+            .with_ssrc(0x11223344)
+            .with_clock_rate(90_000);
         interceptor.bind_local_stream(&stream_info);
         let t0 = Instant::now();
-        let rtp_pkt = RtpPacket {
-            header: RtpHeader {
-                version: 2,
-                payload_type: 96,
-                sequence_number: 1,
-                timestamp: 1000,
-                ssrc: 0x11223344,
-                ..Default::default()
-            },
-            payload: Bytes::from_static(&[0x90, 0x80, 0x80, 0x01]),
-        };
-        let tagged = TaggedPacket {
-            now: t0,
-            transport: Default::default(),
-            message: rtc::interceptor::AttributedPacket::new(rtc::interceptor::Packet::Rtp(
-                rtp_pkt,
-            )),
-        };
+        let tagged = test_tagged_packet(t0, test_rtp_packet(0x11223344, 1, 1000));
         interceptor.handle_write(tagged).unwrap();
         let _ = interceptor.poll_write();
         let due = interceptor.poll_timeout().expect("timer must be armed");
@@ -5021,10 +5013,10 @@ mod tests {
             rearm_after_timeout: bool,
         }
 
-        impl SansioProtocol<TaggedPacket, TaggedPacket, ()> for MockReportInner {
+        impl SansioProtocol<TaggedPacket, TaggedPacket, TaggedInterceptorEvent> for MockReportInner {
             type Rout = TaggedPacket;
             type Wout = TaggedPacket;
-            type Eout = ();
+            type Eout = TaggedInterceptorEvent;
             type Error = RtcError;
             type Time = Instant;
 
@@ -5083,30 +5075,12 @@ mod tests {
             rearm_after_timeout: false,
         };
         let mut mock_jitter = JitteredRtcpReportInterceptor::new(inner, base, min_inner, 50);
-        let stream_info = StreamInfo {
-            ssrc: 0x55667788,
-            clock_rate: 90_000,
-            ..Default::default()
-        };
+        let stream_info = StreamInfo::default()
+            .with_ssrc(0x55667788)
+            .with_clock_rate(90_000);
         mock_jitter.bind_remote_stream(&stream_info);
         let t0 = Instant::now();
-        let pkt = TaggedPacket {
-            now: t0,
-            transport: Default::default(),
-            message: rtc::interceptor::AttributedPacket::new(rtc::interceptor::Packet::Rtp(
-                RtpPacket {
-                    header: RtpHeader {
-                        version: 2,
-                        payload_type: 96,
-                        sequence_number: 1,
-                        timestamp: 1000,
-                        ssrc: 0x55667788,
-                        ..Default::default()
-                    },
-                    payload: Bytes::from_static(&[0x90, 0x80, 0x80, 0x01]),
-                },
-            )),
-        };
+        let pkt = test_tagged_packet(t0, test_rtp_packet(0x55667788, 1, 1000));
         mock_jitter.handle_read(pkt).unwrap();
         let due = mock_jitter.poll_timeout().expect("timer must be armed");
         assert!(due >= t0 + Duration::from_millis(500));
@@ -5124,23 +5098,10 @@ mod tests {
             50,
         );
         rr.bind_remote_stream(&stream_info);
-        rr.handle_read(TaggedPacket {
-            now: t0,
-            transport: Default::default(),
-            message: rtc::interceptor::AttributedPacket::new(rtc::interceptor::Packet::Rtp(
-                RtpPacket {
-                    header: RtpHeader {
-                        version: 2,
-                        payload_type: 96,
-                        sequence_number: 2,
-                        timestamp: 2000,
-                        ssrc: 0x55667788,
-                        ..Default::default()
-                    },
-                    payload: Bytes::from_static(&[0x90, 0x80, 0x80, 0x01]),
-                },
-            )),
-        })
+        rr.handle_read(test_tagged_packet(
+            t0,
+            test_rtp_packet(0x55667788, 2, 2000),
+        ))
         .unwrap();
         let _ = rr.poll_read();
         let rr_due = rr.poll_timeout().expect("ReceiverReport timer must arm");

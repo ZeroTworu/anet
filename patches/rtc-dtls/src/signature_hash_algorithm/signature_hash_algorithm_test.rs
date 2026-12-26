@@ -16,7 +16,7 @@ fn test_code_points_round_trip() {
 fn test_select_signature_scheme() {
     use crypto::SignatureScheme::{RsaPkcs1Sha256, RsaPssRsaeSha256};
 
-    let pem = include_str!("../../../rtc-crypto/tests/data/rsa-2048.pkcs8.pem");
+    let pem = include_str!("../../tests/data/rsa-2048.pkcs8.pem");
     let der = pem::parse(pem).unwrap().into_contents();
     let provider = crypto::default_provider().unwrap();
     for scheme in [RsaPkcs1Sha256, RsaPssRsaeSha256] {

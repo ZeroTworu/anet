@@ -1002,7 +1002,7 @@ impl Client {
         match tr.transaction_type {
             TransactionType::ChannelBindRequest(relayed_addr, bind_addr, _) => {
                 if let Ok(mut relay) = self.relay(relayed_addr) {
-                    relay.rewind_binding(bind_addr);
+                    relay.rewind_binding(now, bind_addr);
                 }
             }
             // A zero lifetime is a `close()`: nothing is left to keep alive.
