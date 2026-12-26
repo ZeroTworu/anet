@@ -403,3 +403,25 @@ resume_allow_fresh_fallback = true
 
 3. **TLS-коннекторы `connect_h2_ws_tls_with_config` и `connect_ws_tls_with_config`:**
    * Разделяют через `TLS_CONNECTOR_CACHE` поддержку `[stealth].verify_mtc_certs = true` (`X509_V_FLAG_USE_MTC_DRAFT_PLANTS_07` / `mldsa` в `boring 5.7.2`) и `TLSEXT_TYPE_trust_anchors` (`0xca34`) из `[[browser_profiles]]`.
+
+---
+
+## Живой профиль Chrome 159.0.8154.112 (захват 26.12.2026)
+
+Обезличенный разбор реального захвата Chrome 159 (подробности, включая DTLS и TLS/HTTP/2 — в [`chrome159_live_capture.ru.md`](./chrome159_live_capture.ru.md)):
+
+1. **WebSocket поверх HTTPS (`wss://`) в захвате шёл через HTTP/1.1 Upgrade:**
+   * TLS ALPN: только `http/1.1`; JA4 `t13d1517h1_8daaf6152771_c4a234726a38`; TLS 1.3 + `TLS_AES_256_GCM_SHA384` (`0x1302`), `key_share = X25519MLKEM768`.
+   * Порядок заголовков Upgrade-запроса: `Host`, `Connection: Upgrade`, `Pragma: no-cache`, `Cache-Control: no-cache`, `User-Agent`, `Upgrade: websocket`, `Origin`, `Sec-WebSocket-Version: 13`, `Accept-Encoding: gzip, deflate, br, zstd`, `Accept-Language`, `Cookie`, `Sec-WebSocket-Key`, `Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits`.
+   * Ответ `101 Switching Protocols` содержит `Sec-WebSocket-Accept`; для XMPP-соединения также `Sec-WebSocket-Protocol: xmpp`, для обоих — `NEL` и `Report-To`; `Sec-WebSocket-Protocol` на служебном WS отсутствует.
+2. **Кадры WebSocket:**
+   * клиентские кадры маскированы (`text`, `pong`, `close`); серверные — без маски (`text`, `ping`);
+   * клиент **не отправляет Ping**; на серверные Ping (8-байтовый возрастающий payload) отвечает Pong с тем же payload практически сразу (~0,1 мс);
+   * закрытие обоих соединений инициирует клиент кадром Close со статусом `0x03e9` = `1001` («going away»);
+   * текстовые кадры — JSON-обвязка XMPP/ktalk; содержимое и токены в отчёте не приводятся.
+3. **HTTP/2 (для сравнения профиля WSS over H2 / RFC 8441):**
+   * клиентские `SETTINGS`: `1:65536, 2:0, 4:6291456, 6:262144` (без `3` и `5`); серверные: `3:128, 4:65536, 5:16777215`;
+   * порядок псевдозаголовков `:method, :authority, :scheme, :path` (`m,a,s,p`);
+   * кадров RFC 7540 `PRIORITY` (type 2) нет — только заголовок RFC 9218 `priority`, причём его значение у Chrome 159 вариативно (`u=1`, `u=1, i`, `i`, `u=0`, `u=0, i`, `u=2`, `u=4`, `u=4, i`), а не всегда `u=1, i`;
+   * клиентские `PING` с 8-байтовым счётчиком, `GOAWAY` сервера с `NO_ERROR`; фиксированного 20-секундного PING не наблюдается.
+4. **WebSocket-соединения в захвате** не использовали RFC 8441 (H2 Extended CONNECT), но клиент ANet по-прежнему обязан поддерживать оба пути (`h2` + `http/1.1` с фоллбэком), так как профиль зависит от возможностей конкретного edge/CDN.
