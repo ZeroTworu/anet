@@ -151,7 +151,7 @@ impl Flight for Flight5 {
                     }
                 };
 
-                if expected_verify_data != finished.verify_data {
+                if !::crypto::constant_time_eq(&expected_verify_data, &finished.verify_data) {
                     return Err((
                         Some(Alert {
                             alert_level: AlertLevel::Fatal,
@@ -255,10 +255,7 @@ impl Flight for Flight5 {
             elliptic_curve_type: EllipticCurveType::Unsupported,
             named_curve: NamedCurve::Unsupported,
             public_key: vec![],
-            algorithm: SignatureHashAlgorithm {
-                hash: HashAlgorithm::Unsupported,
-                signature: SignatureAlgorithm::Unsupported,
-            },
+            algorithm: SignatureSchemeId::Unknown(0),
             signature: vec![],
         };
 
@@ -397,7 +394,7 @@ impl Flight for Flight5 {
             plain_text.extend_from_slice(&merged);
 
             // Find compatible signature scheme
-            let signature_hash_algo = match select_signature_scheme(
+            let signature_scheme = match select_signature_scheme(
                 &cfg.local_signature_schemes,
                 &certificate.as_ref().unwrap().private_key,
             ) {
@@ -415,7 +412,7 @@ impl Flight for Flight5 {
 
             let cert_verify = match generate_certificate_verify(
                 &plain_text,
-                &signature_hash_algo,
+                signature_scheme,
                 &certificate.as_ref().unwrap().private_key,
             ) {
                 Ok(cert) => cert,
@@ -437,7 +434,7 @@ impl Flight for Flight5 {
                     0,
                     Content::Handshake(Handshake::new(HandshakeMessage::CertificateVerify(
                         HandshakeMessageCertificateVerify {
-                            algorithm: signature_hash_algo,
+                            algorithm: signature_scheme,
                             signature: state.local_certificates_verify.clone(),
                         },
                     ))),
@@ -684,15 +681,8 @@ fn initalize_cipher_suite(
     }
 
     if cfg.local_psk_callback.is_none() {
-        // Verify that the pair of hash algorithm and signiture is listed.
-        let mut valid_signature_scheme = false;
-        for ss in &cfg.local_signature_schemes {
-            if ss.hash == h.algorithm.hash && ss.signature == h.algorithm.signature {
-                valid_signature_scheme = true;
-                break;
-            }
-        }
-        if !valid_signature_scheme {
+        // Verify that the signature scheme is listed.
+        if !cfg.local_signature_schemes.contains(&h.algorithm) {
             return Err((
                 Some(Alert {
                     alert_level: AlertLevel::Fatal,
@@ -707,7 +697,7 @@ fn initalize_cipher_suite(
         if let Err(err) = verify_key_signature(
             cfg.provider().crypto(),
             &expected_msg,
-            &h.algorithm,
+            h.algorithm,
             &h.signature,
             &state.peer_certificates,
             cfg.insecure_verification,
@@ -723,31 +713,23 @@ fn initalize_cipher_suite(
 
         let mut chains = vec![];
         if !cfg.insecure_skip_verify {
-            let cert_verifier = cfg.server_cert_verifier.as_ref().ok_or_else(|| {
-                (
-                    Some(Alert {
-                        alert_level: AlertLevel::Fatal,
-                        alert_description: AlertDescription::BadCertificate,
-                    }),
-                    Some(Error::Crypto(
-                        "CA-chain verification has no configured verifier adapter".to_owned(),
-                    )),
-                )
-            })?;
-            chains =
-                match verify_server_cert(&state.peer_certificates, cert_verifier, &cfg.server_name)
-                {
-                    Ok(chains) => chains,
-                    Err(err) => {
-                        return Err((
-                            Some(Alert {
-                                alert_level: AlertLevel::Fatal,
-                                alert_description: AlertDescription::BadCertificate,
-                            }),
-                            Some(err),
-                        ));
-                    }
+            chains = match verify_server_cert(
+                &state.peer_certificates,
+                &cfg.roots_cas,
+                &cfg.server_name,
+                cfg.provider().crypto(),
+            ) {
+                Ok(chains) => chains,
+                Err(err) => {
+                    return Err((
+                        Some(Alert {
+                            alert_level: AlertLevel::Fatal,
+                            alert_description: AlertDescription::BadCertificate,
+                        }),
+                        Some(err),
+                    ));
                 }
+            }
         }
         if let Some(verify_peer_certificate) = &cfg.verify_peer_certificate
             && let Err(err) = verify_peer_certificate(&state.peer_certificates, &chains)

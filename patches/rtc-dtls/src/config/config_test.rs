@@ -38,10 +38,7 @@ impl crypto::SigningKey for MockSigner {
     }
 
     fn public_key(&self) -> crypto::PublicKey<'_> {
-        crypto::PublicKey {
-            encoding: crypto::PublicKeyEncoding::SubjectPublicKeyInfoDer,
-            bytes: &[],
-        }
+        crypto::PublicKey::new(crypto::PublicKeyEncoding::SubjectPublicKeyInfoDer, &[])
     }
 
     fn sign(
@@ -109,8 +106,8 @@ fn test_config_accepts_aws_lc_rs_provider() -> Result<()> {
 /// A built handshake config must permit retransmissions.
 ///
 /// `maximum_retransmit_number: 0` means the *first* firing of the retransmit timer takes the
-/// handshake straight to `HandshakeState::Errored`, which surfaces as the thoroughly misleading
-/// `ErrInvalidFsmTransition` — so a single reply slower than one `retransmit_interval` kills the
+/// handshake straight to `HandshakeState::Errored`, which surfaces as
+/// `ErrDeadlineExceeded` — so a single reply slower than one `retransmit_interval` kills the
 /// connection instead of being retried. `ConfigBuilder::build` shipped exactly that between P7
 /// (which replaced `..Default::default()` with an explicit field list) and the fix, and it only
 /// showed up as flaky DTLS failures on loaded CI machines.
@@ -207,6 +204,161 @@ fn test_config_build_custom_maximum_retransmit_number() -> Result<()> {
     Ok(())
 }
 
+mod dtls13 {
+    use super::super::*;
+    use crate::curve::named_curve::NamedCurve::*;
+    use crypto::SignatureScheme as KeyScheme;
+
+    fn config() -> ConfigBuilder {
+        let provider = crypto::default_provider().unwrap();
+        let certificate =
+            Certificate::generate_self_signed(vec!["localhost".to_owned()], provider.crypto());
+        ConfigBuilder::default()
+            .with_crypto_provider(provider)
+            .with_version_range(DtlsVersion::V1_3, DtlsVersion::V1_3)
+            .with_certificates(vec![certificate.unwrap()])
+            .with_insecure_skip_verify(true)
+    }
+
+    fn suites(config: &HandshakeConfig) -> Vec<CipherSuiteId> {
+        let suites = config.local_cipher_suites13.iter();
+        suites.map(|suite| suite.id).collect()
+    }
+
+    #[test]
+    fn the_default_is_dtls12_only() {
+        let config = config()
+            .with_version_range(DtlsVersion::V1_2, DtlsVersion::V1_2)
+            .build(false, None)
+            .unwrap();
+        assert!(config.local_cipher_suites13.is_empty());
+        assert!(!config.local_cipher_suites.is_empty());
+        assert_eq!(config.local_named_curves, [P256, X25519, P384]);
+        assert!(config.local_named_curves13.is_empty());
+        assert!(!config.local_signature_schemes.contains(&RSA_PSS_SCHEMES[0]));
+        assert_eq!(ConfigBuilder::default().max_version, DtlsVersion::V1_2);
+    }
+
+    #[test]
+    fn dtls13_has_defaults_of_its_own() {
+        for is_client in [true, false] {
+            let config = config().build(is_client, None).unwrap();
+            assert!(config.local_cipher_suites.is_empty());
+            assert_eq!(config.local_cipher_suites13, CipherSuite13::DEFAULT);
+            assert_eq!(
+                config.local_named_curves13,
+                [X25519, X25519MlKem768, P256, P384]
+            );
+            assert_eq!(config.cookie_exchange, CookieExchange::Always);
+            for scheme in RSA_PSS_SCHEMES {
+                assert!(config.local_signature_schemes.contains(&scheme));
+            }
+        }
+    }
+
+    #[test]
+    fn dtls12_does_not_have_the_hybrid_group() {
+        let build = |max, curves: Vec<NamedCurve>| {
+            let config = config().with_version_range(DtlsVersion::V1_2, max);
+            config.with_named_curves(curves).build(false, None)
+        };
+        let both = build(DtlsVersion::V1_3, vec![X25519MlKem768, P384]).unwrap();
+        assert_eq!(both.local_named_curves, [P384]);
+        assert_eq!(both.local_named_curves13, [X25519MlKem768, P384]);
+        let defaults = build(DtlsVersion::V1_3, vec![]).unwrap();
+        assert_eq!(defaults.local_named_curves, [X25519, P256, P384]);
+
+        // Without another group, that version is left out.
+        let hybrid = build(DtlsVersion::V1_3, vec![X25519MlKem768]).unwrap();
+        assert_eq!(hybrid.min_version, DtlsVersion::V1_3);
+        assert_eq!(hybrid.local_named_curves13, [X25519MlKem768]);
+        assert!(matches!(
+            build(DtlsVersion::V1_2, vec![X25519MlKem768]),
+            Err(Error::ErrNoAvailableCipherSuites)
+        ));
+    }
+
+    #[test]
+    fn a_list_of_suites_needs_one_of_dtls13() {
+        let dtls12 = CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Gcm_Sha256;
+        let dtls13 = CipherSuiteId::Tls_Aes_256_Gcm_Sha384;
+        let build = |ids| config().with_cipher_suites(ids).build(true, None);
+        assert_eq!(suites(&build(vec![dtls12, dtls13]).unwrap()), [dtls13]);
+        assert_eq!(
+            build(vec![dtls12]).err(),
+            Some(Error::ErrNoAvailableCipherSuites)
+        );
+    }
+
+    #[test]
+    fn what_does_not_work_is_an_error() {
+        let reversed = config().with_version_range(DtlsVersion::V1_3, DtlsVersion::V1_2);
+        assert!(reversed.build(true, None).is_err());
+        let psk = config().with_psk(Some(Arc::new(|_: &[u8]| Ok(vec![1]))));
+        assert!(psk.build(true, None).is_err());
+        // The only scheme is one for certificates.
+        let old = vec![SignatureSchemeId::Pkcs1WithSha256];
+        let server = config().with_signature_schemes(old).build(false, None);
+        assert_eq!(server.err(), Some(Error::ErrNoAvailableSignatureSchemes));
+        // The key does not fit the schemes.
+        let p384 = vec![SignatureSchemeId::EcdsaWithP384AndSha384];
+        let server = config().with_signature_schemes(p384).build(false, None);
+        assert_eq!(server.err(), Some(Error::ErrNoAvailableSignatureSchemes));
+    }
+
+    #[test]
+    fn a_range_keeps_the_versions_that_work() {
+        use DtlsVersion::{V1_2, V1_3};
+        let both = || config().with_version_range(V1_2, V1_3);
+        let range = |builder: ConfigBuilder, is_client| {
+            let config = builder.build(is_client, None).unwrap();
+            assert_eq!(
+                config.local_cipher_suites.is_empty(),
+                config.min_version == V1_3
+            );
+            assert_eq!(
+                config.local_cipher_suites13.is_empty(),
+                config.max_version == V1_2
+            );
+            (config.min_version, config.max_version)
+        };
+        let dtls12 = CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Gcm_Sha256;
+        let dtls13 = CipherSuiteId::Tls_Aes_256_Gcm_Sha384;
+        for is_client in [true, false] {
+            let suites = |ids| range(both().with_cipher_suites(ids), is_client);
+            assert_eq!(range(both(), is_client), (V1_2, V1_3));
+            assert_eq!(suites(vec![dtls12, dtls13]), (V1_2, V1_3));
+            assert_eq!(suites(vec![dtls12]), (V1_2, V1_2));
+            assert_eq!(suites(vec![dtls13]), (V1_3, V1_3));
+        }
+
+        let psk = both()
+            .with_certificates(vec![])
+            .with_cipher_suites(vec![CipherSuiteId::Tls_Psk_With_Aes_128_Gcm_Sha256])
+            .with_psk(Some(Arc::new(|_: &[u8]| Ok(vec![1]))))
+            .with_psk_identity_hint(Some(vec![1]));
+        assert_eq!(range(psk, true), (V1_2, V1_2));
+        // This suite needs an RSA key, which the server does not have.
+        let rsa = CipherSuiteId::Tls_Ecdhe_Rsa_With_Aes_128_Gcm_Sha256;
+        let server = both().with_cipher_suites(vec![rsa, dtls13]);
+        assert_eq!(range(server, false), (V1_3, V1_3));
+        let nothing = both().with_cipher_suites(vec![rsa]).build(false, None);
+        assert_eq!(nothing.err(), Some(Error::ErrNoAvailableCipherSuites));
+    }
+
+    #[test]
+    fn a_server_may_have_a_p384_key() {
+        let provider = crypto::default_provider().unwrap();
+        let certificate = Certificate::generate_self_signed_with_alg(
+            vec!["localhost".to_owned()],
+            KeyScheme::EcdsaP384Sha384,
+            provider.crypto(),
+        );
+        let server = config().with_certificates(vec![certificate.unwrap()]);
+        server.build(false, None).unwrap();
+    }
+}
+
 #[test]
 fn test_insecure_skip_verify_omits_default_localhost_sni() -> Result<()> {
     use crate::content::Content;
@@ -248,7 +400,7 @@ fn test_insecure_skip_verify_omits_default_localhost_sni() -> Result<()> {
     let pkts1 = Flight1 {}
         .generate(&mut state1, &cache, &no_sni_cfg)
         .expect("Flight1 generate must succeed");
-    assert_eq!(pkts1.len(), 1);
+    assert!(!pkts1.is_empty());
     match &pkts1[0].record.content {
         Content::Handshake(hs) => match &hs.handshake_message {
             HandshakeMessage::ClientHello(ch) => {
@@ -269,7 +421,7 @@ fn test_insecure_skip_verify_omits_default_localhost_sni() -> Result<()> {
     let pkts3 = Flight3 {}
         .generate(&mut state3, &cache, &no_sni_cfg)
         .expect("Flight3 generate must succeed");
-    assert_eq!(pkts3.len(), 1);
+    assert!(!pkts3.is_empty());
     match &pkts3[0].record.content {
         Content::Handshake(hs) => match &hs.handshake_message {
             HandshakeMessage::ClientHello(ch) => {

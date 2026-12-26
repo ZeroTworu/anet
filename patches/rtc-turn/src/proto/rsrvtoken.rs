@@ -17,7 +17,15 @@ use stun::message::*;
 ///
 /// [RFC 5766 Section 14.9](https://www.rfc-editor.org/rfc/rfc5766#section-14.9).
 #[derive(Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ReservationToken(pub Vec<u8>);
+
+impl ReservationToken {
+    /// Wraps the value.
+    pub const fn new(value: Vec<u8>) -> Self {
+        Self(value)
+    }
+}
 
 const RESERVATION_TOKEN_SIZE: usize = 8; // 8 bytes
 

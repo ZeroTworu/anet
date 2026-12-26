@@ -22,6 +22,8 @@ pub enum ContentType {
     Handshake = 22,
     /// `APPLICATION_DATA` (`23`).
     ApplicationData = 23,
+    /// `ACK` (`26`), of DTLS 1.3 only.
+    Ack = 26,
     #[default]
     /// A content type this crate does not recognise.
     Invalid,
@@ -34,6 +36,7 @@ impl From<u8> for ContentType {
             21 => ContentType::Alert,
             22 => ContentType::Handshake,
             23 => ContentType::ApplicationData,
+            26 => ContentType::Ack,
             _ => ContentType::Invalid,
         }
     }

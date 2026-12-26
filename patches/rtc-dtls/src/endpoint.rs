@@ -85,13 +85,7 @@ impl Endpoint {
             );
         }
         for conn in self.connections.values_mut() {
-            // If the new deadline overflows, keep the previous timer. The
-            // driver can then observe the error through handle_timeout.
-            if conn.current_retransmit_timer.is_some()
-                && let Ok(deadline) = conn.retransmit_deadline(now)
-            {
-                conn.current_retransmit_timer = Some(deadline);
-            }
+            conn.restart_retransmit_timer(now);
         }
     }
 
@@ -127,6 +121,18 @@ impl Endpoint {
         }
     }
 
+    /// Whether an error has ended the association with `remote`: a fatal alert of the peer, or a
+    /// handshake that cannot go on or was not answered. The peer's `close_notify` is not one; see
+    /// [`EndpointEvent::PeerClosed`].
+    ///
+    /// It stays until [`Self::stop`], and ignores what `remote` still sends.
+    #[must_use]
+    pub fn has_failed(&self, remote: SocketAddr) -> bool {
+        self.connections
+            .get(&remote)
+            .is_some_and(DTLSConn::has_failed)
+    }
+
     /// Initiate an Association
     pub fn connect(
         &mut self,
@@ -141,15 +147,10 @@ impl Endpoint {
 
         if let Vacant(e) = self.connections.entry(remote) {
             let mut conn = DTLSConn::new(client_config, true, initial_state);
-            conn.handshake(now)?;
+            conn.start(now)?;
 
-            let transport = TransportContext {
-                local_addr: self.local_addr,
-                peer_addr: remote,
-                ecn: None,
-                transport_protocol: self.transport_protocol,
-            };
-            let datagrams = std::iter::from_fn(|| conn.outgoing_raw_packet()).collect();
+            let transport = TransportContext::new(self.local_addr, remote, self.transport_protocol);
+            let datagrams = std::iter::from_fn(|| conn.outgoing_datagram()).collect();
             self.retransmission
                 .route(&mut self.transmits, now, transport, datagrams);
 
@@ -168,16 +169,11 @@ impl Endpoint {
         if let Some(conn) = self.connections.get_mut(&remote) {
             conn.close();
             while let Some(payload) = conn.outgoing_raw_packet() {
-                self.transmits.push_back(TransportMessage {
+                self.transmits.push_back(TransportMessage::new(
                     now,
-                    transport: TransportContext {
-                        local_addr: self.local_addr,
-                        peer_addr: remote,
-                        ecn: None,
-                        transport_protocol: self.transport_protocol,
-                    },
-                    message: payload,
-                });
+                    TransportContext::new(self.local_addr, remote, self.transport_protocol),
+                    payload,
+                ));
             }
         }
         self.connections.remove(&remote)
@@ -190,63 +186,15 @@ impl Endpoint {
         for (remote_addr, conn) in self.connections.iter_mut() {
             conn.close();
             while let Some(payload) = conn.outgoing_raw_packet() {
-                self.transmits.push_back(TransportMessage {
+                self.transmits.push_back(TransportMessage::new(
                     now,
-                    transport: TransportContext {
-                        local_addr: self.local_addr,
-                        peer_addr: *remote_addr,
-                        ecn: None,
-                        transport_protocol: self.transport_protocol,
-                    },
-                    message: payload,
-                });
+                    TransportContext::new(self.local_addr, *remote_addr, self.transport_protocol),
+                    payload,
+                ));
             }
         }
         self.connections.clear();
 
-        Ok(())
-    }
-
-    /// Feeds one datagram to `conn` and advances its handshake, recording a completed handshake
-    /// in `messages`. Draining application data and transmits is left to the caller, which does it
-    /// whether or not this fails.
-    fn read_into(
-        conn: &mut DTLSConn,
-        now: Instant,
-        data: &[u8],
-        messages: &mut Vec<EndpointEvent>,
-    ) -> Result<()> {
-        let is_handshake_completed_before = conn.is_handshake_completed();
-        conn.read(data)?;
-        if !conn.is_handshake_completed() {
-            conn.handshake(now)?;
-            // Drain any queued future-epoch packets (e.g. Finished that arrived
-            // before ChangeCipherSpec bumped remote_epoch). If draining sets
-            // handshake_rx, run handshake() again so the FSM can advance.
-            let is_handshake = conn.handle_incoming_queued_packets()?;
-            if is_handshake && !conn.is_handshake_completed() {
-                conn.handshake(now)?;
-            }
-        } else if conn.received_handshake_in_last_datagram {
-            // RFC 6347 4.2.4: this datagram carried an authenticated repeat of the peer's
-            // Finished, so our final flight may have been lost and has to be sent again.
-            // The gate is this datagram's accepted handshake record, not
-            // the sticky `handshake_rx` flag, so ordinary post-handshake application data can
-            // never provoke a spurious flight (certificate included, for a client). The
-            // association is complete, so the FSM above is skipped, and `send()` never arms
-            // `current_retransmit_timer` on the completed path, so `handle_timeout` cannot fire
-            // for it either. `handshake_timeout`'s Finished branch regenerates the flight — with
-            // fresh record sequence numbers, since a verbatim replay would be dropped by the
-            // peer's replay window (4.1.2.6) — during the recovery window.
-            // Clear `handshake_rx` first so
-            // that retransmission re-sends the buffered flight instead of re-parsing the whole
-            // transcript in `finish()`.
-            conn.handshake_rx = None;
-            conn.handshake_timeout(now)?;
-        }
-        if !is_handshake_completed_before && conn.is_handshake_completed() {
-            messages.push(EndpointEvent::HandshakeComplete)
-        }
         Ok(())
     }
 
@@ -271,25 +219,26 @@ impl Endpoint {
         // Handle packet on existing association, if any
         let mut messages = vec![];
         if let Some(conn) = self.connections.get_mut(&remote) {
-            let result = Self::read_into(conn, now, &data, &mut messages);
+            let was_completed = conn.is_handshake_completed();
+            let result = conn.read(now, &data);
+            if !was_completed && conn.is_handshake_completed() {
+                messages.push(EndpointEvent::HandshakeComplete);
+            }
             // Whatever the outcome, deliver the data that arrived and send what the connection
             // queued: an alert in reply to the peer's (its close_notify, or a fatal alert) has to
             // go out even though this read is ending in an error.
             while let Some(message) = conn.incoming_application_data() {
                 messages.push(EndpointEvent::ApplicationData(message));
             }
-            let transport = TransportContext {
-                local_addr: self.local_addr,
-                peer_addr: remote,
-                ecn,
-                transport_protocol: self.transport_protocol,
-            };
-            let datagrams = std::iter::from_fn(|| conn.outgoing_raw_packet()).collect();
+            let mut transport =
+                TransportContext::new(self.local_addr, remote, self.transport_protocol);
+            transport.ecn = ecn;
+            let datagrams = std::iter::from_fn(|| conn.outgoing_datagram()).collect();
             self.retransmission
                 .route(&mut self.transmits, now, transport, datagrams);
             // A peer's close_notify ends the connection gracefully: report it rather than the
             // error the connection returns for it.
-            if conn.closed_by_peer {
+            if conn.is_closed_by_peer() {
                 self.connections.remove(&remote);
                 messages.push(EndpointEvent::PeerClosed);
                 return Ok(messages);
@@ -307,18 +256,13 @@ impl Endpoint {
     /// Fails if there is no association with `remote`, or its handshake has not completed.
     pub fn write(&mut self, now: Instant, remote: SocketAddr, data: &[u8]) -> Result<()> {
         if let Some(conn) = self.connections.get_mut(&remote) {
-            conn.write(data)?;
+            conn.write(now, data)?;
             while let Some(payload) = conn.outgoing_raw_packet() {
-                self.transmits.push_back(TransportMessage {
+                self.transmits.push_back(TransportMessage::new(
                     now,
-                    transport: TransportContext {
-                        local_addr: self.local_addr,
-                        peer_addr: remote,
-                        ecn: None,
-                        transport_protocol: self.transport_protocol,
-                    },
-                    message: payload,
-                });
+                    TransportContext::new(self.local_addr, remote, self.transport_protocol),
+                    payload,
+                ));
             }
             Ok(())
         } else {
@@ -326,36 +270,51 @@ impl Endpoint {
         }
     }
 
-    /// Advances `remote`'s association to `now`, driving handshake retransmissions.
+    /// Changes the keys of both directions of `remote`'s association (RFC 9147 section 8). DTLS 1.3
+    /// does that by itself before they reach their limits.
+    ///
+    /// # Errors
+    ///
+    /// Fails if there is no association with `remote`, it uses DTLS 1.2, or its handshake has not
+    /// completed.
+    pub fn update_keys(&mut self, now: Instant, remote: SocketAddr) -> Result<()> {
+        let conn = self
+            .connections
+            .get_mut(&remote)
+            .ok_or(Error::InvalidRemoteAddress(remote))?;
+        let result = conn.update_keys(now);
+        while let Some(payload) = conn.outgoing_raw_packet() {
+            self.transmits.push_back(TransportMessage::new(
+                now,
+                TransportContext::new(self.local_addr, remote, self.transport_protocol),
+                payload,
+            ));
+        }
+        result
+    }
+
+    /// Advances `remote`'s association to `now`, driving handshake retransmissions. DTLS 1.3 also
+    /// needs it after the handshake, to acknowledge messages and to repeat its own.
     ///
     /// # Errors
     ///
     /// Fails if the handshake has exhausted its retransmissions.
     pub fn handle_timeout(&mut self, remote: SocketAddr, now: Instant) -> Result<()> {
         if let Some(conn) = self.connections.get_mut(&remote) {
-            if let Some(current_retransmit_timer) = &self
-                .retransmission
-                .timer_deadline(conn.current_retransmit_timer)
-                && now >= *current_retransmit_timer
-            {
-                if conn.current_retransmit_timer.take().is_some() && !conn.is_handshake_completed()
-                {
-                    conn.handshake_timeout(now)?;
-                }
-                while let Some(payload) = conn.outgoing_raw_packet() {
-                    self.transmits.push_back(TransportMessage {
-                        now,
-                        transport: TransportContext {
-                            local_addr: self.local_addr,
-                            peer_addr: remote,
-                            ecn: None,
-                            transport_protocol: self.transport_protocol,
-                        },
-                        message: payload,
-                    });
-                }
+            let deadline = self.retransmission.timer_deadline(conn.poll_timeout());
+            if deadline.is_none_or(|deadline| now < deadline) {
+                return Ok(());
             }
-            Ok(())
+            let result = conn.handle_timeout(now);
+            // A connection that fails may still have an alert to send.
+            while let Some(payload) = conn.outgoing_raw_packet() {
+                self.transmits.push_back(TransportMessage::new(
+                    now,
+                    TransportContext::new(self.local_addr, remote, self.transport_protocol),
+                    payload,
+                ));
+            }
+            result
         } else {
             Err(Error::InvalidRemoteAddress(remote))
         }
@@ -364,8 +323,7 @@ impl Endpoint {
     /// When `remote`'s association next needs [`Self::handle_timeout`].
     pub fn poll_timeout(&self, remote: &SocketAddr) -> Option<Instant> {
         if let Some(conn) = self.connections.get(remote) {
-            self.retransmission
-                .timer_deadline(conn.current_retransmit_timer)
+            self.retransmission.timer_deadline(conn.poll_timeout())
         } else {
             None
         }
@@ -375,6 +333,7 @@ impl Endpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::alert::{AlertDescription, AlertLevel};
     use crate::cipher_suite::CipherSuiteId;
     use crate::config::ConfigBuilder;
     use crate::conn::DEFAULT_MAXIMUM_RETRANSMIT_NUMBER;
@@ -961,6 +920,168 @@ mod tests {
         }
     }
 
+    /// The client ends the handshake if the server's Finished is not the one it expects.
+    #[cfg(feature = "crypto-ring")]
+    #[test]
+    fn a_wrong_server_finished_ends_the_handshake() -> Result<()> {
+        let provider: Arc<dyn RTCCryptoProvider> = Arc::new(crypto::providers::RingProvider::new());
+        let suites = [CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Gcm_Sha256];
+        let mut client = Endpoint::new(client_addr(), TransportProtocol::UDP, None);
+        let mut server = Endpoint::new(
+            server_addr(),
+            TransportProtocol::UDP,
+            Some(config(provider.clone(), false, &suites)?),
+        );
+        let client_config = config(provider, true, &suites)?;
+        client.connect(Instant::now(), server_addr(), client_config, None)?;
+
+        let mut server_complete = false;
+        for _ in 0..32 {
+            for event in transfer(&mut client, &mut server, client_addr())? {
+                server_complete |= matches!(event, EndpointEvent::HandshakeComplete);
+            }
+            if server_complete {
+                break;
+            }
+            transfer(&mut server, &mut client, server_addr())?;
+        }
+        assert!(server_complete, "the server side never completed");
+
+        // The record keys exist already, so the server's Finished still decrypts.
+        client
+            .connections
+            .get_mut(&server_addr())
+            .expect("the client is connecting")
+            .v12_mut()
+            .state
+            .master_secret[0] ^= 1;
+        assert!(matches!(
+            transfer(&mut server, &mut client, server_addr()),
+            Err(Error::ErrVerifyDataMismatch)
+        ));
+        Ok(())
+    }
+
+    /// A client and a server with a complete DTLS 1.2 handshake.
+    #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
+    fn connected_pair() -> Result<(Endpoint, Endpoint)> {
+        let provider =
+            crypto::default_provider().map_err(|error| Error::Crypto(error.to_string()))?;
+        let suites = [CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Gcm_Sha256];
+        let client_config = config(provider.clone(), true, &suites)?;
+        let server_config = config(provider, false, &suites)?;
+        let mut client = Endpoint::new(client_addr(), TransportProtocol::UDP, None);
+        let mut server = Endpoint::new(server_addr(), TransportProtocol::UDP, Some(server_config));
+        client.connect(Instant::now(), server_addr(), client_config, None)?;
+        for _ in 0..4 {
+            transfer(&mut client, &mut server, client_addr())?;
+            transfer(&mut server, &mut client, server_addr())?;
+        }
+        assert!(client.connections[&server_addr()].is_handshake_completed());
+        assert!(server.connections[&client_addr()].is_handshake_completed());
+        Ok((client, server))
+    }
+
+    /// RFC 5246 section 7.2.2: a fatal alert ends the connection at once. It has no reply.
+    #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
+    #[test]
+    fn a_fatal_alert_ends_the_association() -> Result<()> {
+        let (mut client, mut server) = connected_pair()?;
+        let conn = server.connections.get_mut(&client_addr()).expect("server");
+        conn.v12_mut()
+            .notify(AlertLevel::Fatal, AlertDescription::InternalError);
+        // The next write sends it as well.
+        server.write(Instant::now(), client_addr(), b"after")?;
+        assert!(!client.has_failed(server_addr()));
+        assert!(matches!(
+            transfer(&mut server, &mut client, server_addr()),
+            Err(Error::ErrAlertFatalOrClose)
+        ));
+        assert!(client.has_failed(server_addr()));
+        assert!(client.poll_transmit().is_none(), "an alert has no reply");
+        assert_eq!(client.poll_timeout(&server_addr()), None);
+        assert!(matches!(
+            client.write(Instant::now(), server_addr(), b"data"),
+            Err(Error::ErrConnClosed)
+        ));
+        // What still arrives is ignored.
+        server.write(Instant::now(), client_addr(), b"later")?;
+        assert!(transfer(&mut server, &mut client, server_addr())?.is_empty());
+        // Neither is there a close_notify after an error.
+        client.close(Instant::now())?;
+        assert!(client.poll_transmit().is_none());
+        Ok(())
+    }
+
+    /// RFC 5246 section 7.2.2: the connection can go on after a warning.
+    #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
+    #[test]
+    fn a_warning_alert_is_ignored() -> Result<()> {
+        let (mut client, mut server) = connected_pair()?;
+        let conn = server.connections.get_mut(&client_addr()).expect("server");
+        conn.v12_mut()
+            .notify(AlertLevel::Warning, AlertDescription::UserCanceled);
+        server.write(Instant::now(), client_addr(), b"after")?;
+        let events = transfer(&mut server, &mut client, server_addr())?;
+        assert!(
+            matches!(&events[..], [EndpointEvent::ApplicationData(data)] if data[..] == *b"after")
+        );
+        assert!(!client.has_failed(server_addr()));
+        assert!(client.poll_transmit().is_none(), "an alert has no reply");
+        Ok(())
+    }
+
+    /// A datagram that is not made of records does not end the handshake, as anyone can send it.
+    #[test]
+    fn a_malformed_datagram_does_not_end_the_handshake() -> Result<()> {
+        let provider =
+            crypto::default_provider().map_err(|error| Error::Crypto(error.to_string()))?;
+        let config = ConfigBuilder::default()
+            .with_crypto_provider(provider)
+            .with_insecure_skip_verify(true)
+            .build(true, None)?;
+        let mut client = Endpoint::new(client_addr(), TransportProtocol::UDP, None);
+        client.connect(Instant::now(), server_addr(), Arc::new(config), None)?;
+        let garbage = BytesMut::from(&[22u8; 5][..]);
+        let result = client.read(Instant::now(), server_addr(), None, garbage);
+        assert!(result.is_err());
+        assert!(!client.has_failed(server_addr()));
+        assert!(client.poll_timeout(&server_addr()).is_some());
+        Ok(())
+    }
+
+    /// A handshake that ends by a timeout can have an alert for the peer, which has to go out even
+    /// though the timeout is reported as an error.
+    #[test]
+    fn a_timeout_that_fails_still_sends_what_is_queued() -> Result<()> {
+        let provider =
+            crypto::default_provider().map_err(|error| Error::Crypto(error.to_string()))?;
+        let config = ConfigBuilder::default()
+            .with_crypto_provider(provider)
+            .with_insecure_skip_verify(true)
+            .with_maximum_retransmit_number(0)
+            .build(true, None)?;
+        let mut client = Endpoint::new(client_addr(), TransportProtocol::UDP, None);
+        client.connect(Instant::now(), server_addr(), Arc::new(config), None)?;
+        while client.poll_transmit().is_some() {}
+        client
+            .connections
+            .get_mut(&server_addr())
+            .expect("the client is connecting")
+            .v12_mut()
+            .notify(AlertLevel::Fatal, AlertDescription::HandshakeFailure);
+
+        let deadline = client
+            .poll_timeout(&server_addr())
+            .expect("the ClientHello is waiting for an answer");
+        assert!(client.handle_timeout(server_addr(), deadline).is_err());
+        assert!(client.has_failed(server_addr()));
+        let alert = client.poll_transmit().expect("the alert is sent");
+        assert_eq!(alert.message[0], 21);
+        assert_eq!(client.poll_timeout(&server_addr()), None);
+        Ok(())
+    }
+
     /// RFC 6347 4.2.4: the sender of the last flight has to retransmit it when the peer repeats its
     /// own final flight, because it cannot know its flight arrived. Here the server's last flight
     /// (ChangeCipherSpec + Finished) is lost in transit, the client retransmits Flight 5 on its own
@@ -1067,7 +1188,7 @@ mod tests {
             .connections
             .get_mut(&peer)
             .expect("the peer is connected");
-        conn.handshake_timeout(Instant::now())?;
+        conn.v12_mut().handshake_timeout(Instant::now())?;
         let mut datagrams = vec![];
         while let Some(datagram) = conn.outgoing_raw_packet() {
             datagrams.push(datagram);
@@ -1153,7 +1274,9 @@ mod tests {
         }
         assert_eq!(answered, 0, "plaintext records must not provoke a flight");
         assert_eq!(
-            client.connections[&server_addr()].current_retransmit_count,
+            client.connections[&server_addr()]
+                .v12()
+                .current_retransmit_count,
             0
         );
         assert!(
@@ -1169,6 +1292,7 @@ mod tests {
         use std::time::Duration;
         let (mut client, mut server) = completed_client_and_server()?;
         let start = server.connections[&client_addr()]
+            .v12()
             .handshake_completed_at
             .unwrap();
         let repeats = DEFAULT_MAXIMUM_RETRANSMIT_NUMBER + 2;
@@ -1176,6 +1300,7 @@ mod tests {
             .connections
             .get_mut(&server_addr())
             .unwrap()
+            .v12_mut()
             .maximum_retransmit_number = repeats;
         for seconds in (1..=DEFAULT_MAXIMUM_RETRANSMIT_NUMBER as u64).chain([240, 241]) {
             let now = start + Duration::from_secs(seconds);
@@ -1224,6 +1349,7 @@ mod tests {
             optional: false,
         }];
         let before = client.connections[&server_addr()]
+            .v12()
             .cache
             .pull_and_merge(&rules);
         assert!(
@@ -1246,6 +1372,7 @@ mod tests {
         }
         assert_eq!(
             client.connections[&server_addr()]
+                .v12()
                 .cache
                 .pull_and_merge(&rules),
             before
@@ -1268,6 +1395,7 @@ mod tests {
             .connections
             .get_mut(&server_addr())
             .expect("the client holds the association")
+            .v12_mut()
             .handshake_rx = Some(());
 
         server.write(
@@ -1489,7 +1617,7 @@ mod tests {
     fn p384_server(provider: Arc<dyn RTCCryptoProvider>) -> Result<Endpoint> {
         let certificate = Certificate::generate_self_signed_with_alg(
             vec!["localhost".to_owned()],
-            &rcgen::PKCS_ECDSA_P384_SHA384,
+            crypto::SignatureScheme::EcdsaP384Sha384,
             provider.crypto(),
         )?;
         let server_config = ConfigBuilder::default()

@@ -14,6 +14,7 @@ use shared::error::Result;
 ///
 /// [RFC 5246 §10]: https://tools.ietf.org/html/rfc5246#section-10
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub struct ApplicationData {
     /// The application payload.
     pub data: BytesMut,

@@ -1,141 +1,66 @@
 use super::*;
 
 #[test]
-fn test_parse_signature_schemes() -> Result<()> {
-    let tests = vec![
-        (
-            "Translate",
-            vec![
-                SignatureScheme::EcdsaWithP256AndSha256 as u16,
-                SignatureScheme::EcdsaWithP384AndSha384 as u16,
-                SignatureScheme::EcdsaWithP521AndSha512 as u16,
-                SignatureScheme::Pkcs1WithSha256 as u16,
-                SignatureScheme::Pkcs1WithSha384 as u16,
-                SignatureScheme::Pkcs1WithSha512 as u16,
-            ],
-            vec![
-                SignatureHashAlgorithm {
-                    hash: HashAlgorithm::Sha256,
-                    signature: SignatureAlgorithm::Ecdsa,
-                },
-                SignatureHashAlgorithm {
-                    hash: HashAlgorithm::Sha384,
-                    signature: SignatureAlgorithm::Ecdsa,
-                },
-                SignatureHashAlgorithm {
-                    hash: HashAlgorithm::Sha512,
-                    signature: SignatureAlgorithm::Ecdsa,
-                },
-                SignatureHashAlgorithm {
-                    hash: HashAlgorithm::Sha256,
-                    signature: SignatureAlgorithm::Rsa,
-                },
-                SignatureHashAlgorithm {
-                    hash: HashAlgorithm::Sha384,
-                    signature: SignatureAlgorithm::Rsa,
-                },
-                SignatureHashAlgorithm {
-                    hash: HashAlgorithm::Sha512,
-                    signature: SignatureAlgorithm::Rsa,
-                },
-            ],
-            false,
-            None,
-        ),
-        (
-            "InvalidSignatureAlgorithm",
-            vec![
-                SignatureScheme::EcdsaWithP256AndSha256 as u16, // Valid
-                0x04FF, // Invalid: unknown signature with SHA-256
-            ],
-            vec![],
-            false,
-            Some(Error::ErrInvalidSignatureAlgorithm),
-        ),
-        (
-            "InvalidHashAlgorithm",
-            vec![
-                SignatureScheme::EcdsaWithP256AndSha256 as u16, // Valid
-                0x0003,                                         // Invalid: ECDSA with MD2
-            ],
-            vec![],
-            false,
-            Some(Error::ErrInvalidHashAlgorithm),
-        ),
-        (
-            "InsecureHashAlgorithmDenied",
-            vec![
-                SignatureScheme::EcdsaWithP256AndSha256 as u16, // Valid
-                SignatureScheme::EcdsaWithSha1 as u16,          // Insecure
-            ],
-            vec![SignatureHashAlgorithm {
-                hash: HashAlgorithm::Sha256,
-                signature: SignatureAlgorithm::Ecdsa,
-            }],
-            false,
-            None,
-        ),
-        (
-            "InsecureHashAlgorithmAllowed",
-            vec![
-                SignatureScheme::EcdsaWithP256AndSha256 as u16, // Valid
-                SignatureScheme::EcdsaWithSha1 as u16,          // Insecure
-            ],
-            vec![
-                SignatureHashAlgorithm {
-                    hash: HashAlgorithm::Sha256,
-                    signature: SignatureAlgorithm::Ecdsa,
-                },
-                SignatureHashAlgorithm {
-                    hash: HashAlgorithm::Sha1,
-                    signature: SignatureAlgorithm::Ecdsa,
-                },
-            ],
-            true,
-            None,
-        ),
-        (
-            "OnlyInsecureHashAlgorithm",
-            vec![
-                SignatureScheme::EcdsaWithSha1 as u16, // Insecure
-            ],
-            vec![],
-            false,
-            Some(Error::ErrNoAvailableSignatureSchemes),
-        ),
-        (
-            "Translate",
-            vec![SignatureScheme::Ed25519 as u16],
-            vec![SignatureHashAlgorithm {
-                hash: HashAlgorithm::Ed25519,
-                signature: SignatureAlgorithm::Ed25519,
-            }],
-            false,
-            None,
-        ),
-    ];
-
-    for (name, inputs, expected, insecure_hashes, want_err) in tests {
-        let output = parse_signature_schemes(&inputs, insecure_hashes);
-        if let Some(err) = want_err {
-            if let Err(output_err) = output {
-                assert_eq!(
-                    err.to_string(),
-                    output_err.to_string(),
-                    "Expected error: {err:?}, got: {output_err:?}"
-                );
-            } else {
-                panic!("expect err, but got non-err for {name}");
-            }
-        } else if let Ok(output_val) = output {
-            assert_eq!(
-                expected, output_val,
-                "Expected signatureHashAlgorithm:\n{expected:?}\ngot:\n{output_val:?}",
-            );
-        } else {
-            panic!("expect non-err, but got err for {name}");
-        }
+fn test_code_points_round_trip() {
+    let mut known = 0;
+    for code_point in 0..=u16::MAX {
+        let scheme = SignatureSchemeId::from(code_point);
+        assert_eq!(u16::from(scheme), code_point);
+        known += usize::from(!matches!(scheme, SignatureSchemeId::Unknown(_)));
     }
+    assert_eq!(known, 12);
+}
 
-    Ok(())
+/// A key signs with the scheme of its kind that comes first, and an RSA key also with PSS.
+#[test]
+fn test_select_signature_scheme() {
+    use crypto::SignatureScheme::{RsaPkcs1Sha256, RsaPssRsaeSha256};
+
+    let pem = include_str!("../../../rtc-crypto/tests/data/rsa-2048.pkcs8.pem");
+    let der = pem::parse(pem).unwrap().into_contents();
+    let provider = crypto::default_provider().unwrap();
+    for scheme in [RsaPkcs1Sha256, RsaPssRsaeSha256] {
+        let key = provider.crypto().import_signing_key(scheme, &der).unwrap();
+        let key = CryptoPrivateKey::from_signing_key(key);
+        for expected in [
+            SignatureSchemeId::PssWithSha256,
+            SignatureSchemeId::Pkcs1WithSha256,
+        ] {
+            let offered = [SignatureSchemeId::EcdsaWithP256AndSha256, expected];
+            assert_eq!(select_signature_scheme(&offered, &key).unwrap(), expected);
+        }
+        let defaults = default_signature_schemes();
+        assert_eq!(
+            select_signature_scheme(&defaults, &key).unwrap(),
+            SignatureSchemeId::Pkcs1WithSha256
+        );
+    }
+}
+
+#[test]
+fn test_parse_signature_schemes() {
+    use SignatureSchemeId::{EcdsaWithP256AndSha256, EcdsaWithSha1, Pkcs1WithSha1, PssWithSha256};
+
+    let parse = |schemes: &[SignatureSchemeId], insecure_hashes| {
+        parse_signature_schemes(schemes, insecure_hashes).map_err(|error| error.to_string())
+    };
+    assert_eq!(parse(&[], false), Ok(default_signature_schemes()));
+    let secure = [EcdsaWithP256AndSha256, PssWithSha256];
+    assert_eq!(parse(&secure, false), Ok(secure.to_vec()));
+
+    let mixed = [EcdsaWithP256AndSha256, EcdsaWithSha1, Pkcs1WithSha1];
+    assert_eq!(parse(&mixed, false), Ok(vec![EcdsaWithP256AndSha256]));
+    assert_eq!(parse(&mixed, true), Ok(mixed.to_vec()));
+
+    assert_eq!(
+        parse(&[EcdsaWithSha1], false),
+        Err(Error::ErrNoAvailableSignatureSchemes.to_string())
+    );
+    // An unknown signature algorithm with SHA-256, and ECDSA with MD2.
+    for unknown in [0x04ff, 0x0003] {
+        assert_eq!(
+            parse(&[EcdsaWithP256AndSha256, unknown.into()], false),
+            Err(Error::ErrInvalidSignatureAlgorithm.to_string())
+        );
+    }
 }

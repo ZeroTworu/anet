@@ -33,18 +33,26 @@ fn hosts_that_are_not_names_are_rejected() {
 
 #[test]
 fn trust_debug_names_only_the_variant() {
-    let trust = TurnTlsTrust::Roots(Arc::new(rustls::RootCertStore::empty()));
+    let trust = TurnTlsTrust::Roots(vec![]);
     assert_eq!(format!("{trust:?}"), "Roots");
 }
 
 #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
 #[test]
-fn an_empty_root_store_is_refused() {
-    let trust = TurnTlsTrust::Roots(Arc::new(rustls::RootCertStore::empty()));
+fn a_list_without_trust_anchors_is_refused() {
     assert!(matches!(
-        TurnTlsConfig::new(trust),
+        TurnTlsConfig::new(TurnTlsTrust::Roots(vec![])),
         Err(TurnTlsConfigError::NoTrustAnchors)
     ));
+}
+
+#[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
+#[test]
+fn a_trust_anchor_that_cannot_be_parsed_is_refused() {
+    let anchor = CertificateDer::from(vec![0x30, 0x03, 0x02, 0x01, 0x00]);
+    let error = TurnTlsConfig::new(TurnTlsTrust::Roots(vec![anchor])).unwrap_err();
+    assert!(matches!(error, TurnTlsConfigError::InvalidTrustAnchor(_)));
+    assert!(std::error::Error::source(&error).is_some());
 }
 
 #[test]
@@ -228,10 +236,7 @@ mod with_test_server {
             Err(TurnTlsConfigError::Rustls(_))
         ));
         assert!(matches!(
-            TurnTlsConfig::with_crypto_provider(
-                TurnTlsTrust::Roots(Arc::new(rustls::RootCertStore::empty())),
-                built_in_provider(),
-            ),
+            TurnTlsConfig::with_crypto_provider(TurnTlsTrust::Roots(vec![]), built_in_provider(),),
             Err(TurnTlsConfigError::NoTrustAnchors)
         ));
     }
@@ -328,16 +333,86 @@ mod with_test_server {
         assert!(handshake(&ca.config(), "192.0.2.8", &mut ca.server(&["192.0.2.7"])).is_err());
     }
 
+    /// Cargo adds up the features of all dependents, so a dependency that turns on
+    /// `crypto-aws-lc-rs` must not change the backend. `crypto::default_provider` has the same
+    /// order.
+    #[cfg(feature = "crypto-ring")]
+    #[test]
+    fn ring_is_the_backend_whenever_its_feature_is_on() {
+        let config = TestCa::generate().config();
+        let provider = config.client_config.crypto_provider();
+        assert_eq!(format!("{:?}", provider.secure_random), "Ring");
+    }
+
+    /// The key exchange group of a connection, and whether it took a second round trip.
+    fn key_exchange(stream: &TurnTlsStream) -> (rustls::NamedGroup, rustls::HandshakeKind) {
+        let connection = &stream.connection;
+        (
+            connection.negotiated_key_exchange_group().unwrap().name(),
+            connection.handshake_kind().unwrap(),
+        )
+    }
+
+    /// The server here also has the built-in provider, so this covers its side of our group too.
+    #[test]
+    fn the_key_exchange_is_post_quantum() {
+        let ca = TestCa::generate();
+        let mut server = ca.server(&["turn.example.com"]);
+        let stream = handshake(&ca.config(), "turn.example.com", &mut server).unwrap();
+        assert_eq!(
+            key_exchange(&stream),
+            (
+                rustls::NamedGroup::X25519MLKEM768,
+                rustls::HandshakeKind::Full
+            )
+        );
+    }
+
+    /// The implementation of `aws-lc-rs` is not ours, so this checks that both compute the same.
+    #[cfg(all(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
+    #[test]
+    fn the_post_quantum_key_exchange_works_with_another_implementation() {
+        let ca = TestCa::generate();
+        let mut server = ca.server_with_crypto_provider(
+            &["turn.example.com"],
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        );
+        let mut stream = handshake(&ca.config(), "turn.example.com", &mut server).unwrap();
+        assert_eq!(
+            key_exchange(&stream),
+            (
+                rustls::NamedGroup::X25519MLKEM768,
+                rustls::HandshakeKind::Full
+            )
+        );
+        server.send(b"hello");
+        assert_eq!(stream.decrypt(&server.take_outgoing()).unwrap(), b"hello");
+    }
+
+    /// The client sends a classical key share too, so such a server needs no second round trip.
+    #[test]
+    fn a_server_without_the_post_quantum_group_gets_a_classical_one() {
+        let ca = TestCa::generate();
+        let mut provider = (*built_in_provider()).clone();
+        provider
+            .kx_groups
+            .retain(|group| !group.name().post_quantum_secure());
+        let mut server = ca.server_with_crypto_provider(&["turn.example.com"], Arc::new(provider));
+        let stream = handshake(&ca.config(), "turn.example.com", &mut server).unwrap();
+        let (group, kind) = key_exchange(&stream);
+        assert!(!group.post_quantum_secure(), "{group:?}");
+        assert_eq!(kind, rustls::HandshakeKind::Full);
+    }
+
     #[test]
     fn a_verifier_can_replace_the_root_store() {
         let ca = TestCa::generate();
-        let TurnTlsTrust::Roots(roots) = ca.trust() else {
-            panic!("the test CA trusts by root store");
-        };
-        let verifier =
-            rustls::client::WebPkiServerVerifier::builder_with_provider(roots, built_in_provider())
-                .build()
-                .unwrap();
+        let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            ca.roots(),
+            built_in_provider(),
+        )
+        .build()
+        .unwrap();
         let config = TurnTlsConfig::new(TurnTlsTrust::Verifier(verifier)).unwrap();
         let mut server = ca.server(&["turn.example.com"]);
         assert!(handshake(&config, "turn.example.com", &mut server).is_ok());
@@ -831,12 +906,11 @@ mod allocate_through_tls {
     /// The transport the front presents to the server, which accepts only UDP control: each TURN
     /// message reassembled from the TLS stream is handed over as a UDP datagram.
     fn transport_presented_to_server() -> TransportContext {
-        TransportContext {
-            local_addr: SERVER_ADDR.parse().unwrap(),
-            peer_addr: CLIENT_ADDR.parse().unwrap(),
-            transport_protocol: TransportProtocol::UDP,
-            ecn: None,
-        }
+        TransportContext::new(
+            SERVER_ADDR.parse().unwrap(),
+            CLIENT_ADDR.parse().unwrap(),
+            TransportProtocol::UDP,
+        )
     }
 
     /// A TCP TURN client completes an Allocate with every byte carried through the TLS session,
@@ -861,7 +935,7 @@ mod allocate_through_tls {
         };
         let mut client = Client::new(
             ClientConfig {
-                turn_serv_addr: SERVER_ADDR.to_owned(),
+                turn_serv_addr: Some(SERVER_ADDR.parse().unwrap()),
                 local_addr: CLIENT_ADDR.parse().unwrap(),
                 transport_protocol: TransportProtocol::TCP,
                 username: "alice".to_owned(),
@@ -902,16 +976,15 @@ mod allocate_through_tls {
             client_decoder.extend_from_slice(&stream.decrypt(&server.tls.take_outgoing()).unwrap());
             while let Some(frame) = client_decoder.next_message().unwrap() {
                 client
-                    .handle_read(TransportMessage {
+                    .handle_read(TransportMessage::new(
                         now,
-                        transport: TransportContext {
-                            local_addr: CLIENT_ADDR.parse().unwrap(),
-                            peer_addr: SERVER_ADDR.parse().unwrap(),
-                            transport_protocol: TransportProtocol::TCP,
-                            ecn: None,
-                        },
-                        message: BytesMut::from(&frame[..]),
-                    })
+                        TransportContext::new(
+                            CLIENT_ADDR.parse().unwrap(),
+                            SERVER_ADDR.parse().unwrap(),
+                            TransportProtocol::TCP,
+                        ),
+                        BytesMut::from(&frame[..]),
+                    ))
                     .unwrap();
             }
             while let Some(event) = client.poll_event() {

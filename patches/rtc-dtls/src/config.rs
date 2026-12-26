@@ -7,7 +7,7 @@
 //!
 //! WebRTC authenticates peers by comparing the certificate fingerprint against the one
 //! signalled in SDP, not against a CA chain — so certificates here are normally self-signed
-//! (see [`gen_self_signed_root_cert`](crate::config::gen_self_signed_root_cert)) and the check is implemented by supplying a
+//! (see [`Certificate::generate_self_signed`](crate::crypto::Certificate::generate_self_signed)) and the check is implemented by supplying a
 //! [`VerifyPeerCertificateFn`](crate::config::VerifyPeerCertificateFn).
 //!
 //! [`HandshakeConfig`](crate::config::HandshakeConfig) is the resolved form the handshake
@@ -23,10 +23,11 @@ use crate::conn::{
 use crate::crypto::*;
 use crate::curve::named_curve::NamedCurve;
 use crate::extension::extension_use_srtp::SrtpProtectionProfile;
+use crate::record13::cipher_suite::CipherSuite13;
 use crate::signature_hash_algorithm::{
-    SignatureHashAlgorithm, SignatureScheme, parse_signature_schemes,
+    RSA_PSS_SCHEMES, SignatureSchemeId, parse_signature_schemes,
 };
-use crypto::RTCCryptoProvider;
+use crypto::{RTCCrypto, RTCCryptoProvider};
 use log::warn;
 use shared::error::*;
 use std::collections::HashMap;
@@ -35,79 +36,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rustls::client::danger::ServerCertVerifier;
 use rustls::pki_types::CertificateDer;
-use rustls::server::danger::ClientCertVerifier;
-
-/// Explicit rustls/webpki backend used only for CA-chain and hostname verification.
-///
-/// This policy adapter is separate from [`RTCCryptoProvider`]. Applications authenticating with
-/// SDP fingerprints do not need it, while applications enabling WebPKI validation can select its
-/// backend without changing their primitive RTC provider.
-#[derive(Clone)]
-pub struct RustlsVerifierAdapter {
-    provider: Arc<rustls::crypto::CryptoProvider>,
-}
-
-impl RustlsVerifierAdapter {
-    /// Wraps a rustls crypto provider for WebPKI verification.
-    #[must_use]
-    pub fn new(provider: Arc<rustls::crypto::CryptoProvider>) -> Self {
-        Self { provider }
-    }
-
-    /// Uses rustls's ring verification backend.
-    #[cfg(feature = "crypto-ring")]
-    #[must_use]
-    pub fn ring() -> Self {
-        // rustls 0.23.48 deprecates ring's provider for its lack of post-quantum key exchange. This
-        // adapter uses only its signature verification algorithms, to check certificate chains; DTLS's
-        // key exchange isn't rustls's. rustls falls back to it the same way.
-        #[allow(deprecated)]
-        let provider = rustls::crypto::ring::default_provider();
-        Self::new(Arc::new(provider))
-    }
-
-    /// Uses rustls's AWS-LC-RS verification backend.
-    #[cfg(feature = "crypto-aws-lc-rs")]
-    #[must_use]
-    pub fn aws_lc_rs() -> Self {
-        Self::new(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-    }
-}
-
-fn default_verifier_adapter() -> Option<RustlsVerifierAdapter> {
-    #[cfg(feature = "crypto-ring")]
-    {
-        Some(RustlsVerifierAdapter::ring())
-    }
-    #[cfg(all(not(feature = "crypto-ring"), feature = "crypto-aws-lc-rs"))]
-    {
-        Some(RustlsVerifierAdapter::aws_lc_rs())
-    }
-    #[cfg(not(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs")))]
-    {
-        None
-    }
-}
-
-/// Builds the default server-certificate verifier, with an explicit provider where we have one.
-///
-/// # Errors
-///
-/// Fails if the root store holds no usable trust anchors.
-fn server_cert_verifier(
-    roots: std::sync::Arc<rustls::RootCertStore>,
-    adapter: &RustlsVerifierAdapter,
-) -> Result<std::sync::Arc<dyn ServerCertVerifier>> {
-    let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
-        roots,
-        adapter.provider.clone(),
-    )
-    .build()
-    .map_err(|err| Error::Other(format!("rustls server cert verifier: {err}")))?;
-    Ok(verifier)
-}
 
 /// Config is used to configure a DTLS client or server.
 /// After a Config is passed to a DTLS function it must not be modified.
@@ -116,7 +45,7 @@ pub struct ConfigBuilder {
     crypto_provider: Option<Arc<dyn RTCCryptoProvider>>,
     certificates: Vec<Certificate>,
     cipher_suites: Vec<CipherSuiteId>,
-    signature_schemes: Vec<SignatureScheme>,
+    signature_schemes: Vec<SignatureSchemeId>,
     srtp_protection_profiles: Vec<SrtpProtectionProfile>,
     srtp_profile_selection: SrtpProfileSelection,
     client_auth: ClientAuthType,
@@ -129,12 +58,15 @@ pub struct ConfigBuilder {
     insecure_hashes: bool,
     insecure_verification: bool,
     verify_peer_certificate: Option<VerifyPeerCertificateFn>,
-    roots_cas: rustls::RootCertStore,
-    client_cas: rustls::RootCertStore,
-    verifier_adapter: Option<RustlsVerifierAdapter>,
+    roots_cas: Vec<CertificateDer<'static>>,
+    client_cas: Vec<CertificateDer<'static>>,
     server_name: String,
     mtu: usize,
     replay_protection_window: usize,
+    min_version: DtlsVersion,
+    max_version: DtlsVersion,
+    cookie_exchange: CookieExchange,
+    named_curves: Vec<NamedCurve>,
 }
 
 impl Default for ConfigBuilder {
@@ -156,12 +88,15 @@ impl Default for ConfigBuilder {
             insecure_hashes: false,
             insecure_verification: false,
             verify_peer_certificate: None,
-            roots_cas: rustls::RootCertStore::empty(),
-            client_cas: rustls::RootCertStore::empty(),
-            verifier_adapter: default_verifier_adapter(),
+            roots_cas: vec![],
+            client_cas: vec![],
             server_name: String::default(),
             mtu: 0,
             replay_protection_window: 0,
+            min_version: DtlsVersion::V1_2,
+            max_version: DtlsVersion::V1_2,
+            cookie_exchange: CookieExchange::default(),
+            named_curves: vec![],
         }
     }
 }
@@ -186,13 +121,16 @@ impl ConfigBuilder {
 
     /// cipher_suites is a list of supported cipher suites.
     /// If cipher_suites is nil, a default list is used
+    ///
+    /// The suites of DTLS 1.2 and 1.3 are different ones, so a list without one of a version does not
+    /// allow that version.
     pub fn with_cipher_suites(mut self, cipher_suites: Vec<CipherSuiteId>) -> Self {
         self.cipher_suites = cipher_suites;
         self
     }
 
-    /// signature_schemes contains the signature and hash schemes that the peer requests to verify.
-    pub fn with_signature_schemes(mut self, signature_schemes: Vec<SignatureScheme>) -> Self {
+    /// signature_schemes contains the signature schemes that the peer requests to verify.
+    pub fn with_signature_schemes(mut self, signature_schemes: Vec<SignatureSchemeId>) -> Self {
         self.signature_schemes = signature_schemes;
         self
     }
@@ -231,6 +169,7 @@ impl ConfigBuilder {
 
     /// extended_master_secret determines if the "Extended Master Secret" extension
     /// should be disabled, requested, or required (default requested).
+    /// It is only for DTLS 1.2, as DTLS 1.3 always has what it is for.
     pub fn with_extended_master_secret(
         mut self,
         extended_master_secret: ExtendedMasterSecretType,
@@ -241,7 +180,7 @@ impl ConfigBuilder {
 
     /// Sets the initial handshake retransmission timeout. Each retry doubles the
     /// timeout up to 60 seconds, or the initial value if higher. A loss-free
-    /// exchange restores the initial timeout (RFC 6347 §4.2.4.1).
+    /// exchange restores the initial timeout (RFC 6347 §4.2.4.1, RFC 9147 §5.8.2).
     /// Defaults to one second. Building fails if the interval exceeds `u64::MAX` nanoseconds.
     pub fn with_flight_interval(mut self, flight_interval: Duration) -> Self {
         self.flight_interval = flight_interval;
@@ -258,7 +197,7 @@ impl ConfigBuilder {
         self
     }
 
-    /// psk sets the pre-shared key used by this DTLS connection
+    /// psk sets the pre-shared key used by this DTLS connection, which then uses DTLS 1.2
     /// A client with a psk offers only psk cipher_suites; a server that also holds certificates
     /// offers both families and lets the negotiated suite decide which credential it uses
     pub fn with_psk(mut self, psk: Option<PskCallback>) -> Self {
@@ -316,27 +255,21 @@ impl ConfigBuilder {
         self
     }
 
-    /// roots_cas defines the set of root certificate authorities
-    /// that one peer uses when verifying the other peer's certificates.
-    /// If RootCAs is nil, TLS uses the host's root CA set.
-    /// Used by Client to verify server's certificate
-    pub fn with_roots_cas(mut self, roots_cas: rustls::RootCertStore) -> Self {
+    /// The certificate authorities with which a client checks the certificate of the server. Without
+    /// any, no certificate passes the check.
+    ///
+    /// [`build`](Self::build) returns an error if one of them cannot be parsed.
+    pub fn with_roots_cas(mut self, roots_cas: Vec<CertificateDer<'static>>) -> Self {
         self.roots_cas = roots_cas;
         self
     }
 
-    /// client_cas defines the set of root certificate authorities
-    /// that servers use if required to verify a client certificate
-    /// by the policy in client_auth.
-    /// Used by Server to verify client's certificate
-    pub fn with_client_cas(mut self, client_cas: rustls::RootCertStore) -> Self {
+    /// The certificate authorities with which a server checks the certificate of a client, if
+    /// [`with_client_auth`](Self::with_client_auth) asks for that check.
+    ///
+    /// [`build`](Self::build) returns an error if one of them cannot be parsed.
+    pub fn with_client_cas(mut self, client_cas: Vec<CertificateDer<'static>>) -> Self {
         self.client_cas = client_cas;
-        self
-    }
-
-    /// Selects the rustls/webpki adapter used for optional CA-chain and hostname verification.
-    pub fn with_rustls_verifier_adapter(mut self, adapter: RustlsVerifierAdapter) -> Self {
-        self.verifier_adapter = Some(adapter);
         self
     }
 
@@ -347,8 +280,8 @@ impl ConfigBuilder {
         self
     }
 
-    /// mtu is the length at which handshake messages will be fragmented to
-    /// fit within the maximum transmission unit (default is 1200 bytes)
+    /// mtu is the most bytes a handshake datagram may have, headers included (default is 1200).
+    /// Longer handshake messages are split into fragments.
     pub fn with_mtu(mut self, mtu: usize) -> Self {
         self.mtu = mtu;
         self
@@ -362,9 +295,75 @@ impl ConfigBuilder {
         self.replay_protection_window = replay_protection_window;
         self
     }
+
+    /// The protocol versions to allow. The default is DTLS 1.2 only.
+    ///
+    /// When both are allowed, a connection uses DTLS 1.3 if the peer has it. A version is left out if
+    /// the rest of the configuration cannot do it. For DTLS 1.3 that is so with a pre-shared key, or
+    /// if there is no suite or signature scheme for it.
+    pub fn with_version_range(mut self, min: DtlsVersion, max: DtlsVersion) -> Self {
+        self.min_version = min;
+        self.max_version = max;
+        self
+    }
+
+    /// Whether a DTLS 1.3 server makes every client prove its address. It does by default.
+    pub fn with_cookie_exchange(mut self, cookie_exchange: CookieExchange) -> Self {
+        self.cookie_exchange = cookie_exchange;
+        self
+    }
+
+    /// The groups for the key exchange, the favourite first. A DTLS 1.3 client sends a key for the
+    /// first one, so a server that supports others only costs a round trip.
+    ///
+    /// The default is X25519, X25519MLKEM768, P-256, P-384 if DTLS 1.3 is allowed, and P-256, X25519,
+    /// P-384 otherwise. DTLS 1.2 does not have [`NamedCurve::X25519MlKem768`], and leaves it out. As its keys are big, it is only used if
+    /// that costs no round trip:
+    ///
+    /// - A server uses it if the client has sent a key for it, wherever it is in this list.
+    /// - If it comes first, a client sends keys for it and for X25519 if that is in the list too.
+    ///   Its ClientHello then takes two datagrams. A server asks every client that supports it for
+    ///   a key.
+    pub fn with_named_curves(mut self, named_curves: Vec<NamedCurve>) -> Self {
+        self.named_curves = named_curves;
+        self
+    }
+}
+
+/// A version of the protocol.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum DtlsVersion {
+    /// DTLS 1.2 (RFC 6347).
+    V1_2,
+    /// DTLS 1.3 (RFC 9147).
+    V1_3,
+}
+
+/// Whether a DTLS 1.3 server sends a cookie that the client has to repeat (RFC 9147 section 5.1).
+///
+/// It costs a round trip. A server that sends its flight without it can be made to send a lot to
+/// a forged address. DTLS 1.2 is not affected by this.
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CookieExchange {
+    /// Every client has to repeat a cookie.
+    #[default]
+    Always,
+    /// The address was verified by other means, such as ICE.
+    Never,
 }
 
 pub(crate) const DEFAULT_MTU: usize = 1200; // bytes
+
+const DEFAULT_NAMED_CURVES12: [NamedCurve; 3] =
+    [NamedCurve::P256, NamedCurve::X25519, NamedCurve::P384];
+const DEFAULT_NAMED_CURVES13: [NamedCurve; 4] = [
+    NamedCurve::X25519,
+    NamedCurve::X25519MlKem768,
+    NamedCurve::P256,
+    NamedCurve::P384,
+];
 
 /// PSKCallback is called once we have the remote's psk_identity_hint.
 /// If the remote provided none it will be nil
@@ -392,6 +391,7 @@ pub enum ClientAuthType {
 // will follow for the Extended Master Secret extension
 #[derive(Debug, Default, PartialEq, Eq, Copy, Clone)]
 /// How strictly to require the extended master secret extension ([RFC 7627]).
+#[non_exhaustive]
 pub enum ExtendedMasterSecretType {
     #[default]
     /// `REQUEST` (`0`).
@@ -412,6 +412,7 @@ pub enum ExtendedMasterSecretType {
 /// server's. The historical pion/webrtc-rs behavior iterates the client's
 /// list first.
 #[derive(Debug, Default, PartialEq, Eq, Copy, Clone)]
+#[non_exhaustive]
 pub enum SrtpProfileSelection {
     /// The client's `use_srtp` offer order wins (historical behavior).
     #[default]
@@ -430,10 +431,23 @@ impl ConfigBuilder {
             self.certificates.is_empty()
         };
 
-        parse_cipher_suites(&self.cipher_suites, self.psk.is_none(), exclude_certificate)
+        let mut ids = self.cipher_suites.clone();
+        if self.max_version > DtlsVersion::V1_2 && !ids.is_empty() {
+            ids.retain(|id| CipherSuite13::from_id(*id).is_none());
+            if ids.is_empty() {
+                return Err(Error::ErrNoAvailableCipherSuites);
+            }
+        }
+        parse_cipher_suites(&ids, self.psk.is_none(), exclude_certificate)
     }
 
     fn validate(&self, is_client: bool) -> Result<()> {
+        if self.min_version > self.max_version {
+            return Err(Error::Other(
+                "the lowest DTLS version is above the highest".to_owned(),
+            ));
+        }
+
         if is_client && self.psk.is_some() && self.psk_identity_hint.is_none() {
             return Err(Error::ErrPskAndIdentityMustBeSetForClient);
         }
@@ -459,9 +473,103 @@ impl ConfigBuilder {
             ));
         }
 
-        self.offered_cipher_suites(is_client)?;
+        if self.max_version == DtlsVersion::V1_2 {
+            self.offered_cipher_suites(is_client)?;
+        }
 
         Ok(())
+    }
+
+    /// The suites for DTLS 1.2, each with whether it needs a pre-shared key. An error if this
+    /// configuration cannot do that version.
+    fn cipher_suites12(
+        &self,
+        is_client: bool,
+        crypto: &dyn RTCCrypto,
+        signature_schemes: &[SignatureSchemeId],
+    ) -> Result<Vec<(CipherSuiteId, bool)>> {
+        let mut suites: Vec<_> = self
+            .offered_cipher_suites(is_client)?
+            .iter()
+            .map(|suite| (suite.id(), suite.is_psk()))
+            .filter(|(id, _)| id.supported_by(crypto))
+            .collect();
+        if suites.is_empty() {
+            return Err(Error::ErrNoAvailableCipherSuites);
+        }
+        let named_curves = if self.named_curves.is_empty() {
+            &DEFAULT_NAMED_CURVES12
+        } else {
+            self.named_curves.as_slice()
+        };
+        let is_usable = |curve: &NamedCurve| curve.is_for_dtls12() && curve.supported_by(crypto);
+        if !named_curves.iter().any(is_usable) {
+            suites.retain(|(_, is_psk)| *is_psk);
+            if suites.is_empty() {
+                return Err(Error::ErrNoAvailableCipherSuites);
+            }
+        }
+        if is_client || suites.iter().all(|(_, is_psk)| *is_psk) {
+            return Ok(suites);
+        }
+
+        let signing_key = &self.certificates[0].private_key.signing_key;
+        suites.retain(|(id, is_psk)| {
+            *is_psk
+                || signature_schemes.iter().any(|algorithm| {
+                    let signature_family_matches = match id {
+                        CipherSuiteId::Tls_Ecdhe_Rsa_With_Aes_128_Gcm_Sha256
+                        | CipherSuiteId::Tls_Ecdhe_Rsa_With_Aes_256_Cbc_Sha
+                        | CipherSuiteId::Tls_Ecdhe_Rsa_With_ChaCha20_Poly1305_Sha256 => {
+                            algorithm.is_rsa()
+                        }
+                        _ => algorithm.is_ecdsa(),
+                    };
+                    signature_family_matches
+                        && algorithm
+                            .crypto_scheme()
+                            .is_ok_and(|scheme| signing_key.supports(scheme))
+                })
+        });
+        // A mixed config keeps its psk suites either way, so being left with only those
+        // means the certificate can sign none of the suites offered alongside them.
+        if suites.iter().all(|(_, is_psk)| *is_psk) {
+            return Err(Error::ErrNoAvailableCipherSuites);
+        }
+        Ok(suites)
+    }
+
+    /// The suites for DTLS 1.3. An error if this configuration cannot do that version.
+    fn cipher_suites13(
+        &self,
+        is_client: bool,
+        crypto: &dyn RTCCrypto,
+        signature_schemes: &[SignatureSchemeId],
+    ) -> Result<Vec<CipherSuite13>> {
+        if self.psk.is_some() {
+            return Err(Error::Other(
+                "pre-shared keys are only supported with DTLS 1.2".to_owned(),
+            ));
+        }
+        let can_be_used = |scheme: &&SignatureSchemeId| {
+            let is_usable =
+                |certificate: &Certificate| scheme.is_compatible(&certificate.private_key);
+            scheme.is_for_dtls13() && (is_client || self.certificates.iter().any(is_usable))
+        };
+        if !signature_schemes.iter().any(|scheme| can_be_used(&scheme)) {
+            return Err(Error::ErrNoAvailableSignatureSchemes);
+        }
+        let mut suites: Vec<CipherSuite13> = if self.cipher_suites.is_empty() {
+            CipherSuite13::DEFAULT.to_vec()
+        } else {
+            let ids = self.cipher_suites.iter();
+            ids.filter_map(|id| CipherSuite13::from_id(*id)).collect()
+        };
+        suites.retain(|suite| suite.supported_by(crypto));
+        if suites.is_empty() {
+            return Err(Error::ErrNoAvailableCipherSuites);
+        }
+        Ok(suites)
     }
 
     /// build handshake config
@@ -480,20 +588,12 @@ impl ConfigBuilder {
         })?;
         self.validate(is_client)?;
 
-        // Each id is paired with the suite's own `is_psk`, so the checks below can tell the two
-        // families apart without a second definition of which suites are psk.
-        let mut local_cipher_suites: Vec<(CipherSuiteId, bool)> = self
-            .offered_cipher_suites(is_client)?
-            .iter()
-            .map(|cs| (cs.id(), cs.is_psk()))
-            .filter(|(id, _)| id.supported_by(crypto_provider.crypto()))
-            .collect();
-        if local_cipher_suites.is_empty() {
-            return Err(Error::ErrNoAvailableCipherSuites);
+        let mut signature_schemes =
+            parse_signature_schemes(&self.signature_schemes, self.insecure_hashes)?;
+        if self.signature_schemes.is_empty() && self.max_version == DtlsVersion::V1_3 {
+            signature_schemes.extend(RSA_PSS_SCHEMES);
         }
-
-        let sigs: Vec<u16> = self.signature_schemes.iter().map(|x| *x as u16).collect();
-        let local_signature_schemes: Vec<_> = parse_signature_schemes(&sigs, self.insecure_hashes)?
+        let local_signature_schemes: Vec<_> = signature_schemes
             .into_iter()
             .filter(|algorithm| {
                 algorithm.crypto_scheme().is_ok_and(|scheme| {
@@ -504,53 +604,56 @@ impl ConfigBuilder {
             })
             .collect();
 
-        let has_non_psk_suites = local_cipher_suites.iter().any(|(_, is_psk)| !is_psk);
+        // The error is that of the only version, or of DTLS 1.2.
+        let crypto = crypto_provider.crypto();
+        let allows = |version| self.min_version <= version && version <= self.max_version;
+        let suites12 = allows(DtlsVersion::V1_2)
+            .then(|| self.cipher_suites12(is_client, crypto, &local_signature_schemes));
+        let suites13 = allows(DtlsVersion::V1_3)
+            .then(|| self.cipher_suites13(is_client, crypto, &local_signature_schemes));
+        let (local_cipher_suites, local_cipher_suites13) = match (suites12, suites13) {
+            (Some(Err(error)), None | Some(Err(_))) | (None, Some(Err(error))) => {
+                return Err(error);
+            }
+            (suites12, suites13) => (
+                suites12.and_then(Result::ok).unwrap_or_default(),
+                suites13.and_then(Result::ok).unwrap_or_default(),
+            ),
+        };
+        let min_version = if local_cipher_suites.is_empty() {
+            DtlsVersion::V1_3
+        } else {
+            DtlsVersion::V1_2
+        };
+        let max_version = if local_cipher_suites13.is_empty() {
+            DtlsVersion::V1_2
+        } else {
+            DtlsVersion::V1_3
+        };
+
+        let has_non_psk_suites = !local_cipher_suites13.is_empty()
+            || local_cipher_suites.iter().any(|(_, is_psk)| !is_psk);
         if has_non_psk_suites && local_signature_schemes.is_empty() {
             return Err(Error::ErrNoAvailableSignatureSchemes);
         }
 
-        let local_named_curves: Vec<_> = [NamedCurve::P256, NamedCurve::X25519, NamedCurve::P384]
-            .into_iter()
-            .filter(|curve| {
-                curve.crypto_algorithm().is_ok_and(|algorithm| {
-                    crypto_provider
-                        .crypto()
-                        .supports(crypto::CryptoAlgorithm::KeyExchange(algorithm))
-                })
-            })
-            .collect();
-        if has_non_psk_suites && local_named_curves.is_empty() {
+        let mut named_curves = if !self.named_curves.is_empty() {
+            std::mem::take(&mut self.named_curves)
+        } else if max_version == DtlsVersion::V1_3 {
+            DEFAULT_NAMED_CURVES13.to_vec()
+        } else {
+            DEFAULT_NAMED_CURVES12.to_vec()
+        };
+        named_curves.retain(|curve| curve.supported_by(crypto));
+        let mut local_named_curves = named_curves.clone();
+        local_named_curves.retain(|curve| curve.is_for_dtls12());
+        let local_named_curves13 = if max_version == DtlsVersion::V1_3 {
+            named_curves
+        } else {
+            vec![]
+        };
+        if has_non_psk_suites && local_named_curves.is_empty() && local_named_curves13.is_empty() {
             return Err(Error::ErrNoAvailableCipherSuites);
-        }
-
-        if !is_client && has_non_psk_suites {
-            let signing_key = &self.certificates[0].private_key.signing_key;
-            local_cipher_suites.retain(|(id, is_psk)| {
-                *is_psk
-                    || local_signature_schemes.iter().any(|algorithm| {
-                        let signature_family_matches =
-                            match id {
-                                CipherSuiteId::Tls_Ecdhe_Rsa_With_Aes_128_Gcm_Sha256
-                                | CipherSuiteId::Tls_Ecdhe_Rsa_With_Aes_256_Cbc_Sha
-                                | CipherSuiteId::Tls_Ecdhe_Rsa_With_ChaCha20_Poly1305_Sha256 => {
-                                    algorithm.signature
-                                        == crate::signature_hash_algorithm::SignatureAlgorithm::Rsa
-                                }
-                                _ => algorithm.signature
-                                    == crate::signature_hash_algorithm::SignatureAlgorithm::Ecdsa,
-                            };
-                        signature_family_matches
-                            && algorithm
-                                .crypto_scheme()
-                                .is_ok_and(|scheme| signing_key.supports(scheme))
-                    })
-            });
-            // A mixed config keeps its psk suites either way, so being left with only those
-            // means the certificate can sign none of the suites offered alongside them.
-            let only_psk_suites_left = local_cipher_suites.iter().all(|(_, is_psk)| *is_psk);
-            if only_psk_suites_left {
-                return Err(Error::ErrNoAvailableCipherSuites);
-            }
         }
 
         let local_cipher_suites: Vec<CipherSuiteId> =
@@ -572,7 +675,7 @@ impl ConfigBuilder {
         //
         // That is exactly what a loaded CI machine produces: under `-Cinstrument-coverage` on a
         // two-vCPU runner, a round trip between two in-process peers can easily exceed the 1 s
-        // interval, and the connection dies with the misleading `ErrInvalidFsmTransition`.
+        // interval, and the connection ends with `ErrDeadlineExceeded`.
         let maximum_retransmit_number = self
             .maximum_retransmit_number
             .unwrap_or(DEFAULT_MAXIMUM_RETRANSMIT_NUMBER);
@@ -599,40 +702,13 @@ impl ConfigBuilder {
             }
         }
 
-        let server_cert_verifier = if self.insecure_skip_verify {
-            None
-        } else {
-            let adapter = self.verifier_adapter.as_ref().ok_or_else(|| {
-                Error::Crypto("CA-chain verification requires a RustlsVerifierAdapter".to_owned())
-            })?;
-            let roots = if self.roots_cas.is_empty() {
-                gen_self_signed_root_cert()
-            } else {
-                self.roots_cas.clone()
-            };
-            Some(server_cert_verifier(Arc::new(roots), adapter)?)
-        };
-
-        let client_cert_verifier = if self.client_auth as u8
-            >= ClientAuthType::VerifyClientCertIfGiven as u8
+        if self.client_auth as u8 >= ClientAuthType::VerifyClientCertIfGiven as u8
+            && self.client_cas.is_empty()
         {
-            let adapter = self.verifier_adapter.as_ref().ok_or_else(|| {
-                Error::Crypto(
-                    "client-certificate verification requires a RustlsVerifierAdapter".to_owned(),
-                )
-            })?;
-            Some(
-                rustls::server::WebPkiClientVerifier::builder_with_provider(
-                    Arc::new(self.client_cas.clone()),
-                    adapter.provider.clone(),
-                )
-                .build()
-                .map_err(|err| Error::Other(format!("rustls client cert verifier: {err}")))?
-                    as Arc<dyn ClientCertVerifier>,
-            )
-        } else {
-            None
-        };
+            return Err(Error::Other(
+                "verifying client certificates needs an authority in client_cas".to_owned(),
+            ));
+        }
 
         // Fields not derived from the builder come from `HandshakeConfig::new`, which also
         // supplies `crypto_provider`.
@@ -640,8 +716,13 @@ impl ConfigBuilder {
             crypto_provider,
             local_psk_callback: self.psk.take(),
             local_psk_identity_hint: self.psk_identity_hint.take(),
+            min_version,
+            max_version,
+            cookie_exchange: self.cookie_exchange,
             local_cipher_suites,
+            local_cipher_suites13,
             local_named_curves,
+            local_named_curves13,
             local_signature_schemes,
             extended_master_secret: self.extended_master_secret,
             local_srtp_protection_profiles: self.srtp_protection_profiles,
@@ -653,9 +734,8 @@ impl ConfigBuilder {
             insecure_skip_verify: self.insecure_skip_verify,
             insecure_verification: self.insecure_verification,
             verify_peer_certificate: self.verify_peer_certificate.take(),
-            roots_cas: self.roots_cas,
-            server_cert_verifier,
-            client_cert_verifier,
+            roots_cas: root_cert_store("roots_cas", self.roots_cas)?,
+            client_cas: root_cert_store("client_cas", self.client_cas)?,
             retransmit_interval,
             initial_epoch: 0,
             maximum_transmission_unit,
@@ -665,6 +745,19 @@ impl ConfigBuilder {
     }
 }
 
+fn root_cert_store(
+    name: &str,
+    certificates: Vec<CertificateDer<'static>>,
+) -> Result<rustls::RootCertStore> {
+    let mut store = rustls::RootCertStore::empty();
+    for (i, certificate) in certificates.into_iter().enumerate() {
+        store.add(certificate).map_err(|error| {
+            Error::Other(format!("certificate {i} of {name} is not valid: {error}"))
+        })?;
+    }
+    Ok(store)
+}
+
 /// A callback that decides whether a peer's certificate chain is acceptable.
 ///
 /// WebRTC verifies the fingerprint from SDP instead of a CA chain, so this is where that check
@@ -672,37 +765,20 @@ impl ConfigBuilder {
 pub type VerifyPeerCertificateFn =
     Arc<dyn (Fn(&[Vec<u8>], &[CertificateDer<'static>]) -> Result<()>) + Send + Sync>;
 
-/// Generates a self-signed certificate, as WebRTC endpoints use.
-pub fn gen_self_signed_root_cert() -> rustls::RootCertStore {
-    #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
-    {
-        let mut certs = rustls::RootCertStore::empty();
-        certs
-            .add(
-                rcgen::generate_simple_self_signed(vec![])
-                    .unwrap()
-                    .cert
-                    .der()
-                    .to_owned(),
-            )
-            .unwrap();
-        certs
-    }
-    #[cfg(not(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs")))]
-    {
-        rustls::RootCertStore::empty()
-    }
-}
-
 #[derive(Clone)]
 /// The resolved configuration a handshake runs with, produced by [`ConfigBuilder::build`].
 pub struct HandshakeConfig {
     pub(crate) crypto_provider: Arc<dyn RTCCryptoProvider>,
     pub(crate) local_psk_callback: Option<PskCallback>,
     pub(crate) local_psk_identity_hint: Option<Vec<u8>>,
+    pub(crate) min_version: DtlsVersion, // The lowest that is allowed and possible
+    pub(crate) max_version: DtlsVersion, // The highest that is allowed and possible
+    pub(crate) cookie_exchange: CookieExchange,
     pub(crate) local_cipher_suites: Vec<CipherSuiteId>, // Available CipherSuites
-    pub(crate) local_named_curves: Vec<NamedCurve>,
-    pub(crate) local_signature_schemes: Vec<SignatureHashAlgorithm>, // Available signature schemes
+    pub(crate) local_cipher_suites13: Vec<CipherSuite13>, // Available ones of DTLS 1.3, empty if that is not allowed
+    pub(crate) local_named_curves: Vec<NamedCurve>,       // Available groups for DTLS 1.2
+    pub(crate) local_named_curves13: Vec<NamedCurve>, // Available ones for DTLS 1.3, empty if that is not allowed
+    pub(crate) local_signature_schemes: Vec<SignatureSchemeId>, // Available signature schemes
     pub(crate) extended_master_secret: ExtendedMasterSecretType, // Policy for the Extended Master Support extension
     pub(crate) local_srtp_protection_profiles: Vec<SrtpProtectionProfile>, // Available SRTPProtectionProfiles, if empty no SRTP support
     pub(crate) srtp_profile_selection: SrtpProfileSelection, // Whose order wins when intersecting the client's use_srtp offer
@@ -714,8 +790,7 @@ pub struct HandshakeConfig {
     pub(crate) insecure_verification: bool,
     pub(crate) verify_peer_certificate: Option<VerifyPeerCertificateFn>,
     pub(crate) roots_cas: rustls::RootCertStore,
-    pub(crate) server_cert_verifier: Option<Arc<dyn ServerCertVerifier>>,
-    pub(crate) client_cert_verifier: Option<Arc<dyn ClientCertVerifier>>,
+    pub(crate) client_cas: rustls::RootCertStore,
     pub(crate) retransmit_interval: Duration,
     pub(crate) initial_epoch: u16,
     pub(crate) maximum_transmission_unit: usize,
@@ -728,8 +803,13 @@ impl fmt::Debug for HandshakeConfig {
         fmt.debug_struct("HandshakeConfig<T>")
             .field("crypto_provider", &self.crypto_provider.name())
             .field("local_psk_identity_hint", &self.local_psk_identity_hint)
+            .field("min_version", &self.min_version)
+            .field("max_version", &self.max_version)
+            .field("cookie_exchange", &self.cookie_exchange)
             .field("local_cipher_suites", &self.local_cipher_suites)
+            .field("local_cipher_suites13", &self.local_cipher_suites13)
             .field("local_named_curves", &self.local_named_curves)
+            .field("local_named_curves13", &self.local_named_curves13)
             .field("local_signature_schemes", &self.local_signature_schemes)
             .field("extended_master_secret", &self.extended_master_secret)
             .field(
@@ -743,6 +823,7 @@ impl fmt::Debug for HandshakeConfig {
             .field("insecure_skip_verify", &self.insecure_skip_verify)
             .field("insecure_verification", &self.insecure_verification)
             .field("roots_cas", &self.roots_cas)
+            .field("client_cas", &self.client_cas)
             .field("retransmit_interval", &self.retransmit_interval)
             .field("initial_epoch", &self.initial_epoch)
             .field("maximum_transmission_unit", &self.maximum_transmission_unit)
@@ -758,8 +839,13 @@ impl HandshakeConfig {
             crypto_provider,
             local_psk_callback: None,
             local_psk_identity_hint: None,
+            min_version: DtlsVersion::V1_2,
+            max_version: DtlsVersion::V1_2,
+            cookie_exchange: CookieExchange::default(),
             local_cipher_suites: vec![],
+            local_cipher_suites13: vec![],
             local_named_curves: vec![],
+            local_named_curves13: vec![],
             local_signature_schemes: vec![],
             extended_master_secret: ExtendedMasterSecretType::Disable,
             local_srtp_protection_profiles: vec![],
@@ -772,10 +858,7 @@ impl HandshakeConfig {
             insecure_verification: false,
             verify_peer_certificate: None,
             roots_cas: rustls::RootCertStore::empty(),
-            server_cert_verifier: default_verifier_adapter().and_then(|adapter| {
-                server_cert_verifier(Arc::new(gen_self_signed_root_cert()), &adapter).ok()
-            }),
-            client_cert_verifier: None,
+            client_cas: rustls::RootCertStore::empty(),
             retransmit_interval: std::time::Duration::from_secs(0),
             initial_epoch: 0,
             maximum_transmission_unit: DEFAULT_MTU,

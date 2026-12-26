@@ -7,19 +7,10 @@ fn test_extension_supported_signature_algorithms() -> Result<()> {
     let raw_extension_supported_signature_algorithms =
         vec![0x00, 0x08, 0x00, 0x06, 0x04, 0x03, 0x05, 0x03, 0x06, 0x03]; //0x00, 0x0d,
     let parsed_extension_supported_signature_algorithms = ExtensionSupportedSignatureAlgorithms {
-        signature_hash_algorithms: vec![
-            SignatureHashAlgorithm {
-                hash: HashAlgorithm::Sha256,
-                signature: SignatureAlgorithm::Ecdsa,
-            },
-            SignatureHashAlgorithm {
-                hash: HashAlgorithm::Sha384,
-                signature: SignatureAlgorithm::Ecdsa,
-            },
-            SignatureHashAlgorithm {
-                hash: HashAlgorithm::Sha512,
-                signature: SignatureAlgorithm::Ecdsa,
-            },
+        signature_schemes: vec![
+            SignatureSchemeId::EcdsaWithP256AndSha256,
+            SignatureSchemeId::EcdsaWithP384AndSha384,
+            SignatureSchemeId::EcdsaWithP521AndSha512,
         ],
     };
 

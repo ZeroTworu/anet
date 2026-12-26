@@ -81,7 +81,7 @@ impl sansio::Protocol<TaggedBytesMut, TaggedBytesMut, ()> for Client {
         eto
     }
 
-    fn close(&mut self) -> Result<(), Self::Error> {
+    fn close(&mut self, _now: Instant) -> Result<(), Self::Error> {
         self.tr_map.delete_all();
         Ok(())
     }

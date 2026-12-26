@@ -47,6 +47,7 @@ fn test_handshake_message() -> Result<()> {
             cipher_suites: vec![],
             compression_methods: CompressionMethods { ids: vec![] },
             extensions: vec![],
+            raw_extensions: vec![],
         }),
     };
 

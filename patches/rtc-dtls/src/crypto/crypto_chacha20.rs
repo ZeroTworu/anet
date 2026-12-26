@@ -1,7 +1,7 @@
 use std::io::Cursor;
 use std::sync::Arc;
 
-use crypto::{AeadAlgorithm, AeadCipher, RTCCryptoProvider};
+use crypto::{AeadAlgorithm, AeadCipher, CryptoError, RTCCryptoProvider, record_nonce};
 
 use super::*;
 use crate::record_layer::record_layer_header::*; // what about Aes256Gcm?
@@ -14,16 +14,8 @@ const CRYPTO_CHACHA20_NONCE_LENGTH: usize = 12;
 pub struct CryptoChaCha20 {
     local_cc: Box<dyn AeadCipher>,
     remote_cc: Box<dyn AeadCipher>,
-    local_write_iv: Vec<u8>,
-    remote_write_iv: Vec<u8>,
-}
-
-fn noncegen(nonce: &mut [u8], epoch: u16, seqnum: u64) {
-    let epoch: u64 = epoch.into();
-    let seqnum = (seqnum & 0xFFFFFFFFFFFF) | (epoch << 48);
-    for i in 0..8 {
-        nonce[i + 4] ^= ((seqnum >> (8 * (7 - i))) & 0xFF) as u8;
-    }
+    local_write_iv: [u8; CRYPTO_CHACHA20_NONCE_LENGTH],
+    remote_write_iv: [u8; CRYPTO_CHACHA20_NONCE_LENGTH],
 }
 
 impl CryptoChaCha20 {
@@ -43,11 +35,19 @@ impl CryptoChaCha20 {
             .crypto()
             .new_aead(AeadAlgorithm::ChaCha20Poly1305, remote_key)
             .map_err(crypto_error)?;
+        let write_iv = |iv: &[u8]| {
+            iv.try_into().map_err(|_| {
+                crypto_error(CryptoError::InvalidNonceLength {
+                    expected: CRYPTO_CHACHA20_NONCE_LENGTH,
+                    actual: iv.len(),
+                })
+            })
+        };
         Ok(CryptoChaCha20 {
             local_cc,
-            local_write_iv: local_write_iv.to_vec(),
+            local_write_iv: write_iv(local_write_iv)?,
             remote_cc,
-            remote_write_iv: remote_write_iv.to_vec(),
+            remote_write_iv: write_iv(remote_write_iv)?,
         })
     }
 
@@ -60,11 +60,7 @@ impl CryptoChaCha20 {
         let payload = &raw[RECORD_LAYER_HEADER_SIZE..];
         let raw = &raw[..RECORD_LAYER_HEADER_SIZE];
 
-        let mut nonce = [0u8; CRYPTO_CHACHA20_NONCE_LENGTH];
-        nonce[..CRYPTO_CHACHA20_NONCE_LENGTH]
-            .copy_from_slice(&self.local_write_iv[..CRYPTO_CHACHA20_NONCE_LENGTH]);
-
-        noncegen(&mut nonce[..], pkt_rlh.epoch, pkt_rlh.sequence_number);
+        let nonce = record_nonce(&self.local_write_iv, record_number(pkt_rlh));
         let additional_data = generate_aead_additional_data(pkt_rlh, payload.len());
 
         let mut buffer: Vec<u8> = Vec::new();
@@ -97,10 +93,7 @@ impl CryptoChaCha20 {
         let mut reader = Cursor::new(r);
         let h = RecordLayerHeader::unmarshal(&mut reader)?;
 
-        let mut nonce = [0; CRYPTO_CHACHA20_NONCE_LENGTH];
-        nonce.copy_from_slice(&self.remote_write_iv[..]);
-
-        noncegen(&mut nonce[..], h.epoch, h.sequence_number);
+        let nonce = record_nonce(&self.remote_write_iv, record_number(&h));
         let out = &r[RECORD_LAYER_HEADER_SIZE..];
         if out.len() < CRYPTO_CHACHA20_TAG_LENGTH {
             return Err(Error::ErrInvalidMac);

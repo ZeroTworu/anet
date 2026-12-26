@@ -3,12 +3,10 @@ mod prf_test;
 
 use std::fmt;
 
-use crypto::{HashAlgorithm as CryptoHashAlgorithm, HmacAlgorithm, Mac, RTCCrypto};
+use crypto::{HashAlgorithm as CryptoHashAlgorithm, RTCCrypto, SecretVec};
 
 use crate::cipher_suite::CipherSuiteHash;
-use crate::content::ContentType;
 use crate::curve::named_curve::*;
-use crate::record_layer::record_layer_header::ProtocolVersion;
 use shared::error::*;
 
 pub(crate) const PRF_MASTER_SECRET_LABEL: &str = "master secret";
@@ -17,7 +15,7 @@ pub(crate) const PRF_KEY_EXPANSION_LABEL: &str = "key expansion";
 pub(crate) const PRF_VERIFY_DATA_CLIENT_LABEL: &str = "client finished";
 pub(crate) const PRF_VERIFY_DATA_SERVER_LABEL: &str = "server finished";
 
-#[derive(PartialEq, Debug, Clone)]
+#[derive(PartialEq, Clone)]
 pub(crate) struct EncryptionKeys {
     pub(crate) master_secret: Vec<u8>,
     pub(crate) client_mac_key: Vec<u8>,
@@ -28,19 +26,37 @@ pub(crate) struct EncryptionKeys {
     pub(crate) server_write_iv: Vec<u8>,
 }
 
+/// Prints the lengths only, so that the keys do not end up in a log.
+impl fmt::Debug for EncryptionKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            master_secret,
+            client_mac_key,
+            server_mac_key,
+            client_write_key,
+            server_write_key,
+            client_write_iv,
+            server_write_iv,
+        } = self;
+        let mut out = f.debug_struct("EncryptionKeys");
+        for (name, value) in [
+            ("master_secret", master_secret),
+            ("client_mac_key", client_mac_key),
+            ("server_mac_key", server_mac_key),
+            ("client_write_key", client_write_key),
+            ("server_write_key", server_write_key),
+            ("client_write_iv", client_write_iv),
+            ("server_write_iv", server_write_iv),
+        ] {
+            out.field(name, &format_args!("[REDACTED; {} bytes]", value.len()));
+        }
+        out.finish()
+    }
+}
+
 impl fmt::Display for EncryptionKeys {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut out = "EncryptionKeys:\n".to_string();
-
-        out += format!("- master_secret: {:?}\n", self.master_secret).as_str();
-        out += format!("- client_mackey: {:?}\n", self.client_mac_key).as_str();
-        out += format!("- server_mackey: {:?}\n", self.server_mac_key).as_str();
-        out += format!("- client_write_key: {:?}\n", self.client_write_key).as_str();
-        out += format!("- server_write_key: {:?}\n", self.server_write_key).as_str();
-        out += format!("- client_write_iv: {:?}\n", self.client_write_iv).as_str();
-        out += format!("- server_write_iv: {:?}\n", self.server_write_iv).as_str();
-
-        write!(f, "{out}")
+        write!(f, "{self:?}")
     }
 }
 
@@ -73,65 +89,19 @@ pub(crate) fn prf_pre_master_secret(
     keypair.complete(public_key)
 }
 
-//  This PRF with the SHA-256 hash function is used for all cipher suites
-//  defined in this document and in TLS documents published prior to this
-//  document when TLS 1.2 is negotiated.  New cipher suites MUST explicitly
-//  specify a PRF and, in general, SHOULD use the TLS PRF with SHA-256 or a
-//  stronger standard hash function.
-//
-//     P_hash(secret, seed) = HMAC_hash(secret, A(1) + seed) +
-//                            HMAC_hash(secret, A(2) + seed) +
-//                            HMAC_hash(secret, A(3) + seed) + ...
-//
-//  A() is defined as:
-//
-//     A(0) = seed
-//     A(i) = HMAC_hash(secret, A(i-1))
-//
-//  P_hash can be iterated as many times as necessary to produce the
-//  required quantity of data.  For example, if P_SHA256 is being used to
-//  create 80 bytes of data, it will have to be iterated three times
-//  (through A(3)), creating 96 bytes of output data; the last 16 bytes
-//  of the final iteration will then be discarded, leaving 80 bytes of
-//  output data.
-//
-// https://tools.ietf.org/html/rfc4346w
-fn hmac_sha(
+/// The TLS 1.2 PRF (RFC 5246 section 5), which the provider computes. The parts of `seed` are
+/// joined.
+pub(crate) fn prf(
     crypto: &dyn RTCCrypto,
     h: CipherSuiteHash,
-    key: &[u8],
-    input: &[&[u8]],
-) -> Result<Vec<u8>> {
-    let algorithm = match h {
-        CipherSuiteHash::Sha256 => HmacAlgorithm::Sha256,
-    };
-    let mut output = vec![0; algorithm.output_len()];
-    crypto
-        .new_hmac(algorithm, key)
-        .and_then(|mut mac| mac.sign(input, &mut output))
-        .map_err(|error| Error::Crypto(error.to_string()))?;
-    Ok(output)
-}
-
-pub(crate) fn prf_p_hash(
-    crypto: &dyn RTCCrypto,
     secret: &[u8],
-    seed: &[u8],
-    requested_length: usize,
-    h: CipherSuiteHash,
-) -> Result<Vec<u8>> {
-    let mut last_round = seed.to_vec();
-    let mut out = vec![];
-
-    let iterations = ((requested_length as f64) / (h.size() as f64)).ceil() as usize;
-    for _ in 0..iterations {
-        last_round = hmac_sha(crypto, h, secret, &[&last_round])?;
-        let with_secret = hmac_sha(crypto, h, secret, &[&last_round, seed])?;
-
-        out.extend_from_slice(&with_secret);
-    }
-
-    Ok(out[..requested_length].to_vec())
+    label: &str,
+    seed: &[&[u8]],
+    length: usize,
+) -> Result<SecretVec> {
+    crypto
+        .tls12_prf(h.hmac_algorithm(), secret, label.as_bytes(), seed, length)
+        .map_err(|error| Error::Crypto(error.to_string()))
 }
 
 pub(crate) fn prf_extended_master_secret(
@@ -140,9 +110,8 @@ pub(crate) fn prf_extended_master_secret(
     session_hash: &[u8],
     h: CipherSuiteHash,
 ) -> Result<Vec<u8>> {
-    let mut seed = PRF_EXTENDED_MASTER_SECRET_LABEL.as_bytes().to_vec();
-    seed.extend_from_slice(session_hash);
-    prf_p_hash(crypto, pre_master_secret, &seed, 48, h)
+    let label = PRF_EXTENDED_MASTER_SECRET_LABEL;
+    prf(crypto, h, pre_master_secret, label, &[session_hash], 48).map(SecretVec::into_bytes)
 }
 
 pub(crate) fn prf_master_secret(
@@ -152,10 +121,16 @@ pub(crate) fn prf_master_secret(
     server_random: &[u8],
     h: CipherSuiteHash,
 ) -> Result<Vec<u8>> {
-    let mut seed = PRF_MASTER_SECRET_LABEL.as_bytes().to_vec();
-    seed.extend_from_slice(client_random);
-    seed.extend_from_slice(server_random);
-    prf_p_hash(crypto, pre_master_secret, &seed, 48, h)
+    let seed = [client_random, server_random];
+    prf(
+        crypto,
+        h,
+        pre_master_secret,
+        PRF_MASTER_SECRET_LABEL,
+        &seed,
+        48,
+    )
+    .map(SecretVec::into_bytes)
 }
 
 pub(crate) struct EncryptionKeyLengths {
@@ -172,18 +147,15 @@ pub(crate) fn prf_encryption_keys(
     lengths: EncryptionKeyLengths,
     h: CipherSuiteHash,
 ) -> Result<EncryptionKeys> {
-    let mut seed = PRF_KEY_EXPANSION_LABEL.as_bytes().to_vec();
-    seed.extend_from_slice(server_random);
-    seed.extend_from_slice(client_random);
-
-    let material = prf_p_hash(
+    let material = prf(
         crypto,
-        master_secret,
-        &seed,
-        (2 * lengths.mac) + (2 * lengths.key) + (2 * lengths.iv),
         h,
+        master_secret,
+        PRF_KEY_EXPANSION_LABEL,
+        &[server_random, client_random],
+        (2 * lengths.mac) + (2 * lengths.key) + (2 * lengths.iv),
     )?;
-    let mut key_material = &material[..];
+    let mut key_material = material.as_ref();
 
     let client_mac_key = key_material[..lengths.mac].to_vec();
     key_material = &key_material[lengths.mac..];
@@ -225,10 +197,7 @@ pub(crate) fn prf_verify_data(
             .hash(CryptoHashAlgorithm::Sha256, handshake_bodies)
             .map_err(|error| Error::Crypto(error.to_string()))?,
     };
-    let mut seed = label.as_bytes().to_vec();
-    seed.extend_from_slice(&result);
-
-    prf_p_hash(crypto, master_secret, &seed, 12, h)
+    prf(crypto, h, master_secret, label, &[&result], 12).map(SecretVec::into_bytes)
 }
 
 pub(crate) fn prf_verify_data_client(
@@ -259,31 +228,4 @@ pub(crate) fn prf_verify_data_server(
         PRF_VERIFY_DATA_SERVER_LABEL,
         h,
     )
-}
-
-// compute the MAC using HMAC-SHA1
-/// Computes the TLS 1.2 record MAC (RFC 5246 section 6.2.3.1) with an already-keyed MAC.
-///
-/// Takes `&mut dyn Mac` rather than a crypto handle plus raw key bytes so the caller keys once
-/// per epoch. Re-deriving the HMAC key schedule per record measured ~2x on the CBC record path.
-pub(crate) fn prf_mac(
-    mac: &mut dyn Mac,
-    epoch: u16,
-    sequence_number: u64,
-    content_type: ContentType,
-    protocol_version: ProtocolVersion,
-    payload: &[u8],
-) -> Result<Vec<u8>> {
-    let mut msg = vec![0u8; 13];
-    msg[..2].copy_from_slice(&epoch.to_be_bytes());
-    msg[2..8].copy_from_slice(&sequence_number.to_be_bytes()[2..]);
-    msg[8] = content_type as u8;
-    msg[9] = protocol_version.major;
-    msg[10] = protocol_version.minor;
-    msg[11..].copy_from_slice(&(payload.len() as u16).to_be_bytes());
-
-    let mut output = vec![0; mac.output_len()];
-    mac.sign(&[&msg, payload], &mut output)
-        .map_err(|error| Error::Crypto(error.to_string()))?;
-    Ok(output)
 }

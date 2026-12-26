@@ -13,6 +13,7 @@ pub const HANDSHAKE_RANDOM_LENGTH: usize = RANDOM_BYTES_LENGTH + 4;
 ///
 /// [RFC 4346 §7.4.1.2]: https://tools.ietf.org/html/rfc4346#section-7.4.1.2
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct HandshakeRandom {
     /// The sender's clock at the time the random was generated.
     pub gmt_unix_time: SystemTime,
@@ -29,7 +30,22 @@ impl Default for HandshakeRandom {
     }
 }
 
+/// The end of the random of a server that selects DTLS 1.2 (`DOWNGRD`, 1) or an older version
+/// (`DOWNGRD`, 0) although it has DTLS 1.3 (RFC 9846 section 4.2.3).
+const DOWNGRADE_TO_DTLS12: [u8; 8] = *b"DOWNGRD\x01";
+const DOWNGRADE_TO_OLDER: [u8; 8] = *b"DOWNGRD\x00";
+
 impl HandshakeRandom {
+    pub(crate) fn mark_downgrade(&mut self) {
+        let start = RANDOM_BYTES_LENGTH - DOWNGRADE_TO_DTLS12.len();
+        self.random_bytes[start..].copy_from_slice(&DOWNGRADE_TO_DTLS12);
+    }
+
+    pub(crate) fn is_downgrade(&self) -> bool {
+        self.random_bytes.ends_with(&DOWNGRADE_TO_DTLS12)
+            || self.random_bytes.ends_with(&DOWNGRADE_TO_OLDER)
+    }
+
     /// The encoded size of this message in bytes.
     pub fn size(&self) -> usize {
         4 + RANDOM_BYTES_LENGTH
@@ -84,5 +100,23 @@ impl HandshakeRandom {
             .fill(&mut self.random_bytes)
             .map_err(|error| shared::error::Error::Crypto(error.to_string()))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod handshake_random_test {
+    use super::*;
+
+    #[test]
+    fn a_downgrade_is_noticed() {
+        let mut random = HandshakeRandom::default();
+        assert!(!random.is_downgrade());
+        for (last, is_downgrade) in [(0, true), (1, true), (2, false)] {
+            random.random_bytes[20..]
+                .copy_from_slice(&[0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, last]);
+            assert_eq!(random.is_downgrade(), is_downgrade, "{last}");
+        }
+        random.mark_downgrade();
+        assert!(random.is_downgrade());
     }
 }

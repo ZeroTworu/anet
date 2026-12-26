@@ -5,8 +5,9 @@ use super::*;
 
 use std::io::{Read, Write};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
 /// Marks the end of the server's first flight. Carries no fields.
+#[non_exhaustive]
 pub struct HandshakeMessageServerHelloDone;
 
 impl HandshakeMessageServerHelloDone {

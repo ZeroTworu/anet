@@ -12,7 +12,7 @@ use crate::client::{Event, RelayedAddr};
 use shared::{TransportContext, TransportMessage, TransportProtocol};
 use stun::textattrs::TextAttribute;
 
-const MAX_RTX_INTERVAL_IN_MS: u64 = 1600;
+const MAX_RTX_INTERVAL: Duration = Duration::from_millis(1600);
 const MAX_RTX_COUNT: u16 = 7; // total 7 requests (Rc)
 /// Ti (RFC 8489 §6.2.2): over a reliable transport a request is sent once, and
 /// this is how long the client waits for its answer.
@@ -93,7 +93,7 @@ pub(crate) struct TransactionConfig {
     pub(crate) local_addr: SocketAddr,
     pub(crate) peer_addr: SocketAddr,
     pub(crate) transport_protocol: TransportProtocol,
-    pub(crate) interval: u64,
+    pub(crate) interval: Duration,
     /// The key the request was signed with, if it was.
     pub(crate) integrity_key: Option<Vec<u8>>,
 }
@@ -107,7 +107,7 @@ pub(crate) struct Transaction {
     pub(crate) peer_addr: SocketAddr,
     pub(crate) transport_protocol: TransportProtocol,
     pub(crate) n_rtx: u16,
-    pub(crate) interval: u64,
+    pub(crate) interval: Duration,
     pub(crate) timeout: Instant,
     pub(crate) transmits: VecDeque<TransportMessage<BytesMut>>,
     /// The key the request was signed with, if it was. Kept for each request, as the credentials
@@ -130,7 +130,7 @@ impl Transaction {
             timeout: if is_reliable(config.transport_protocol) {
                 config.now.add(RELIABLE_TRANSACTION_TIMEOUT)
             } else {
-                config.now.add(Duration::from_millis(config.interval))
+                config.now.add(config.interval)
             },
             transmits: VecDeque::new(),
             integrity_key: config.integrity_key,
@@ -155,14 +155,11 @@ impl Transaction {
                 return;
             }
             self.n_rtx += 1;
-            self.interval *= 2;
-            if self.interval > MAX_RTX_INTERVAL_IN_MS {
-                self.interval = MAX_RTX_INTERVAL_IN_MS;
-            }
+            self.interval = self.interval.saturating_mul(2).min(MAX_RTX_INTERVAL);
 
             self.on_rtx_timeout(now);
 
-            self.timeout = now.add(Duration::from_millis(self.interval));
+            self.timeout = now.add(self.interval);
         }
     }
 
@@ -180,16 +177,11 @@ impl Transaction {
             self.transaction_id, self.peer_addr, self.n_rtx
         );
 
-        self.transmits.push_back(TransportMessage {
+        self.transmits.push_back(TransportMessage::new(
             now,
-            transport: TransportContext {
-                local_addr: self.local_addr,
-                peer_addr: self.peer_addr,
-                transport_protocol: self.transport_protocol,
-                ecn: None,
-            },
-            message: self.raw.clone(),
-        });
+            TransportContext::new(self.local_addr, self.peer_addr, self.transport_protocol),
+            self.raw.clone(),
+        ));
     }
 
     // retries returns the number of retransmission it has made

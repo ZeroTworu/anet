@@ -472,7 +472,7 @@ fn immediate_retransmit_respects_maximum_retransmit_limit() -> TestResult {
         for (ecn, message) in repeat {
             if let Err(err) = server.read(now + Duration::from_millis(i), client_addr, ecn, message)
             {
-                assert!(matches!(err, Error::ErrInvalidFsmTransition));
+                assert!(matches!(err, Error::ErrDeadlineExceeded));
                 hit_limit = true;
                 break;
             }
@@ -695,7 +695,7 @@ fn configured_maximum_retransmit_number_controls_handshake_retry_budget() -> Tes
     let err = zero_retry_client
         .handle_timeout(server_addr, first_deadline)
         .expect_err("zero retries must fail on first timeout");
-    assert!(matches!(err, Error::ErrInvalidFsmTransition));
+    assert!(matches!(err, Error::ErrDeadlineExceeded));
 
     Ok(())
 }

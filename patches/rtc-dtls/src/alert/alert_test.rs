@@ -48,3 +48,23 @@ fn test_alert() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn descriptions_are_read_back() {
+    let mut known = 0;
+    for code_point in 0..=u8::MAX {
+        let description = AlertDescription::from(code_point);
+        if description == AlertDescription::Invalid {
+            assert_eq!(description.to_string(), "Invalid alert description");
+        } else {
+            known += 1;
+            assert_eq!(description as u8, code_point);
+            assert_eq!(
+                description.to_string().to_lowercase(),
+                format!("{description:?}").to_lowercase()
+            );
+        }
+    }
+    // The 28 of RFC 9846 section 6, and 5 which only older versions have.
+    assert_eq!(known, 33);
+}

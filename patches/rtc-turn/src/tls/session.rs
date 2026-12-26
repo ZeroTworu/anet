@@ -18,13 +18,14 @@ pub struct TurnTlsHandshake {
 /// [`take_outgoing`](Self::take_outgoing) returns, including after `decrypt`, which can produce
 /// bytes of its own such as an alert.
 pub struct TurnTlsStream {
-    connection: rustls::ClientConnection,
+    pub(super) connection: rustls::ClientConnection,
     received: Vec<u8>,
     ending: Option<TurnTlsClosed>,
 }
 
 /// What a handshake became after processing bytes from the server.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum HandshakeProgress {
     /// The handshake needs more bytes from the server.
     Pending(TurnTlsHandshake),

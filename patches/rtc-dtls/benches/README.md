@@ -7,7 +7,7 @@ cargo bench --package rtc-dtls --bench record_protection --no-default-features -
 
 `Setup/*` constructs a cipher — provider dispatch, key import, key schedule, and (after G3) keying
 the record MAC. Paid once per DTLS epoch. `Encrypt/*` and `Decrypt/*` protect one 1200-byte record
-on an already-keyed cipher; that is the hot path.
+on an already-keyed cipher; that is the hot path. All of them are for the records of DTLS 1.2.
 
 ## G3 crypto-provider migration: measured impact
 

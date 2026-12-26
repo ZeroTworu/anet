@@ -6,29 +6,26 @@
 // Removed in TLS 1.3 year 2018.
 // RFC 3268 year 2002 https://tools.ietf.org/html/rfc3268
 
-use crypto::{CbcAlgorithm, CbcCipher, HmacAlgorithm, Mac, RTCCryptoProvider, constant_time_eq};
+use crypto::{CbcAlgorithm, HmacAlgorithm, RTCCryptoProvider, Tls12CbcCipher};
 use std::io::Cursor;
 use std::sync::Arc;
 
-use crate::crypto::{authentication_error, crypto_error};
-use crate::prf::*;
+use crate::crypto::{authentication_error, crypto_error, record_header_prefix};
 use crate::record_layer::record_layer_header::*;
 use shared::error::*;
 
 /// AES-CBC encryption with a separate HMAC for DTLS records, holding the per-direction keys.
+///
+/// The provider does the MAC, the padding and the encryption as one operation; what is here is the
+/// layout of the record.
 pub struct CryptoCbc {
     provider: Arc<dyn RTCCryptoProvider>,
-    local_cipher: Box<dyn CbcCipher>,
-    remote_cipher: Box<dyn CbcCipher>,
-    /// Keyed once per epoch. Re-deriving the HMAC key schedule per record measured ~2x
-    /// slower on this path; see `rtc-srtp/benches/README.md` for the equivalent SRTP data.
-    write_mac: Box<dyn Mac>,
-    read_mac: Box<dyn Mac>,
+    local_cipher: Box<dyn Tls12CbcCipher>,
+    remote_cipher: Box<dyn Tls12CbcCipher>,
 }
 
 impl CryptoCbc {
     const BLOCK_SIZE: usize = 16;
-    const MAC_SIZE: usize = 20;
 
     /// Builds the cipher from the local and remote keys and salts.
     pub fn new(
@@ -38,29 +35,18 @@ impl CryptoCbc {
         remote_key: &[u8],
         remote_mac: &[u8],
     ) -> Result<Self> {
-        let local_cipher = provider
-            .crypto()
-            .new_cbc(CbcAlgorithm::Aes256Cbc, local_key)
-            .map_err(crypto_error)?;
-        let remote_cipher = provider
-            .crypto()
-            .new_cbc(CbcAlgorithm::Aes256Cbc, remote_key)
-            .map_err(crypto_error)?;
-        // Key the record MACs once per epoch, alongside the ciphers.
-        let write_mac = provider
-            .crypto()
-            .new_hmac(HmacAlgorithm::Sha1, local_mac)
-            .map_err(crypto_error)?;
-        let read_mac = provider
-            .crypto()
-            .new_hmac(HmacAlgorithm::Sha1, remote_mac)
-            .map_err(crypto_error)?;
+        let new_cipher = |key, mac_key| {
+            provider
+                .crypto()
+                .new_tls12_cbc(CbcAlgorithm::Aes256Cbc, HmacAlgorithm::Sha1, key, mac_key)
+                .map_err(crypto_error)
+        };
+        let local_cipher = new_cipher(local_key, local_mac)?;
+        let remote_cipher = new_cipher(remote_key, remote_mac)?;
         Ok(CryptoCbc {
             provider,
             local_cipher,
-            write_mac,
             remote_cipher,
-            read_mac,
         })
     }
 
@@ -73,30 +59,14 @@ impl CryptoCbc {
         let mut payload = raw[RECORD_LAYER_HEADER_SIZE..].to_vec();
         let raw = &raw[..RECORD_LAYER_HEADER_SIZE];
 
-        // Generate + Append MAC
-        let h = pkt_rlh;
-
-        let mac = prf_mac(
-            self.write_mac.as_mut(),
-            h.epoch,
-            h.sequence_number,
-            h.content_type,
-            h.protocol_version,
-            &payload,
-        )?;
-        payload.extend_from_slice(&mac);
-
-        let padding_len = Self::BLOCK_SIZE - (payload.len() % Self::BLOCK_SIZE);
-        payload.resize(payload.len() + padding_len, (padding_len - 1) as u8);
-
         let mut iv = [0; Self::BLOCK_SIZE];
         self.provider.random().fill(&mut iv).map_err(crypto_error)?;
         self.local_cipher
-            .encrypt_blocks(&iv, &mut payload)
+            .seal(&iv, &record_header_prefix(pkt_rlh), &mut payload)
             .map_err(crypto_error)?;
 
         // Prepend unencrypte header with encrypted payload
-        let mut r = vec![];
+        let mut r = Vec::with_capacity(raw.len() + iv.len() + payload.len());
         r.extend_from_slice(raw);
         r.extend_from_slice(&iv);
         r.extend_from_slice(&payload);
@@ -131,41 +101,12 @@ impl CryptoCbc {
 
         let mut decrypted = body.to_vec();
         self.remote_cipher
-            .decrypt_blocks(iv, &mut decrypted)
+            .open(iv, &record_header_prefix(&h), &mut decrypted)
             .map_err(authentication_error)?;
-
-        let padding_value = decrypted.last().copied().ok_or(Error::ErrInvalidMac)?;
-        let padding_len = padding_value as usize + 1;
-        if padding_len > decrypted.len() {
-            return Err(Error::ErrInvalidMac);
-        }
-        let padding_start = decrypted.len() - padding_len;
-        let expected_padding = vec![padding_value; padding_len];
-        let padding_valid = constant_time_eq(&decrypted[padding_start..], &expected_padding);
-        decrypted.truncate(padding_start);
-
-        if decrypted.len() < Self::MAC_SIZE {
-            return Err(Error::ErrInvalidMac);
-        }
-
-        let recv_mac = &decrypted[decrypted.len() - Self::MAC_SIZE..];
-        let decrypted = &decrypted[0..decrypted.len() - Self::MAC_SIZE];
-        let mac = prf_mac(
-            self.read_mac.as_mut(),
-            h.epoch,
-            h.sequence_number,
-            h.content_type,
-            h.protocol_version,
-            decrypted,
-        )?;
-
-        if !padding_valid || !constant_time_eq(recv_mac, &mac) {
-            return Err(Error::ErrInvalidMac);
-        }
 
         let mut d = Vec::with_capacity(RECORD_LAYER_HEADER_SIZE + decrypted.len());
         d.extend_from_slice(&r[..RECORD_LAYER_HEADER_SIZE]);
-        d.extend_from_slice(decrypted);
+        d.extend_from_slice(&decrypted);
 
         Ok(d)
     }

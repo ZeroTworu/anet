@@ -16,11 +16,26 @@ use stun::xoraddr::*;
 ///
 /// [RFC 5766 Section 14.5](https://www.rfc-editor.org/rfc/rfc5766#section-14.5).
 #[derive(PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub struct RelayedAddress {
     /// The relayed IP address.
     pub ip: IpAddr,
     /// The relayed port.
     pub port: u16,
+}
+
+impl RelayedAddress {
+    /// Sets [`ip`](Self::ip).
+    pub fn with_ip(mut self, ip: IpAddr) -> Self {
+        self.ip = ip;
+        self
+    }
+
+    /// Sets [`port`](Self::port).
+    pub fn with_port(mut self, port: u16) -> Self {
+        self.port = port;
+        self
+    }
 }
 
 impl Default for RelayedAddress {
@@ -44,10 +59,9 @@ impl fmt::Display for RelayedAddress {
 impl Setter for RelayedAddress {
     /// Adds `XOR-PEER-ADDRESS` to message.
     fn add_to(&self, m: &mut Message) -> Result<()> {
-        let a = XorMappedAddress {
-            ip: self.ip,
-            port: self.port,
-        };
+        let a = XorMappedAddress::default()
+            .with_ip(self.ip)
+            .with_port(self.port);
         a.add_to_as(m, ATTR_XOR_RELAYED_ADDRESS)
     }
 }

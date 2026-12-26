@@ -33,6 +33,7 @@ fn test_handshake_message_server_hello() -> Result<()> {
         cipher_suite: CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Gcm_Sha256,
         compression_method: CompressionMethodId::Null,
         extensions: vec![],
+        raw_extensions: vec![],
     };
 
     let mut reader = BufReader::new(raw_server_hello.as_slice());
@@ -52,5 +53,31 @@ fn test_handshake_message_server_hello() -> Result<()> {
         "handshakeMessageServerHello marshal: got {raw:?}, want {raw_server_hello:?}"
     );
 
+    Ok(())
+}
+
+/// A ServerHello that ends with these bytes after the compression method.
+fn server_hello(rest: &[u8]) -> Vec<u8> {
+    let mut raw = vec![0xfe, 0xfd];
+    raw.extend_from_slice(&[0x11; 32]);
+    raw.push(0); // no session ID
+    raw.extend_from_slice(&[0xc0, 0x2b, 0]);
+    raw.extend_from_slice(rest);
+    raw
+}
+
+#[test]
+fn hello_without_extensions_is_accepted() -> Result<()> {
+    let hello = HandshakeMessageServerHello::unmarshal(&mut server_hello(&[]).as_slice())?;
+    assert!(hello.extensions.is_empty());
+    Ok(())
+}
+
+/// RFC 6066 Section 3: a server that used the name answers with an empty extension.
+#[test]
+fn empty_server_name_is_accepted() -> Result<()> {
+    let raw = server_hello(&[0, 8, 0, 0, 0, 0, 0, 23, 0, 0]);
+    let hello = HandshakeMessageServerHello::unmarshal(&mut raw.as_slice())?;
+    assert_eq!(hello.extensions.len(), 1);
     Ok(())
 }

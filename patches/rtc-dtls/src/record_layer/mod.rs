@@ -35,6 +35,7 @@ use std::io::{Read, Write};
 ///
 /// [RFC 4347 §4.1]: https://tools.ietf.org/html/rfc4347#section-4.1
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct RecordLayer {
     /// The record's header.
     pub record_layer_header: RecordLayerHeader,

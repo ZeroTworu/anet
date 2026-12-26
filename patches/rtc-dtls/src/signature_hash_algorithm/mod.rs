@@ -1,271 +1,225 @@
+//! Signature schemes: which algorithm, and which hash, a signature in the handshake is made with.
+
 #[cfg(test)]
 mod signature_hash_algorithm_test;
-
-use std::fmt;
 
 use crate::crypto::*;
 use shared::error::*;
 
-// HashAlgorithm is used to indicate the hash algorithm used
-// https://www.iana.org/assignments/tls-parameters/tls-parameters.xhtml#tls-parameters-18
-// Supported hash hash algorithms
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-/// The hash algorithms that may be paired with a signature algorithm.
+/// A signature scheme, a 16-bit code point in the handshake (RFC 9846 section 4.3.3).
+///
+/// DTLS 1.2 has a hash and a signature algorithm of 8 bits each in its place (RFC 5246 section
+/// 7.4.1.4.1). The code points are chosen so that both read the same on the wire. In DTLS 1.2 an
+/// ECDSA scheme only names the hash: the curve is that of the key.
+///
+/// <https://www.iana.org/assignments/tls-parameters/tls-parameters.xhtml#tls-signaturescheme>
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
-pub enum HashAlgorithm {
-    /// `MD2` (`0`).
-    Md2 = 0, // Blacklisted
-    /// `MD5` (`1`).
-    Md5 = 1, // Blacklisted
-    /// `SHA1` (`2`).
-    Sha1 = 2, // Blacklisted
-    /// `SHA224` (`3`).
-    Sha224 = 3,
-    /// `SHA256` (`4`).
-    Sha256 = 4,
-    /// `SHA384` (`5`).
-    Sha384 = 5,
-    /// `SHA512` (`6`).
-    Sha512 = 6,
-    /// `ED25519` (`8`).
-    Ed25519 = 8,
-    /// An algorithm this crate does not implement.
-    Unsupported,
+pub enum SignatureSchemeId {
+    // RSASSA-PKCS1-v1_5 algorithms.
+    /// `rsa_pkcs1_sha256` (`0x0401`).
+    Pkcs1WithSha256,
+    /// `rsa_pkcs1_sha384` (`0x0501`).
+    Pkcs1WithSha384,
+    /// `rsa_pkcs1_sha512` (`0x0601`).
+    Pkcs1WithSha512,
+
+    // RSASSA-PSS algorithms with public key OID rsaEncryption.
+    /// `rsa_pss_rsae_sha256` (`0x0804`).
+    PssWithSha256,
+    /// `rsa_pss_rsae_sha384` (`0x0805`).
+    PssWithSha384,
+    /// `rsa_pss_rsae_sha512` (`0x0806`).
+    PssWithSha512,
+
+    // ECDSA algorithms. Only constrained to a specific curve in TLS 1.3.
+    /// `ecdsa_secp256r1_sha256` (`0x0403`).
+    EcdsaWithP256AndSha256,
+    /// `ecdsa_secp384r1_sha384` (`0x0503`).
+    EcdsaWithP384AndSha384,
+    /// `ecdsa_secp521r1_sha512` (`0x0603`).
+    EcdsaWithP521AndSha512,
+
+    // EdDSA algorithms.
+    /// `ed25519` (`0x0807`).
+    Ed25519,
+
+    // Legacy signature and hash algorithms for TLS 1.2.
+    /// `rsa_pkcs1_sha1` (`0x0201`).
+    Pkcs1WithSha1,
+    /// `ecdsa_sha1` (`0x0203`).
+    EcdsaWithSha1,
+
+    /// A code point this crate does not know. A peer may offer any, and they are ignored.
+    Unknown(u16),
 }
 
-impl From<u8> for HashAlgorithm {
-    fn from(val: u8) -> Self {
-        match val {
-            0 => HashAlgorithm::Md2,
-            1 => HashAlgorithm::Md5,
-            2 => HashAlgorithm::Sha1,
-            3 => HashAlgorithm::Sha224,
-            4 => HashAlgorithm::Sha256,
-            5 => HashAlgorithm::Sha384,
-            6 => HashAlgorithm::Sha512,
-            8 => HashAlgorithm::Ed25519,
-            _ => HashAlgorithm::Unsupported,
+impl From<u16> for SignatureSchemeId {
+    fn from(code_point: u16) -> Self {
+        match code_point {
+            0x0401 => Self::Pkcs1WithSha256,
+            0x0501 => Self::Pkcs1WithSha384,
+            0x0601 => Self::Pkcs1WithSha512,
+            0x0804 => Self::PssWithSha256,
+            0x0805 => Self::PssWithSha384,
+            0x0806 => Self::PssWithSha512,
+            0x0403 => Self::EcdsaWithP256AndSha256,
+            0x0503 => Self::EcdsaWithP384AndSha384,
+            0x0603 => Self::EcdsaWithP521AndSha512,
+            0x0807 => Self::Ed25519,
+            0x0201 => Self::Pkcs1WithSha1,
+            0x0203 => Self::EcdsaWithSha1,
+            unknown => Self::Unknown(unknown),
         }
     }
 }
 
-impl fmt::Display for HashAlgorithm {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
-            HashAlgorithm::Md2 => write!(f, "md2"),
-            HashAlgorithm::Md5 => write!(f, "md5"), // [RFC3279]
-            HashAlgorithm::Sha1 => write!(f, "sha-1"), // [RFC3279]
-            HashAlgorithm::Sha224 => write!(f, "sha-224"), // [RFC4055]
-            HashAlgorithm::Sha256 => write!(f, "sha-256"), // [RFC4055]
-            HashAlgorithm::Sha384 => write!(f, "sha-384"), // [RFC4055]
-            HashAlgorithm::Sha512 => write!(f, "sha-512"), // [RFC4055]
-            HashAlgorithm::Ed25519 => write!(f, "null"), // [RFC4055]
-            _ => write!(f, "unknown or unsupported hash algorithm"),
+impl From<SignatureSchemeId> for u16 {
+    fn from(scheme: SignatureSchemeId) -> Self {
+        match scheme {
+            SignatureSchemeId::Pkcs1WithSha256 => 0x0401,
+            SignatureSchemeId::Pkcs1WithSha384 => 0x0501,
+            SignatureSchemeId::Pkcs1WithSha512 => 0x0601,
+            SignatureSchemeId::PssWithSha256 => 0x0804,
+            SignatureSchemeId::PssWithSha384 => 0x0805,
+            SignatureSchemeId::PssWithSha512 => 0x0806,
+            SignatureSchemeId::EcdsaWithP256AndSha256 => 0x0403,
+            SignatureSchemeId::EcdsaWithP384AndSha384 => 0x0503,
+            SignatureSchemeId::EcdsaWithP521AndSha512 => 0x0603,
+            SignatureSchemeId::Ed25519 => 0x0807,
+            SignatureSchemeId::Pkcs1WithSha1 => 0x0201,
+            SignatureSchemeId::EcdsaWithSha1 => 0x0203,
+            SignatureSchemeId::Unknown(unknown) => unknown,
         }
     }
 }
 
-impl HashAlgorithm {
-    pub(crate) fn insecure(&self) -> bool {
+impl SignatureSchemeId {
+    /// The scheme of the crypto provider. For ECDSA, that of a key on the curve in the name.
+    pub(crate) fn crypto_scheme(self) -> Result<crypto::SignatureScheme> {
+        match self {
+            Self::Pkcs1WithSha1 => Ok(crypto::SignatureScheme::RsaPkcs1Sha1),
+            Self::Pkcs1WithSha256 => Ok(crypto::SignatureScheme::RsaPkcs1Sha256),
+            Self::Pkcs1WithSha384 => Ok(crypto::SignatureScheme::RsaPkcs1Sha384),
+            Self::Pkcs1WithSha512 => Ok(crypto::SignatureScheme::RsaPkcs1Sha512),
+            Self::PssWithSha256 => Ok(crypto::SignatureScheme::RsaPssRsaeSha256),
+            Self::PssWithSha384 => Ok(crypto::SignatureScheme::RsaPssRsaeSha384),
+            Self::PssWithSha512 => Ok(crypto::SignatureScheme::RsaPssRsaeSha512),
+            Self::EcdsaWithP256AndSha256 => Ok(crypto::SignatureScheme::EcdsaP256Sha256),
+            Self::EcdsaWithP384AndSha384 => Ok(crypto::SignatureScheme::EcdsaP384Sha384),
+            Self::Ed25519 => Ok(crypto::SignatureScheme::Ed25519),
+            Self::EcdsaWithP521AndSha512 | Self::EcdsaWithSha1 | Self::Unknown(_) => {
+                Err(Error::ErrKeySignatureVerifyUnimplemented)
+            }
+        }
+    }
+
+    /// Whether an RSA key makes the signature, by PKCS #1 v1.5 or by PSS.
+    pub(crate) fn is_rsa(self) -> bool {
         matches!(
-            *self,
-            HashAlgorithm::Md2 | HashAlgorithm::Md5 | HashAlgorithm::Sha1
+            self,
+            Self::Pkcs1WithSha1
+                | Self::Pkcs1WithSha256
+                | Self::Pkcs1WithSha384
+                | Self::Pkcs1WithSha512
+                | Self::PssWithSha256
+                | Self::PssWithSha384
+                | Self::PssWithSha512
         )
     }
 
-    pub(crate) fn invalid(&self) -> bool {
-        matches!(*self, HashAlgorithm::Md2)
+    pub(crate) fn is_ecdsa(self) -> bool {
+        matches!(
+            self,
+            Self::EcdsaWithP256AndSha256
+                | Self::EcdsaWithP384AndSha384
+                | Self::EcdsaWithP521AndSha512
+                | Self::EcdsaWithSha1
+        )
     }
-}
 
-// https://www.iana.org/assignments/tls-parameters/tls-parameters.xhtml#tls-parameters-16
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-/// The signature algorithms this crate can verify and produce.
-#[non_exhaustive]
-pub enum SignatureAlgorithm {
-    /// `RSA` (`1`).
-    Rsa = 1,
-    /// `ECDSA` (`3`).
-    Ecdsa = 3,
-    /// `ED25519` (`7`).
-    Ed25519 = 7,
-    /// An algorithm this crate does not implement.
-    Unsupported,
-}
-
-impl From<u8> for SignatureAlgorithm {
-    fn from(val: u8) -> Self {
-        match val {
-            1 => SignatureAlgorithm::Rsa,
-            3 => SignatureAlgorithm::Ecdsa,
-            7 => SignatureAlgorithm::Ed25519,
-            _ => SignatureAlgorithm::Unsupported,
-        }
+    /// Whether a CertificateVerify of DTLS 1.3 may be made with it. The others are only for
+    /// certificates there (RFC 9846 section 4.3.3).
+    pub(crate) fn is_for_dtls13(self) -> bool {
+        matches!(
+            self,
+            Self::PssWithSha256
+                | Self::PssWithSha384
+                | Self::PssWithSha512
+                | Self::EcdsaWithP256AndSha256
+                | Self::EcdsaWithP384AndSha384
+                | Self::EcdsaWithP521AndSha512
+                | Self::Ed25519
+        )
     }
-}
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-/// A signature and hash pair, as negotiated for certificate verification.
-pub struct SignatureHashAlgorithm {
-    /// The hash to digest the signed data with.
-    pub hash: HashAlgorithm,
-    /// The signature algorithm to apply.
-    pub signature: SignatureAlgorithm,
-}
-
-impl SignatureHashAlgorithm {
-    pub(crate) fn crypto_scheme(&self) -> Result<crypto::SignatureScheme> {
-        match (self.signature, self.hash) {
-            (SignatureAlgorithm::Ed25519, _) => Ok(crypto::SignatureScheme::Ed25519),
-            (SignatureAlgorithm::Ecdsa, HashAlgorithm::Sha256) => {
-                Ok(crypto::SignatureScheme::EcdsaP256Sha256)
-            }
-            (SignatureAlgorithm::Ecdsa, HashAlgorithm::Sha384) => {
-                Ok(crypto::SignatureScheme::EcdsaP384Sha384)
-            }
-            (SignatureAlgorithm::Rsa, HashAlgorithm::Sha1) => {
-                Ok(crypto::SignatureScheme::RsaPkcs1Sha1)
-            }
-            (SignatureAlgorithm::Rsa, HashAlgorithm::Sha256) => {
-                Ok(crypto::SignatureScheme::RsaPkcs1Sha256)
-            }
-            (SignatureAlgorithm::Rsa, HashAlgorithm::Sha384) => {
-                Ok(crypto::SignatureScheme::RsaPkcs1Sha384)
-            }
-            (SignatureAlgorithm::Rsa, HashAlgorithm::Sha512) => {
-                Ok(crypto::SignatureScheme::RsaPkcs1Sha512)
-            }
-            _ => Err(Error::ErrKeySignatureVerifyUnimplemented),
-        }
+    fn has_insecure_hash(self) -> bool {
+        matches!(self, Self::Pkcs1WithSha1 | Self::EcdsaWithSha1)
     }
 
     // is_compatible checks that given private key is compatible with the signature scheme.
-    pub(crate) fn is_compatible(&self, private_key: &CryptoPrivateKey) -> bool {
+    pub(crate) fn is_compatible(self, private_key: &CryptoPrivateKey) -> bool {
         self.crypto_scheme()
             .is_ok_and(|scheme| private_key.signing_key.supports(scheme))
     }
 }
 
-pub(crate) fn default_signature_schemes() -> Vec<SignatureHashAlgorithm> {
+/// What is offered in addition when DTLS 1.3 is allowed. An RSA key can sign with nothing else there.
+pub(crate) const RSA_PSS_SCHEMES: [SignatureSchemeId; 3] = [
+    SignatureSchemeId::PssWithSha256,
+    SignatureSchemeId::PssWithSha384,
+    SignatureSchemeId::PssWithSha512,
+];
+
+/// What is offered without [`ConfigBuilder::with_signature_schemes`](crate::config::ConfigBuilder::with_signature_schemes).
+/// RSA-PSS is not among them: only DTLS 1.3 needs it.
+pub(crate) fn default_signature_schemes() -> Vec<SignatureSchemeId> {
     vec![
-        SignatureHashAlgorithm {
-            hash: HashAlgorithm::Sha256,
-            signature: SignatureAlgorithm::Ecdsa,
-        },
-        SignatureHashAlgorithm {
-            hash: HashAlgorithm::Sha384,
-            signature: SignatureAlgorithm::Ecdsa,
-        },
-        SignatureHashAlgorithm {
-            hash: HashAlgorithm::Sha512,
-            signature: SignatureAlgorithm::Ecdsa,
-        },
-        SignatureHashAlgorithm {
-            hash: HashAlgorithm::Sha256,
-            signature: SignatureAlgorithm::Rsa,
-        },
-        SignatureHashAlgorithm {
-            hash: HashAlgorithm::Sha384,
-            signature: SignatureAlgorithm::Rsa,
-        },
-        SignatureHashAlgorithm {
-            hash: HashAlgorithm::Sha512,
-            signature: SignatureAlgorithm::Rsa,
-        },
-        SignatureHashAlgorithm {
-            hash: HashAlgorithm::Ed25519,
-            signature: SignatureAlgorithm::Ed25519,
-        },
+        SignatureSchemeId::EcdsaWithP256AndSha256,
+        SignatureSchemeId::EcdsaWithP384AndSha384,
+        SignatureSchemeId::EcdsaWithP521AndSha512,
+        SignatureSchemeId::Pkcs1WithSha256,
+        SignatureSchemeId::Pkcs1WithSha384,
+        SignatureSchemeId::Pkcs1WithSha512,
+        SignatureSchemeId::Ed25519,
     ]
 }
 
 // select Signature Scheme returns most preferred and compatible scheme.
 pub(crate) fn select_signature_scheme(
-    sigs: &[SignatureHashAlgorithm],
+    schemes: &[SignatureSchemeId],
     private_key: &CryptoPrivateKey,
-) -> Result<SignatureHashAlgorithm> {
-    for ss in sigs {
-        if ss.is_compatible(private_key) {
-            return Ok(*ss);
-        }
-    }
-
-    Err(Error::ErrNoAvailableSignatureSchemes)
+) -> Result<SignatureSchemeId> {
+    schemes
+        .iter()
+        .copied()
+        .find(|scheme| scheme.is_compatible(private_key))
+        .ok_or(Error::ErrNoAvailableSignatureSchemes)
 }
 
-// SignatureScheme identifies a signature algorithm supported by TLS. See
-// RFC 8446, Section 4.2.3.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-/// A TLS signature scheme, which names a signature and hash together ([RFC 8446] §4.2.3).
-#[non_exhaustive]
-pub enum SignatureScheme {
-    // RSASSA-PKCS1-v1_5 algorithms.
-    /// `PKCS1_WITH_SHA256` (`0x0401`).
-    Pkcs1WithSha256 = 0x0401,
-    /// `PKCS1_WITH_SHA384` (`0x0501`).
-    Pkcs1WithSha384 = 0x0501,
-    /// `PKCS1_WITH_SHA512` (`0x0601`).
-    Pkcs1WithSha512 = 0x0601,
-
-    // RSASSA-PSS algorithms with public key OID rsaEncryption.
-    /// `PSS_WITH_SHA256` (`0x0804`).
-    PssWithSha256 = 0x0804,
-    /// `PSS_WITH_SHA384` (`0x0805`).
-    PssWithSha384 = 0x0805,
-    /// `PSS_WITH_SHA512` (`0x0806`).
-    PssWithSha512 = 0x0806,
-
-    // ECDSA algorithms. Only constrained to a specific curve in TLS 1.3.
-    /// `ECDSA_WITH_P256_AND_SHA256` (`0x0403`).
-    EcdsaWithP256AndSha256 = 0x0403,
-    /// `ECDSA_WITH_P384_AND_SHA384` (`0x0503`).
-    EcdsaWithP384AndSha384 = 0x0503,
-    /// `ECDSA_WITH_P521_AND_SHA512` (`0x0603`).
-    EcdsaWithP521AndSha512 = 0x0603,
-
-    // EdDSA algorithms.
-    /// `ED25519` (`0x0807`).
-    Ed25519 = 0x0807,
-
-    // Legacy signature and hash algorithms for TLS 1.2.
-    /// `PKCS1_WITH_SHA1` (`0x0201`).
-    Pkcs1WithSha1 = 0x0201,
-    /// `ECDSA_WITH_SHA1` (`0x0203`).
-    EcdsaWithSha1 = 0x0203,
-}
-
-// parse_signature_schemes translates []tls.SignatureScheme to []signatureHashAlgorithm.
-// It returns default signature scheme list if no SignatureScheme is passed.
+/// The schemes to use for a configuration with `schemes`: the default ones if there are none, and
+/// without those of an insecure hash unless `insecure_hashes`.
 pub(crate) fn parse_signature_schemes(
-    sigs: &[u16],
+    schemes: &[SignatureSchemeId],
     insecure_hashes: bool,
-) -> Result<Vec<SignatureHashAlgorithm>> {
-    if sigs.is_empty() {
+) -> Result<Vec<SignatureSchemeId>> {
+    if schemes.is_empty() {
         return Ok(default_signature_schemes());
     }
-
-    let mut out = vec![];
-    for ss in sigs {
-        let sig: SignatureAlgorithm = ((*ss & 0xFF) as u8).into();
-        if sig == SignatureAlgorithm::Unsupported {
-            return Err(Error::ErrInvalidSignatureAlgorithm);
-        }
-        let h: HashAlgorithm = (((*ss >> 8) & 0xFF) as u8).into();
-        if h == HashAlgorithm::Unsupported || h.invalid() {
-            return Err(Error::ErrInvalidHashAlgorithm);
-        }
-        if h.insecure() && !insecure_hashes {
-            continue;
-        }
-        out.push(SignatureHashAlgorithm {
-            hash: h,
-            signature: sig,
-        })
+    if schemes
+        .iter()
+        .any(|scheme| matches!(scheme, SignatureSchemeId::Unknown(_)))
+    {
+        return Err(Error::ErrInvalidSignatureAlgorithm);
     }
-
-    if out.is_empty() {
+    let schemes: Vec<SignatureSchemeId> = schemes
+        .iter()
+        .copied()
+        .filter(|scheme| insecure_hashes || !scheme.has_insecure_hash())
+        .collect();
+    if schemes.is_empty() {
         Err(Error::ErrNoAvailableSignatureSchemes)
     } else {
-        Ok(out)
+        Ok(schemes)
     }
 }

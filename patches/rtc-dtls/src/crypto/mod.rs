@@ -10,6 +10,8 @@
 #[cfg(test)]
 mod crypto_test;
 
+mod certificate_params;
+mod chain;
 /// AES-CBC with a separate HMAC, for the older CBC suites.
 pub mod crypto_cbc;
 /// AES-CCM authenticated encryption.
@@ -18,28 +20,28 @@ pub mod crypto_ccm;
 pub mod crypto_chacha20;
 /// AES-GCM authenticated encryption.
 pub mod crypto_gcm;
+mod self_signed;
 
-use std::convert::TryFrom;
 use std::sync::Arc;
 
 use der_parser::oid;
 use der_parser::oid::Oid;
 use x509_parser::x509::SubjectPublicKeyInfo;
 
-use rustls::client::danger::ServerCertVerifier;
-use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::server::danger::ClientCertVerifier;
-
 use crypto::{
     PublicKey, PublicKeyEncoding, RTCCrypto, SignatureScheme as CryptoSignatureScheme, SigningKey,
 };
-#[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
-use rcgen::KeyPair;
 
+pub use self::certificate_params::CertificateParams;
+pub(crate) use self::chain::{verify_client_cert, verify_server_cert};
+use self::self_signed::self_sign;
 use crate::curve::named_curve::*;
 use crate::record_layer::record_layer_header::*;
-use crate::signature_hash_algorithm::{HashAlgorithm, SignatureAlgorithm, SignatureHashAlgorithm};
+use crate::signature_hash_algorithm::SignatureSchemeId;
 use shared::error::*;
+
+/// An X.509 certificate in DER, of the `rustls-pki-types` crate.
+pub use rustls::pki_types::CertificateDer;
 
 pub(crate) fn crypto_error(error: crypto::CryptoError) -> Error {
     Error::Crypto(error.to_string())
@@ -59,6 +61,7 @@ fn signature_verification_error(error: crypto::CryptoError) -> Error {
 
 /// A X.509 certificate(s) used to authenticate a DTLS connection.
 #[derive(Clone, PartialEq, Debug)]
+#[non_exhaustive]
 pub struct Certificate {
     /// DER-encoded certificates.
     pub certificate: Vec<CertificateDer<'static>>,
@@ -67,40 +70,58 @@ pub struct Certificate {
 }
 
 impl Certificate {
-    #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
-    /// Generates a self-signed certificate, importing its key into `provider`.
+    /// Generates a self-signed certificate with an ECDSA P-256 key of the provider.
     pub fn generate_self_signed(
         subject_alt_names: impl Into<Vec<String>>,
         crypto: &dyn RTCCrypto,
     ) -> Result<Self> {
-        // Pin P-256, the curve WebRTC peers conventionally use, rather than rely on rcgen's
-        // default, which changed from P-256 to P-384 in 0.14.11.
+        // P-256 is the curve WebRTC peers conventionally use.
         Self::generate_self_signed_with_alg(
             subject_alt_names,
-            &rcgen::PKCS_ECDSA_P256_SHA256,
+            CryptoSignatureScheme::EcdsaP256Sha256,
             crypto,
         )
     }
 
-    #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
-    /// Generates a self-signed certificate with `alg`, importing its key into `provider`.
+    /// Generates a self-signed certificate with a key of the provider for `scheme`.
     pub fn generate_self_signed_with_alg(
         subject_alt_names: impl Into<Vec<String>>,
-        alg: &'static rcgen::SignatureAlgorithm,
+        scheme: CryptoSignatureScheme,
         crypto: &dyn RTCCrypto,
     ) -> Result<Self> {
-        let params = rcgen::CertificateParams::new(subject_alt_names)
-            .map_err(|error| Error::Other(error.to_string()))?;
-        let key_pair =
-            rcgen::KeyPair::generate_for(alg).map_err(|error| Error::Other(error.to_string()))?;
-        let cert = params
-            .self_signed(&key_pair)
-            .map_err(|error| Error::Other(error.to_string()))?;
+        let params = CertificateParams::new(subject_alt_names)?;
+        Self::generate_from_params(params, scheme, crypto)
+    }
 
-        Ok(Certificate {
-            certificate: vec![cert.der().to_owned()],
-            private_key: CryptoPrivateKey::from_key_pair(&key_pair, crypto)?,
-        })
+    /// Generates the self-signed certificate that `params` describes, with a key of the provider
+    /// for `scheme`. Its serial number is made from the hash of the key.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the provider cannot make a key for `scheme`, or if `params` cannot be encoded.
+    pub fn generate_from_params(
+        params: CertificateParams,
+        scheme: CryptoSignatureScheme,
+        crypto: &dyn RTCCrypto,
+    ) -> Result<Self> {
+        let signing_key = crypto.generate_signing_key(scheme).map_err(crypto_error)?;
+        let certificate = self_sign(&params, scheme, signing_key.clone(), Some(crypto))?;
+        Ok(Self::from_signing_key(vec![certificate], signing_key))
+    }
+
+    /// Builds the self-signed certificate that `params` describes around an existing key. Its serial
+    /// number is a part of the public key.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the key cannot sign with `scheme`, or if `params` cannot be encoded.
+    pub fn self_signed(
+        params: CertificateParams,
+        scheme: CryptoSignatureScheme,
+        signing_key: Arc<dyn SigningKey>,
+    ) -> Result<Self> {
+        let certificate = self_sign(&params, scheme, signing_key.clone(), None)?;
+        Ok(Self::from_signing_key(vec![certificate], signing_key))
     }
 
     /// Parses a PEM certificate and imports its PKCS#8 key into `crypto`.
@@ -202,6 +223,7 @@ pub(crate) fn value_key_message(
 
 /// Provider-neutral DTLS signing key.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct CryptoPrivateKey {
     /// Provider-owned signing key. It may be non-exportable.
     pub signing_key: Arc<dyn SigningKey>,
@@ -227,27 +249,6 @@ impl std::fmt::Debug for CryptoPrivateKey {
 }
 
 impl CryptoPrivateKey {
-    /// Imports an rcgen key pair into an explicit provider.
-    #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
-    pub fn from_key_pair(key_pair: &KeyPair, crypto: &dyn RTCCrypto) -> Result<Self> {
-        let serialized_der = key_pair.serialize_der();
-        let scheme = if key_pair.is_compatible(&rcgen::PKCS_ED25519) {
-            CryptoSignatureScheme::Ed25519
-        } else if key_pair.is_compatible(&rcgen::PKCS_ECDSA_P256_SHA256) {
-            CryptoSignatureScheme::EcdsaP256Sha256
-        } else if key_pair.is_compatible(&rcgen::PKCS_ECDSA_P384_SHA384) {
-            CryptoSignatureScheme::EcdsaP384Sha384
-        } else if key_pair.is_compatible(&rcgen::PKCS_RSA_SHA256) {
-            CryptoSignatureScheme::RsaPkcs1Sha256
-        } else {
-            return Err(Error::Other("Unsupported key_pair".to_owned()));
-        };
-        let signing_key = crypto
-            .import_signing_key(scheme, &serialized_der)
-            .map_err(crypto_error)?;
-        Ok(Self { signing_key })
-    }
-
     /// Wraps a provider-neutral, potentially non-exportable signing key.
     pub fn from_signing_key(signing_key: Arc<dyn SigningKey>) -> Self {
         Self { signing_key }
@@ -264,35 +265,34 @@ pub(crate) fn generate_key_signature(
     server_random: &[u8],
     public_key: &[u8],
     named_curve: NamedCurve,
-    algorithm: &SignatureHashAlgorithm,
+    scheme: SignatureSchemeId,
     private_key: &CryptoPrivateKey,
 ) -> Result<Vec<u8>> {
     let msg = value_key_message(client_random, server_random, public_key, named_curve);
     private_key
         .signing_key
-        .sign(algorithm.crypto_scheme()?, &msg)
+        .sign(scheme.crypto_scheme()?, &msg)
         .map_err(crypto_error)
 }
 
 // add OID_ED25519 which is not defined in x509_parser
 /// The X.509 algorithm OID for Ed25519.
-pub const OID_ED25519: Oid<'static> = oid!(1.3.101.112);
+const OID_ED25519: Oid<'static> = oid!(1.3.101.112);
 /// The X.509 algorithm OID for ECDSA with a named curve.
-pub const OID_ECDSA: Oid<'static> = oid!(1.2.840.10045.2.1);
+const OID_ECDSA: Oid<'static> = oid!(1.2.840.10045.2.1);
 /// The X.509 named-curve OID for NIST P-256.
 const OID_EC_P256: Oid<'static> = oid!(1.2.840.10045.3.1.7);
 /// The X.509 named-curve OID for NIST P-384.
 const OID_EC_P384: Oid<'static> = oid!(1.3.132.0.34);
 
-/// Picks the scheme that verifies an ECDSA signature made with `hash` by the key in
-/// `subject_pki`.
+/// Picks the scheme of the provider that verifies an ECDSA signature by the key in `subject_pki`.
 ///
-/// A TLS 1.2 ECDSA signature algorithm names only the hash (RFC 5246 section 7.4.1.4.1), so the
+/// In TLS 1.2 `scheme` names only the hash (RFC 5246 section 7.4.1.4.1), so the
 /// curve has to come from the peer certificate's key: a P-384 key may sign with SHA-256 and a
 /// P-256 key with SHA-384. BoringSSL takes the curve from the key in the same way.
 fn ecdsa_verification_scheme(
     subject_pki: &SubjectPublicKeyInfo<'_>,
-    hash: HashAlgorithm,
+    scheme: SignatureSchemeId,
 ) -> Result<CryptoSignatureScheme> {
     if subject_pki.algorithm.algorithm != OID_ECDSA {
         return Err(Error::ErrKeySignatureMismatch);
@@ -303,11 +303,12 @@ fn ecdsa_verification_scheme(
         .as_ref()
         .and_then(|parameters| parameters.as_oid().ok())
         .ok_or(Error::ErrKeySignatureVerifyUnimplemented)?;
-    match hash {
-        HashAlgorithm::Sha256 if curve == OID_EC_P256 => Ok(CryptoSignatureScheme::EcdsaP256Sha256),
-        HashAlgorithm::Sha384 if curve == OID_EC_P256 => Ok(CryptoSignatureScheme::EcdsaP256Sha384),
-        HashAlgorithm::Sha256 if curve == OID_EC_P384 => Ok(CryptoSignatureScheme::EcdsaP384Sha256),
-        HashAlgorithm::Sha384 if curve == OID_EC_P384 => Ok(CryptoSignatureScheme::EcdsaP384Sha384),
+    use SignatureSchemeId::{EcdsaWithP256AndSha256 as Sha256, EcdsaWithP384AndSha384 as Sha384};
+    match scheme {
+        Sha256 if curve == OID_EC_P256 => Ok(CryptoSignatureScheme::EcdsaP256Sha256),
+        Sha384 if curve == OID_EC_P256 => Ok(CryptoSignatureScheme::EcdsaP256Sha384),
+        Sha256 if curve == OID_EC_P384 => Ok(CryptoSignatureScheme::EcdsaP384Sha256),
+        Sha384 if curve == OID_EC_P384 => Ok(CryptoSignatureScheme::EcdsaP384Sha384),
         _ => Err(Error::ErrKeySignatureVerifyUnimplemented),
     }
 }
@@ -315,7 +316,7 @@ fn ecdsa_verification_scheme(
 fn verify_signature(
     crypto: &dyn crypto::RTCCrypto,
     message: &[u8],
-    hash_algorithm: &SignatureHashAlgorithm,
+    scheme: SignatureSchemeId,
     remote_key_signature: &[u8],
     raw_certificates: &[Vec<u8>],
     insecure_verification: bool,
@@ -327,31 +328,25 @@ fn verify_signature(
     let (_, certificate) = x509_parser::parse_x509_certificate(&raw_certificates[0])
         .map_err(|e| Error::Other(e.to_string()))?;
 
-    let encoding = match hash_algorithm.signature {
-        SignatureAlgorithm::Ed25519 => PublicKeyEncoding::Ed25519Raw,
-        SignatureAlgorithm::Ecdsa => PublicKeyEncoding::EcUncompressedPoint,
-        SignatureAlgorithm::Rsa => PublicKeyEncoding::RsaPkcs1Der,
-        SignatureAlgorithm::Unsupported => return Err(Error::ErrKeySignatureVerifyUnimplemented),
-    };
-    if hash_algorithm.signature == SignatureAlgorithm::Rsa
-        && remote_key_signature.len() < 256
-        && !insecure_verification
-    {
+    if scheme.is_rsa() && remote_key_signature.len() < 256 && !insecure_verification {
         return Err(Error::ErrKeySignatureMismatch);
     }
     let subject_pki = &certificate.tbs_certificate.subject_pki;
-    let scheme = match hash_algorithm.signature {
-        SignatureAlgorithm::Ecdsa => ecdsa_verification_scheme(subject_pki, hash_algorithm.hash)?,
-        _ => hash_algorithm.crypto_scheme()?,
+    let (scheme, encoding) = if scheme.is_ecdsa() {
+        (
+            ecdsa_verification_scheme(subject_pki, scheme)?,
+            PublicKeyEncoding::EcUncompressedPoint,
+        )
+    } else if scheme.is_rsa() {
+        (scheme.crypto_scheme()?, PublicKeyEncoding::RsaPkcs1Der)
+    } else {
+        (scheme.crypto_scheme()?, PublicKeyEncoding::Ed25519Raw)
     };
 
     crypto
         .verify_signature(
             scheme,
-            PublicKey {
-                encoding,
-                bytes: &subject_pki.subject_public_key.data,
-            },
+            PublicKey::new(encoding, &subject_pki.subject_public_key.data),
             message,
             remote_key_signature,
         )
@@ -361,7 +356,7 @@ fn verify_signature(
 pub(crate) fn verify_key_signature(
     crypto: &dyn crypto::RTCCrypto,
     message: &[u8],
-    hash_algorithm: &SignatureHashAlgorithm,
+    scheme: SignatureSchemeId,
     remote_key_signature: &[u8],
     raw_certificates: &[Vec<u8>],
     insecure_verification: bool,
@@ -369,7 +364,7 @@ pub(crate) fn verify_key_signature(
     verify_signature(
         crypto,
         message,
-        hash_algorithm,
+        scheme,
         remote_key_signature,
         raw_certificates,
         insecure_verification,
@@ -386,19 +381,19 @@ pub(crate) fn verify_key_signature(
 // https://tools.ietf.org/html/rfc5246#section-7.3
 pub(crate) fn generate_certificate_verify(
     handshake_bodies: &[u8],
-    algorithm: &SignatureHashAlgorithm,
+    scheme: SignatureSchemeId,
     private_key: &CryptoPrivateKey,
 ) -> Result<Vec<u8>> {
     private_key
         .signing_key
-        .sign(algorithm.crypto_scheme()?, handshake_bodies)
+        .sign(scheme.crypto_scheme()?, handshake_bodies)
         .map_err(crypto_error)
 }
 
 pub(crate) fn verify_certificate_verify(
     crypto: &dyn crypto::RTCCrypto,
     handshake_bodies: &[u8],
-    hash_algorithm: &SignatureHashAlgorithm,
+    scheme: SignatureSchemeId,
     remote_key_signature: &[u8],
     raw_certificates: &[Vec<u8>],
     insecure_verification: bool,
@@ -406,8 +401,37 @@ pub(crate) fn verify_certificate_verify(
     verify_signature(
         crypto,
         handshake_bodies,
-        hash_algorithm,
+        scheme,
         remote_key_signature,
+        raw_certificates,
+        insecure_verification,
+    )
+}
+
+/// Verifies a CertificateVerify of DTLS 1.3, where an ECDSA scheme names the curve of the key as well
+/// (RFC 9846 section 4.3.3).
+pub(crate) fn verify_certificate_verify13(
+    crypto: &dyn crypto::RTCCrypto,
+    content: &[u8],
+    scheme: SignatureSchemeId,
+    signature: &[u8],
+    raw_certificates: &[Vec<u8>],
+    insecure_verification: bool,
+) -> Result<()> {
+    if scheme.is_ecdsa() {
+        let certificate = raw_certificates.first().ok_or(Error::ErrLengthMismatch)?;
+        let (_, certificate) = x509_parser::parse_x509_certificate(certificate)
+            .map_err(|error| Error::Other(error.to_string()))?;
+        let subject_pki = &certificate.tbs_certificate.subject_pki;
+        if ecdsa_verification_scheme(subject_pki, scheme)? != scheme.crypto_scheme()? {
+            return Err(Error::ErrKeySignatureMismatch);
+        }
+    }
+    verify_signature(
+        crypto,
+        content,
+        scheme,
+        signature,
         raw_certificates,
         insecure_verification,
     )
@@ -427,75 +451,34 @@ pub(crate) fn load_certs(raw_certificates: &[Vec<u8>]) -> Result<Vec<Certificate
     Ok(certs)
 }
 
-pub(crate) fn verify_client_cert(
-    raw_certificates: &[Vec<u8>],
-    cert_verifier: &Arc<dyn ClientCertVerifier>,
-) -> Result<Vec<CertificateDer<'static>>> {
-    let chains = load_certs(raw_certificates)?;
-
-    let (end_entity, intermediates) = chains
-        .split_first()
-        .ok_or(Error::ErrClientCertificateRequired)?;
-
-    match cert_verifier.verify_client_cert(
-        end_entity,
-        intermediates,
-        rustls::pki_types::UnixTime::now(),
-    ) {
-        Ok(_) => {}
-        Err(err) => return Err(Error::Other(err.to_string())),
-    };
-
-    Ok(chains)
+/// The 64-bit record number, which in DTLS is the epoch followed by the 48-bit sequence number.
+pub(crate) fn record_number(h: &RecordLayerHeader) -> u64 {
+    (u64::from(h.epoch) << 48) | (h.sequence_number & 0x0000_ffff_ffff_ffff)
 }
 
-pub(crate) fn verify_server_cert(
-    raw_certificates: &[Vec<u8>],
-    cert_verifier: &Arc<dyn ServerCertVerifier>,
-    server_name: &str,
-) -> Result<Vec<CertificateDer<'static>>> {
-    let chains = load_certs(raw_certificates)?;
-    let server_name = match ServerName::try_from(server_name) {
-        Ok(server_name) => server_name,
-        Err(err) => return Err(Error::Other(err.to_string())),
-    };
-
-    let (end_entity, intermediates) = chains
-        .split_first()
-        .ok_or(Error::ErrServerMustHaveCertificate)?;
-    match cert_verifier.verify_server_cert(
-        end_entity,
-        intermediates,
-        &server_name,
-        &[],
-        rustls::pki_types::UnixTime::now(),
-    ) {
-        Ok(_) => {}
-        Err(err) => return Err(Error::Other(err.to_string())),
-    };
-
-    Ok(chains)
-}
-
-/// The explicit nonce of an AES-GCM or AES-CCM record: the record's 64-bit sequence number, which
-/// in DTLS is the epoch followed by the 48-bit sequence number (RFC 6655 section 3).
+/// The explicit nonce of an AES-GCM or AES-CCM record: its record number (RFC 6655 section 3).
 ///
 /// RFC 5288 and RFC 6655 section 3 require it to be distinct for every record under one key, and
 /// RFC 9325 section 7.2.1 recommends the sequence number. A record's epoch and sequence number never
 /// repeat under one key, so neither does this; a random value would repeat by chance.
 pub(crate) fn aead_explicit_nonce(h: &RecordLayerHeader) -> [u8; 8] {
-    ((u64::from(h.epoch) << 48) | (h.sequence_number & 0x0000_ffff_ffff_ffff)).to_be_bytes()
+    record_number(h).to_be_bytes()
+}
+
+/// What the MAC of a record and the additional data of an AEAD record cover before the length of
+/// the content (RFC 5246 sections 6.2.3.1 and 6.2.3.3).
+pub(crate) fn record_header_prefix(h: &RecordLayerHeader) -> [u8; 11] {
+    let mut prefix = [0u8; 11];
+    prefix[..8].copy_from_slice(&record_number(h).to_be_bytes());
+    prefix[8] = h.content_type as u8;
+    prefix[9] = h.protocol_version.major;
+    prefix[10] = h.protocol_version.minor;
+    prefix
 }
 
 pub(crate) fn generate_aead_additional_data(h: &RecordLayerHeader, payload_len: usize) -> [u8; 13] {
     let mut additional_data = [0u8; 13];
-    // SequenceNumber MUST be set first
-    // we only want uint48, clobbering an extra 2 (using uint64, rust doesn't have uint48)
-    additional_data[..8].copy_from_slice(&h.sequence_number.to_be_bytes());
-    additional_data[..2].copy_from_slice(&h.epoch.to_be_bytes());
-    additional_data[8] = h.content_type as u8;
-    additional_data[9] = h.protocol_version.major;
-    additional_data[10] = h.protocol_version.minor;
+    additional_data[..11].copy_from_slice(&record_header_prefix(h));
     additional_data[11..].copy_from_slice(&(payload_len as u16).to_be_bytes());
 
     additional_data
@@ -524,7 +507,7 @@ mod test {
         let provider = crypto::default_provider().map_err(crypto_error)?;
         let cert = Certificate::generate_self_signed_with_alg(
             vec!["webrtc.rs".to_owned()],
-            &rcgen::PKCS_ECDSA_P384_SHA384,
+            CryptoSignatureScheme::EcdsaP384Sha384,
             provider.crypto(),
         )?;
 

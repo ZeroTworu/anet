@@ -203,6 +203,11 @@ impl Flight for Flight0 {
         if let Err(error) = state.local_random.populate(cfg.provider().random()) {
             return Err((None, Some(error)));
         }
+        // Tell a client with DTLS 1.3 that this version was not chosen by an attacker who changed its
+        // ClientHello (RFC 9846 section 4.2.3).
+        if cfg.max_version > DtlsVersion::V1_2 {
+            state.local_random.mark_downgrade();
+        }
 
         Ok(vec![])
     }

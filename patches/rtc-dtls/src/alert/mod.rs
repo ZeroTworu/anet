@@ -2,7 +2,7 @@
 mod alert_test;
 
 use super::content::*;
-use shared::error::Result;
+use shared::error::{Error, Result};
 
 use byteorder::{ReadBytesExt, WriteBytesExt};
 use std::fmt;
@@ -35,7 +35,7 @@ impl From<u8> for AlertLevel {
     }
 }
 
-#[derive(Copy, Clone, PartialEq, Debug)]
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(crate) enum AlertDescription {
     CloseNotify = 0,
     UnexpectedMessage = 10,
@@ -59,10 +59,17 @@ pub(crate) enum AlertDescription {
     ProtocolVersion = 70,
     InsufficientSecurity = 71,
     InternalError = 80,
+    InappropriateFallback = 86,
     UserCanceled = 90,
     NoRenegotiation = 100,
+    MissingExtension = 109,
     UnsupportedExtension = 110,
+    UnrecognizedName = 112,
+    BadCertificateStatusResponse = 113,
     UnknownPskIdentity = 115,
+    CertificateRequired = 116,
+    GeneralError = 117,
+    NoApplicationProtocol = 120,
     Invalid,
 }
 
@@ -91,10 +98,19 @@ impl fmt::Display for AlertDescription {
             AlertDescription::ProtocolVersion => write!(f, "ProtocolVersion"),
             AlertDescription::InsufficientSecurity => write!(f, "InsufficientSecurity"),
             AlertDescription::InternalError => write!(f, "InternalError"),
+            AlertDescription::InappropriateFallback => write!(f, "InappropriateFallback"),
             AlertDescription::UserCanceled => write!(f, "UserCanceled"),
             AlertDescription::NoRenegotiation => write!(f, "NoRenegotiation"),
+            AlertDescription::MissingExtension => write!(f, "MissingExtension"),
             AlertDescription::UnsupportedExtension => write!(f, "UnsupportedExtension"),
+            AlertDescription::UnrecognizedName => write!(f, "UnrecognizedName"),
+            AlertDescription::BadCertificateStatusResponse => {
+                write!(f, "BadCertificateStatusResponse")
+            }
             AlertDescription::UnknownPskIdentity => write!(f, "UnknownPskIdentity"),
+            AlertDescription::CertificateRequired => write!(f, "CertificateRequired"),
+            AlertDescription::GeneralError => write!(f, "GeneralError"),
+            AlertDescription::NoApplicationProtocol => write!(f, "NoApplicationProtocol"),
             _ => write!(f, "Invalid alert description"),
         }
     }
@@ -125,12 +141,43 @@ impl From<u8> for AlertDescription {
             70 => AlertDescription::ProtocolVersion,
             71 => AlertDescription::InsufficientSecurity,
             80 => AlertDescription::InternalError,
+            86 => AlertDescription::InappropriateFallback,
             90 => AlertDescription::UserCanceled,
             100 => AlertDescription::NoRenegotiation,
+            109 => AlertDescription::MissingExtension,
             110 => AlertDescription::UnsupportedExtension,
+            112 => AlertDescription::UnrecognizedName,
+            113 => AlertDescription::BadCertificateStatusResponse,
             115 => AlertDescription::UnknownPskIdentity,
+            116 => AlertDescription::CertificateRequired,
+            117 => AlertDescription::GeneralError,
+            120 => AlertDescription::NoApplicationProtocol,
             _ => AlertDescription::Invalid,
         }
+    }
+}
+
+/// What a peer did wrong, and the alert to end a DTLS 1.3 connection with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProtocolError {
+    pub(crate) description: AlertDescription,
+    pub(crate) reason: &'static str,
+}
+
+pub(crate) type ProtocolResult<T> = std::result::Result<T, ProtocolError>;
+
+impl ProtocolError {
+    pub(crate) const fn new(description: AlertDescription, reason: &'static str) -> Self {
+        Self {
+            description,
+            reason,
+        }
+    }
+}
+
+impl From<ProtocolError> for Error {
+    fn from(error: ProtocolError) -> Self {
+        Error::Other(format!("{}: {}", error.description, error.reason))
     }
 }
 

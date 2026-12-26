@@ -18,7 +18,15 @@ pub const REQUESTED_FAMILY_IPV6: RequestedAddressFamily = RequestedAddressFamily
 /// `RequestedAddressFamily` represents the `REQUESTED-ADDRESS-FAMILY` Attribute as
 /// defined in [RFC 6156 Section 4.1.1](https://www.rfc-editor.org/rfc/rfc6156#section-4.1.1).
 #[derive(Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RequestedAddressFamily(pub u8);
+
+impl RequestedAddressFamily {
+    /// Wraps the value.
+    pub const fn new(value: u8) -> Self {
+        Self(value)
+    }
+}
 
 impl fmt::Display for RequestedAddressFamily {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

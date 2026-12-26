@@ -1,27 +1,74 @@
 use super::*;
 use sansio::Protocol;
 use std::collections::HashSet;
-use std::net::UdpSocket;
+use std::net::{ToSocketAddrs, UdpSocket};
 
 /// Tests may resolve the built-in provider; library code never does.
 fn test_crypto_provider() -> std::sync::Arc<dyn crypto::RTCCryptoProvider> {
     crypto::default_provider().expect("a built-in crypto provider must be enabled for tests")
 }
 
-fn create_listening_test_client(rto_in_ms: u64) -> Result<(UdpSocket, Client)> {
+/// An IPv4 address of a public STUN server.
+fn public_stun_server() -> Result<SocketAddr> {
+    "stun1.l.google.com:19302"
+        .to_socket_addrs()?
+        .find(SocketAddr::is_ipv4)
+        .ok_or_else(|| Error::Other("no IPv4 address".to_owned()))
+}
+
+/// The first retransmission is due after `rto`, and the next ones after twice the time each.
+#[test]
+fn test_rto_is_the_first_retransmission_interval() -> Result<()> {
+    let ms = Duration::from_millis;
+    for (rto, first) in [
+        (None, ms(200)),
+        (Some(Duration::ZERO), ms(200)),
+        (Some(ms(500)), ms(500)),
+    ] {
+        let (_conn, mut client) = create_listening_test_client(rto)?;
+        let now = Instant::now();
+        client.send_binding_request_to(now, addr("127.0.0.1:9"))?;
+        assert_eq!(client.poll_timeout(), Some(now + first), "{rto:?}");
+        client.handle_timeout(now + first)?;
+        assert_eq!(client.poll_timeout(), Some(now + first * 3), "{rto:?}");
+    }
+    Ok(())
+}
+
+/// A socket of one address family cannot send to a server of the other one.
+#[test]
+fn test_a_server_of_another_address_family_is_refused() {
+    let local = ClientConfig::default().with_local_addr(addr("192.0.2.9:50000"));
+    let server = addr("[2001:db8::1]:3478");
+    for config in [
+        ClientConfig {
+            stun_serv_addr: Some(server),
+            ..Default::default()
+        }
+        .with_local_addr(local.local_addr),
+        local.with_turn_serv_addr(server),
+    ] {
+        assert_eq!(
+            Client::new(config, test_crypto_provider()).err(),
+            Some(Error::ErrAddressFamilyMismatch)
+        );
+    }
+}
+
+fn create_listening_test_client(rto: Option<Duration>) -> Result<(UdpSocket, Client)> {
     let udp_socket = UdpSocket::bind("0.0.0.0:0")?;
 
     let client = Client::new(
         ClientConfig {
-            stun_serv_addr: String::new(),
-            turn_serv_addr: String::new(),
+            stun_serv_addr: None,
+            turn_serv_addr: None,
             local_addr: udp_socket.local_addr()?,
             transport_protocol: TransportProtocol::UDP,
             username: String::new(),
             password: String::new(),
             realm: String::new(),
             software: "TEST SOFTWARE".to_owned(),
-            rto_in_ms,
+            rto,
             allocation_refresh_interval_cap: None,
         },
         test_crypto_provider(),
@@ -35,15 +82,15 @@ fn create_listening_test_client_with_stun_serv() -> Result<(UdpSocket, Client)> 
 
     let client = Client::new(
         ClientConfig {
-            stun_serv_addr: "stun1.l.google.com:19302".to_owned(),
-            turn_serv_addr: String::new(),
+            stun_serv_addr: Some(public_stun_server()?),
+            turn_serv_addr: None,
             local_addr: udp_socket.local_addr()?,
             transport_protocol: TransportProtocol::UDP,
             username: String::new(),
             password: String::new(),
             realm: String::new(),
             software: "TEST SOFTWARE".to_owned(),
-            rto_in_ms: 0,
+            rto: None,
             allocation_refresh_interval_cap: None,
         },
         test_crypto_provider(),
@@ -57,7 +104,7 @@ fn create_listening_test_client_with_stun_serv() -> Result<(UdpSocket, Client)> 
 /// owner. See webrtc-rs/webrtc#890.
 #[test]
 fn test_has_transaction_reports_outstanding_requests() -> Result<()> {
-    let (_conn, mut client) = create_listening_test_client(0)?;
+    let (_conn, mut client) = create_listening_test_client(None)?;
     let server = "127.0.0.1:3478".parse::<std::net::SocketAddr>().unwrap();
 
     let unknown = TransactionId::new();
@@ -94,16 +141,11 @@ fn test_client_with_stun_send_binding_request() -> Result<()> {
 
     let mut buffer = vec![0u8; 2048];
     let (n, peer_addr) = conn.recv_from(&mut buffer)?;
-    client.handle_read(TransportMessage {
-        now: Instant::now(),
-        transport: TransportContext {
-            local_addr,
-            peer_addr,
-            transport_protocol: TransportProtocol::UDP,
-            ecn: None,
-        },
-        message: BytesMut::from(&buffer[..n]),
-    })?;
+    client.handle_read(TransportMessage::new(
+        Instant::now(),
+        TransportContext::new(local_addr, peer_addr, TransportProtocol::UDP),
+        BytesMut::from(&buffer[..n]),
+    ))?;
 
     if let Some(event) = client.poll_event() {
         match event {
@@ -119,17 +161,17 @@ fn test_client_with_stun_send_binding_request() -> Result<()> {
 
     assert_eq!(0, client.tr_map.size(), "should be no transaction left");
 
-    client.close()
+    client.close(Instant::now())
 }
 
 #[test]
 fn test_client_with_stun_send_binding_request_to_parallel() -> Result<()> {
     //env_logger::init();
 
-    let (conn, mut client) = create_listening_test_client(0)?;
+    let (conn, mut client) = create_listening_test_client(None)?;
     let local_addr = conn.local_addr()?;
 
-    let to = lookup_host(true, "stun1.l.google.com:19302")?;
+    let to = public_stun_server()?;
 
     let tid1 = client.send_binding_request_to(Instant::now(), to)?;
     let tid2 = client.send_binding_request_to(Instant::now(), to)?;
@@ -140,16 +182,11 @@ fn test_client_with_stun_send_binding_request_to_parallel() -> Result<()> {
     let mut buffer = vec![0u8; 2048];
     for _ in 0..2 {
         let (n, peer_addr) = conn.recv_from(&mut buffer)?;
-        client.handle_read(TransportMessage {
-            now: Instant::now(),
-            transport: TransportContext {
-                local_addr,
-                peer_addr,
-                transport_protocol: TransportProtocol::UDP,
-                ecn: None,
-            },
-            message: BytesMut::from(&buffer[..n]),
-        })?;
+        client.handle_read(TransportMessage::new(
+            Instant::now(),
+            TransportContext::new(local_addr, peer_addr, TransportProtocol::UDP),
+            BytesMut::from(&buffer[..n]),
+        ))?;
     }
 
     let mut tids = HashSet::new();
@@ -167,16 +204,16 @@ fn test_client_with_stun_send_binding_request_to_parallel() -> Result<()> {
     assert!(tids.contains(&tid1));
     assert!(tids.contains(&tid2));
 
-    client.close()
+    client.close(Instant::now())
 }
 
 #[test]
 fn test_client_with_stun_send_binding_request_to_timeout() -> Result<()> {
     //env_logger::init();
 
-    let (conn, mut client) = create_listening_test_client(10)?;
+    let (conn, mut client) = create_listening_test_client(Some(Duration::from_millis(10)))?;
 
-    let to = lookup_host(true, "127.0.0.1:9")?;
+    let to = addr("127.0.0.1:9");
 
     let tid = client.send_binding_request_to(Instant::now(), to)?;
     while let Some(transmit) = client.poll_write() {
@@ -198,7 +235,7 @@ fn test_client_with_stun_send_binding_request_to_timeout() -> Result<()> {
         assert!(false);
     }
 
-    client.close()
+    client.close(Instant::now())
 }
 
 /// The allocation-refresh timer is seeded from the instant passed to `RelayState::new` and
@@ -212,15 +249,15 @@ fn test_relay_refresh_timers_run_on_injected_time() -> Result<()> {
     let udp_socket = UdpSocket::bind("0.0.0.0:0")?;
     let mut client = Client::new(
         ClientConfig {
-            stun_serv_addr: String::new(),
-            turn_serv_addr: "127.0.0.1:3478".to_owned(),
+            stun_serv_addr: None,
+            turn_serv_addr: Some(addr("127.0.0.1:3478")),
             local_addr: udp_socket.local_addr()?,
             transport_protocol: TransportProtocol::UDP,
             username: "user".to_owned(),
             password: "pass".to_owned(),
             realm: "realm".to_owned(),
             software: "TEST SOFTWARE".to_owned(),
-            rto_in_ms: 0,
+            rto: None,
             allocation_refresh_interval_cap: None,
         },
         test_crypto_provider(),
@@ -280,7 +317,7 @@ fn test_relay_refresh_timers_run_on_injected_time() -> Result<()> {
         .expect("the allocation must be refreshed again a half-lifetime later");
     assert_eq!(transmit.now, t(600));
 
-    client.close()
+    client.close(Instant::now())
 }
 
 /// Applications may refresh an otherwise idle allocation more frequently than half its server
@@ -293,15 +330,15 @@ fn test_allocation_refresh_interval_cap_is_applied() -> Result<()> {
     let udp_socket = UdpSocket::bind("0.0.0.0:0")?;
     let mut client = Client::new(
         ClientConfig {
-            stun_serv_addr: String::new(),
-            turn_serv_addr: "127.0.0.1:3478".to_owned(),
+            stun_serv_addr: None,
+            turn_serv_addr: Some(addr("127.0.0.1:3478")),
             local_addr: udp_socket.local_addr()?,
             transport_protocol: TransportProtocol::UDP,
             username: "user".to_owned(),
             password: "pass".to_owned(),
             realm: "realm".to_owned(),
             software: "TEST SOFTWARE".to_owned(),
-            rto_in_ms: 0,
+            rto: None,
             allocation_refresh_interval_cap: Some(Duration::from_secs(30)),
         },
         test_crypto_provider(),
@@ -346,7 +383,7 @@ fn test_allocation_refresh_interval_cap_is_applied() -> Result<()> {
 
     assert_eq!(client.relay(relayed_addr)?.poll_timeout(), Some(t(210)));
 
-    client.close()
+    client.close(Instant::now())
 }
 
 /// Handling an overdue relay timer once must put every refreshed deadline back in the future.
@@ -360,15 +397,15 @@ fn test_overdue_relay_refreshes_are_rescheduled_from_now() -> Result<()> {
     let udp_socket = UdpSocket::bind("0.0.0.0:0")?;
     let mut client = Client::new(
         ClientConfig {
-            stun_serv_addr: String::new(),
-            turn_serv_addr: "127.0.0.1:3478".to_owned(),
+            stun_serv_addr: None,
+            turn_serv_addr: Some(addr("127.0.0.1:3478")),
             local_addr: udp_socket.local_addr()?,
             transport_protocol: TransportProtocol::UDP,
             username: "user".to_owned(),
             password: "pass".to_owned(),
             realm: "realm".to_owned(),
             software: "TEST SOFTWARE".to_owned(),
-            rto_in_ms: 0,
+            rto: None,
             allocation_refresh_interval_cap: None,
         },
         test_crypto_provider(),
@@ -396,7 +433,7 @@ fn test_overdue_relay_refreshes_are_rescheduled_from_now() -> Result<()> {
         "one timeout pass must move the permission and allocation deadlines past now"
     );
 
-    client.close()
+    client.close(Instant::now())
 }
 
 /// A relay whose lifetime has gone to zero must not hand the caller a deadline that never
@@ -427,15 +464,15 @@ fn test_zero_lifetime_relay_does_not_freeze_its_deadline() -> Result<()> {
     let udp_socket = UdpSocket::bind("0.0.0.0:0")?;
     let mut client = Client::new(
         ClientConfig {
-            stun_serv_addr: String::new(),
-            turn_serv_addr: "127.0.0.1:3478".to_owned(),
+            stun_serv_addr: None,
+            turn_serv_addr: Some(addr("127.0.0.1:3478")),
             local_addr: udp_socket.local_addr()?,
             transport_protocol: TransportProtocol::UDP,
             username: "user".to_owned(),
             password: "pass".to_owned(),
             realm: "realm".to_owned(),
             software: "TEST SOFTWARE".to_owned(),
-            rto_in_ms: 0,
+            rto: None,
             allocation_refresh_interval_cap: None,
         },
         test_crypto_provider(),
@@ -486,15 +523,15 @@ fn test_refresh_response_reschedules_shorter_lifetime_from_response_time() -> Re
     let udp_socket = UdpSocket::bind("0.0.0.0:0")?;
     let mut client = Client::new(
         ClientConfig {
-            stun_serv_addr: String::new(),
-            turn_serv_addr: "127.0.0.1:3478".to_owned(),
+            stun_serv_addr: None,
+            turn_serv_addr: Some(addr("127.0.0.1:3478")),
             local_addr: udp_socket.local_addr()?,
             transport_protocol: TransportProtocol::UDP,
             username: "user".to_owned(),
             password: "pass".to_owned(),
             realm: "realm".to_owned(),
             software: "TEST SOFTWARE".to_owned(),
-            rto_in_ms: 0,
+            rto: None,
             allocation_refresh_interval_cap: None,
         },
         test_crypto_provider(),
@@ -543,15 +580,15 @@ fn test_refresh_response_reschedule_applies_interval_cap() -> Result<()> {
     let udp_socket = UdpSocket::bind("0.0.0.0:0")?;
     let mut client = Client::new(
         ClientConfig {
-            stun_serv_addr: String::new(),
-            turn_serv_addr: "127.0.0.1:3478".to_owned(),
+            stun_serv_addr: None,
+            turn_serv_addr: Some(addr("127.0.0.1:3478")),
             local_addr: udp_socket.local_addr()?,
             transport_protocol: TransportProtocol::UDP,
             username: "user".to_owned(),
             password: "pass".to_owned(),
             realm: "realm".to_owned(),
             software: "TEST SOFTWARE".to_owned(),
-            rto_in_ms: 0,
+            rto: None,
             allocation_refresh_interval_cap: Some(Duration::from_secs(20)),
         },
         test_crypto_provider(),
@@ -606,15 +643,15 @@ fn test_zero_lifetime_response_drops_the_relay() -> Result<()> {
     let udp_socket = UdpSocket::bind("0.0.0.0:0")?;
     let mut client = Client::new(
         ClientConfig {
-            stun_serv_addr: String::new(),
-            turn_serv_addr: "127.0.0.1:3478".to_owned(),
+            stun_serv_addr: None,
+            turn_serv_addr: Some(addr("127.0.0.1:3478")),
             local_addr: udp_socket.local_addr()?,
             transport_protocol: TransportProtocol::UDP,
             username: "user".to_owned(),
             password: "pass".to_owned(),
             realm: "realm".to_owned(),
             software: "TEST SOFTWARE".to_owned(),
-            rto_in_ms: 0,
+            rto: None,
             allocation_refresh_interval_cap: None,
         },
         test_crypto_provider(),
@@ -679,15 +716,15 @@ fn test_zero_lifetime_allocate_response_is_an_error() -> Result<()> {
     let udp_socket = UdpSocket::bind("0.0.0.0:0")?;
     let mut client = Client::new(
         ClientConfig {
-            stun_serv_addr: String::new(),
-            turn_serv_addr: "127.0.0.1:3478".to_owned(),
+            stun_serv_addr: None,
+            turn_serv_addr: Some(addr("127.0.0.1:3478")),
             local_addr: udp_socket.local_addr()?,
             transport_protocol: TransportProtocol::UDP,
             username: "user".to_owned(),
             password: "pass".to_owned(),
             realm: "realm".to_owned(),
             software: "TEST SOFTWARE".to_owned(),
-            rto_in_ms: 0,
+            rto: None,
             allocation_refresh_interval_cap: None,
         },
         test_crypto_provider(),
@@ -735,7 +772,7 @@ fn test_zero_lifetime_allocate_response_is_an_error() -> Result<()> {
 fn test_allocate_over_tcp_requests_a_udp_relay() -> Result<()> {
     let mut client = Client::new(
         ClientConfig {
-            turn_serv_addr: "127.0.0.1:3478".to_owned(),
+            turn_serv_addr: Some(addr("127.0.0.1:3478")),
             local_addr: "127.0.0.1:50000".parse().unwrap(),
             transport_protocol: TransportProtocol::TCP,
             ..Default::default()
@@ -767,7 +804,7 @@ fn test_a_request_over_tcp_is_sent_once_and_times_out_at_ti() -> Result<()> {
     let start = Instant::now();
     let mut client = Client::new(
         ClientConfig {
-            turn_serv_addr: "127.0.0.1:3478".to_owned(),
+            turn_serv_addr: Some(addr("127.0.0.1:3478")),
             local_addr: "127.0.0.1:50000".parse().unwrap(),
             transport_protocol: TransportProtocol::TCP,
             ..Default::default()
@@ -810,7 +847,7 @@ fn test_a_request_over_udp_is_still_retransmitted() -> Result<()> {
     let start = Instant::now();
     let mut client = Client::new(
         ClientConfig {
-            turn_serv_addr: "127.0.0.1:3478".to_owned(),
+            turn_serv_addr: Some(addr("127.0.0.1:3478")),
             local_addr: "127.0.0.1:50000".parse().unwrap(),
             transport_protocol: TransportProtocol::UDP,
             ..Default::default()
@@ -841,7 +878,7 @@ fn test_an_allocate_that_is_never_answered_times_out_under_the_id_allocate_retur
         let start = Instant::now();
         let mut client = Client::new(
             ClientConfig {
-                turn_serv_addr: "127.0.0.1:3478".to_owned(),
+                turn_serv_addr: Some(addr("127.0.0.1:3478")),
                 local_addr: "127.0.0.1:50000".parse().unwrap(),
                 transport_protocol,
                 ..Default::default()
@@ -900,7 +937,7 @@ fn test_an_error_reply_without_a_nonce_is_reported_under_the_id_allocate_returne
         let server_addr: SocketAddr = "127.0.0.1:3478".parse().unwrap();
         let mut client = Client::new(
             ClientConfig {
-                turn_serv_addr: server_addr.to_string(),
+                turn_serv_addr: Some(server_addr),
                 local_addr,
                 transport_protocol: TransportProtocol::UDP,
                 ..Default::default()
@@ -918,10 +955,11 @@ fn test_an_error_reply_without_a_nonce_is_reported_under_the_id_allocate_returne
         let mut attributes: Vec<Box<dyn Setter>> = vec![
             Box::new(sent.transaction_id),
             Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_ERROR_RESPONSE)),
-            Box::new(ErrorCodeAttribute {
-                code,
-                reason: b"no".to_vec(),
-            }),
+            Box::new(
+                ErrorCodeAttribute::default()
+                    .with_code(code)
+                    .with_reason(b"no".to_vec()),
+            ),
         ];
         if let Some(nonce) = nonce {
             attributes.push(Box::new(nonce));
@@ -930,16 +968,11 @@ fn test_an_error_reply_without_a_nonce_is_reported_under_the_id_allocate_returne
         let mut reply = Message::new();
         reply.build(&attributes)?;
 
-        client.handle_read(TransportMessage {
-            now: start,
-            transport: TransportContext {
-                local_addr,
-                peer_addr: server_addr,
-                transport_protocol: TransportProtocol::UDP,
-                ecn: None,
-            },
-            message: BytesMut::from(&reply.raw[..]),
-        })?;
+        client.handle_read(TransportMessage::new(
+            start,
+            TransportContext::new(local_addr, server_addr, TransportProtocol::UDP),
+            BytesMut::from(&reply.raw[..]),
+        ))?;
 
         let mut error = None;
         while let Some(event) = client.poll_event() {
@@ -976,7 +1009,7 @@ const STALE_NONCE_PEER: &str = "127.0.0.1:60000";
 fn client_with_allocation(now: Instant) -> Result<(Client, RelayedAddr)> {
     let mut client = Client::new(
         ClientConfig {
-            turn_serv_addr: STALE_NONCE_SERVER.to_owned(),
+            turn_serv_addr: Some(addr(STALE_NONCE_SERVER)),
             local_addr: STALE_NONCE_LOCAL.parse().unwrap(),
             transport_protocol: TransportProtocol::UDP,
             username: "user".to_owned(),
@@ -1038,10 +1071,11 @@ fn answer(
         Box::new(MessageType::new(request.typ.method, class)),
     ];
     if let Some((code, nonce)) = error {
-        setters.push(Box::new(ErrorCodeAttribute {
-            code,
-            reason: b"Stale Nonce".to_vec(),
-        }));
+        setters.push(Box::new(
+            ErrorCodeAttribute::default()
+                .with_code(code)
+                .with_reason(b"Stale Nonce".to_vec()),
+        ));
         setters.push(Box::new(Nonce::new(ATTR_NONCE, nonce.to_owned())));
     }
     setters.append(&mut attributes);
@@ -1052,16 +1086,15 @@ fn answer(
         .add_to(&mut reply)?;
     FINGERPRINT.add_to(&mut reply)?;
 
-    client.handle_read(TransportMessage {
+    client.handle_read(TransportMessage::new(
         now,
-        transport: TransportContext {
-            local_addr: STALE_NONCE_LOCAL.parse().unwrap(),
-            peer_addr: STALE_NONCE_SERVER.parse().unwrap(),
-            transport_protocol: TransportProtocol::UDP,
-            ecn: None,
-        },
-        message: BytesMut::from(&reply.raw[..]),
-    })
+        TransportContext::new(
+            STALE_NONCE_LOCAL.parse().unwrap(),
+            STALE_NONCE_SERVER.parse().unwrap(),
+            TransportProtocol::UDP,
+        ),
+        BytesMut::from(&reply.raw[..]),
+    ))
 }
 
 /// A Refresh rejected with 438 goes out again at once with the new nonce. Waiting for the next
@@ -1523,7 +1556,7 @@ fn test_timed_out_channel_bind_refresh_is_retried_before_the_channel_expires() -
         client.binding_mgr.find_by_addr(&peer).unwrap().state(),
     );
 
-    client.close()
+    client.close(Instant::now())
 }
 
 /// An allocation Refresh that times out must be tried again before the allocation expires.
@@ -1576,7 +1609,7 @@ fn test_timed_out_allocation_refresh_is_retried_before_the_allocation_expires() 
          expired at 600 s"
     );
 
-    client.close()
+    client.close(Instant::now())
 }
 
 /// A keep-alive Refresh that times out is reported as an event carrying its transaction id and
@@ -1615,7 +1648,7 @@ fn test_timed_out_allocation_refresh_is_reported_with_its_transaction_id() -> Re
     assert_eq!(*relayed, relayed_addr);
     assert_eq!(*err, Error::ErrTimeout);
 
-    client.close()
+    client.close(Instant::now())
 }
 
 /// A timer-driven permission refresh that times out is tried again before the next scheduled
@@ -1666,7 +1699,7 @@ fn test_timed_out_permission_refresh_is_retried_and_reported() -> Result<()> {
     assert_eq!(*relayed, relayed_addr);
     assert_eq!(*err, Error::ErrTimeout);
 
-    client.close()
+    client.close(Instant::now())
 }
 
 /// The authenticated retry after a 401 is a new transaction, and RFC 8489 §6 wants every new
@@ -1692,7 +1725,7 @@ fn test_the_authenticated_retry_carries_a_fresh_id_and_reports_under_the_one_all
         let server_addr: SocketAddr = "127.0.0.1:3478".parse().unwrap();
         let mut client = Client::new(
             ClientConfig {
-                turn_serv_addr: server_addr.to_string(),
+                turn_serv_addr: Some(server_addr),
                 local_addr,
                 transport_protocol: TransportProtocol::UDP,
                 username: "user".to_owned(),
@@ -1701,15 +1734,12 @@ fn test_the_authenticated_retry_carries_a_fresh_id_and_reports_under_the_one_all
             },
             test_crypto_provider(),
         )?;
-        let from_server = |message: &Message| TransportMessage {
-            now: start,
-            transport: TransportContext {
-                local_addr,
-                peer_addr: server_addr,
-                transport_protocol: TransportProtocol::UDP,
-                ecn: None,
-            },
-            message: BytesMut::from(&message.raw[..]),
+        let from_server = |message: &Message| {
+            TransportMessage::new(
+                start,
+                TransportContext::new(local_addr, server_addr, TransportProtocol::UDP),
+                BytesMut::from(&message.raw[..]),
+            )
         };
         let decode = |transmit: TransportMessage<BytesMut>| -> Result<Message> {
             let mut sent = Message::new();
@@ -1730,10 +1760,11 @@ fn test_the_authenticated_retry_carries_a_fresh_id_and_reports_under_the_one_all
         challenge.build(&[
             Box::new(anonymous.transaction_id),
             Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_ERROR_RESPONSE)),
-            Box::new(ErrorCodeAttribute {
-                code: CODE_UNAUTHORIZED,
-                reason: b"Unauthorized".to_vec(),
-            }),
+            Box::new(
+                ErrorCodeAttribute::default()
+                    .with_code(CODE_UNAUTHORIZED)
+                    .with_reason(b"Unauthorized".to_vec()),
+            ),
             Box::new(Nonce::new(ATTR_NONCE, "nonce".to_owned())),
             Box::new(Realm::new(ATTR_REALM, "realm".to_owned())),
             Box::new(FINGERPRINT),
@@ -1790,10 +1821,11 @@ fn test_the_authenticated_retry_carries_a_fresh_id_and_reports_under_the_one_all
                 refusal.build(&[
                     Box::new(retry.transaction_id),
                     Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_ERROR_RESPONSE)),
-                    Box::new(ErrorCodeAttribute {
-                        code: CODE_FORBIDDEN,
-                        reason: b"Forbidden".to_vec(),
-                    }),
+                    Box::new(
+                        ErrorCodeAttribute::default()
+                            .with_code(CODE_FORBIDDEN)
+                            .with_reason(b"Forbidden".to_vec()),
+                    ),
                     Box::new(FINGERPRINT),
                 ])?;
                 client.handle_read(from_server(&refusal))?;
@@ -1833,7 +1865,7 @@ fn a_rejected_allocate_reports_its_stun_error_code() -> Result<()> {
     let server_addr: SocketAddr = "127.0.0.1:3478".parse().unwrap();
     let mut client = Client::new(
         ClientConfig {
-            turn_serv_addr: server_addr.to_string(),
+            turn_serv_addr: Some(server_addr),
             local_addr,
             transport_protocol: TransportProtocol::UDP,
             username: "user".to_owned(),
@@ -1842,15 +1874,12 @@ fn a_rejected_allocate_reports_its_stun_error_code() -> Result<()> {
         },
         test_crypto_provider(),
     )?;
-    let from_server = |message: &Message| TransportMessage {
-        now: start,
-        transport: TransportContext {
-            local_addr,
-            peer_addr: server_addr,
-            transport_protocol: TransportProtocol::UDP,
-            ecn: None,
-        },
-        message: BytesMut::from(&message.raw[..]),
+    let from_server = |message: &Message| {
+        TransportMessage::new(
+            start,
+            TransportContext::new(local_addr, server_addr, TransportProtocol::UDP),
+            BytesMut::from(&message.raw[..]),
+        )
     };
     let decode = |transmit: TransportMessage<BytesMut>| -> Result<Message> {
         let mut sent = Message::new();
@@ -1869,10 +1898,11 @@ fn a_rejected_allocate_reports_its_stun_error_code() -> Result<()> {
     challenge.build(&[
         Box::new(anonymous.transaction_id),
         Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_ERROR_RESPONSE)),
-        Box::new(ErrorCodeAttribute {
-            code: CODE_UNAUTHORIZED,
-            reason: b"Unauthorized".to_vec(),
-        }),
+        Box::new(
+            ErrorCodeAttribute::default()
+                .with_code(CODE_UNAUTHORIZED)
+                .with_reason(b"Unauthorized".to_vec()),
+        ),
         Box::new(Nonce::new(ATTR_NONCE, "nonce".to_owned())),
         Box::new(Realm::new(ATTR_REALM, "realm".to_owned())),
         Box::new(FINGERPRINT),
@@ -1888,10 +1918,11 @@ fn a_rejected_allocate_reports_its_stun_error_code() -> Result<()> {
     refusal.build(&[
         Box::new(retry.transaction_id),
         Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_ERROR_RESPONSE)),
-        Box::new(ErrorCodeAttribute {
-            code: CODE_ALLOC_QUOTA_REACHED,
-            reason: b"Allocation Quota Reached".to_vec(),
-        }),
+        Box::new(
+            ErrorCodeAttribute::default()
+                .with_code(CODE_ALLOC_QUOTA_REACHED)
+                .with_reason(b"Allocation Quota Reached".to_vec()),
+        ),
         Box::new(FINGERPRINT),
     ])?;
     client.handle_read(from_server(&refusal))?;
@@ -1914,7 +1945,7 @@ fn a_rejected_anonymous_allocate_reports_its_stun_error_code() -> Result<()> {
     let server_addr: SocketAddr = "127.0.0.1:3478".parse().unwrap();
     let mut client = Client::new(
         ClientConfig {
-            turn_serv_addr: server_addr.to_string(),
+            turn_serv_addr: Some(server_addr),
             local_addr,
             transport_protocol: TransportProtocol::UDP,
             username: "user".to_owned(),
@@ -1937,22 +1968,18 @@ fn a_rejected_anonymous_allocate_reports_its_stun_error_code() -> Result<()> {
     refusal.build(&[
         Box::new(anonymous.transaction_id),
         Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_ERROR_RESPONSE)),
-        Box::new(ErrorCodeAttribute {
-            code: CODE_FORBIDDEN,
-            reason: b"Forbidden".to_vec(),
-        }),
+        Box::new(
+            ErrorCodeAttribute::default()
+                .with_code(CODE_FORBIDDEN)
+                .with_reason(b"Forbidden".to_vec()),
+        ),
         Box::new(FINGERPRINT),
     ])?;
-    client.handle_read(TransportMessage {
-        now: start,
-        transport: TransportContext {
-            local_addr,
-            peer_addr: server_addr,
-            transport_protocol: TransportProtocol::UDP,
-            ecn: None,
-        },
-        message: BytesMut::from(&refusal.raw[..]),
-    })?;
+    client.handle_read(TransportMessage::new(
+        start,
+        TransportContext::new(local_addr, server_addr, TransportProtocol::UDP),
+        BytesMut::from(&refusal.raw[..]),
+    ))?;
 
     match client.poll_event() {
         Some(Event::AllocateError(id, Error::ErrTurnAllocateRejected { code, reason })) => {
@@ -1976,7 +2003,7 @@ fn an_allocate_error_outside_the_stun_range_is_not_a_typed_rejection() -> Result
     for (class, number) in [(7u8, 1u8), (2, 0), (4, 150)] {
         let mut client = Client::new(
             ClientConfig {
-                turn_serv_addr: server_addr.to_string(),
+                turn_serv_addr: Some(server_addr),
                 local_addr,
                 transport_protocol: TransportProtocol::UDP,
                 username: "user".to_owned(),
@@ -2001,16 +2028,11 @@ fn an_allocate_error_outside_the_stun_range_is_not_a_typed_rejection() -> Result
         ])?;
         refusal.add(ATTR_ERROR_CODE, &[0, 0, class, number, b'x']);
         FINGERPRINT.add_to(&mut refusal)?;
-        client.handle_read(TransportMessage {
-            now: start,
-            transport: TransportContext {
-                local_addr,
-                peer_addr: server_addr,
-                transport_protocol: TransportProtocol::UDP,
-                ecn: None,
-            },
-            message: BytesMut::from(&refusal.raw[..]),
-        })?;
+        client.handle_read(TransportMessage::new(
+            start,
+            TransportContext::new(local_addr, server_addr, TransportProtocol::UDP),
+            BytesMut::from(&refusal.raw[..]),
+        ))?;
 
         match client.poll_event() {
             Some(Event::AllocateError(_, err)) => assert!(
@@ -2043,8 +2065,8 @@ impl TestClient {
     fn new() -> Result<Self> {
         let client = Client::new(
             ClientConfig {
-                stun_serv_addr: STUN_SERVER.to_owned(),
-                turn_serv_addr: TURN_SERVER.to_owned(),
+                stun_serv_addr: Some(addr(STUN_SERVER)),
+                turn_serv_addr: Some(addr(TURN_SERVER)),
                 local_addr: addr("192.0.2.9:50000"),
                 username: "user".to_owned(),
                 password: "pass".to_owned(),
@@ -2092,10 +2114,7 @@ impl TestClient {
         challenge.build(&[
             Box::new(request.transaction_id),
             Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_ERROR_RESPONSE)),
-            Box::new(ErrorCodeAttribute {
-                code: stun::error_code::CODE_UNAUTHORIZED,
-                reason: vec![],
-            }),
+            Box::new(ErrorCodeAttribute::default().with_code(stun::error_code::CODE_UNAUTHORIZED)),
             Box::new(Nonce::new(ATTR_NONCE, "nonce".to_owned())),
             Box::new(Realm::new(ATTR_REALM, "realm".to_owned())),
         ])?;
@@ -2115,16 +2134,11 @@ impl TestClient {
     }
 
     fn receive(&mut self, from: &str, data: &[u8]) -> Result<()> {
-        self.client.handle_read(TransportMessage {
-            now: self.now,
-            transport: TransportContext {
-                local_addr: self.client.local_addr,
-                peer_addr: addr(from),
-                transport_protocol: TransportProtocol::UDP,
-                ecn: None,
-            },
-            message: BytesMut::from(data),
-        })
+        self.client.handle_read(TransportMessage::new(
+            self.now,
+            TransportContext::new(self.client.local_addr, addr(from), TransportProtocol::UDP),
+            BytesMut::from(data),
+        ))
     }
 
     /// Everything a forged response could have changed.
@@ -2240,10 +2254,11 @@ fn test_forged_success_responses_are_discarded() -> Result<()> {
         altered[MESSAGE_HEADER_SIZE + 5] ^= 1;
         let mut binding = forged(600);
         binding[1] = Box::new(BINDING_SUCCESS);
-        binding.push(Box::new(XorMappedAddress {
-            ip: addr("203.0.113.1:1").ip(),
-            port: 1,
-        }));
+        binding.push(Box::new(
+            XorMappedAddress::default()
+                .with_ip(addr("203.0.113.1:1").ip())
+                .with_port(1),
+        ));
         let mut binding_error = forged(600);
         binding_error[1] = Box::new(MessageType::new(METHOD_BINDING, CLASS_ERROR_RESPONSE));
         for (name, forged) in [
@@ -2296,10 +2311,9 @@ fn test_error_responses_may_be_unsigned() -> Result<()> {
                 &[
                     Box::new(request.transaction_id),
                     Box::new(MessageType::new(request.typ.method, CLASS_ERROR_RESPONSE)),
-                    Box::new(ErrorCodeAttribute {
-                        code: stun::error_code::CODE_FORBIDDEN,
-                        reason: vec![],
-                    }),
+                    Box::new(
+                        ErrorCodeAttribute::default().with_code(stun::error_code::CODE_FORBIDDEN),
+                    ),
                 ],
                 password,
             );
@@ -2472,10 +2486,7 @@ fn test_server_may_answer_from_another_address() -> Result<()> {
         &[
             Box::new(request.transaction_id),
             Box::new(MessageType::new(request.typ.method, CLASS_ERROR_RESPONSE)),
-            Box::new(ErrorCodeAttribute {
-                code: stun::error_code::CODE_STALE_NONCE,
-                reason: vec![],
-            }),
+            Box::new(ErrorCodeAttribute::default().with_code(stun::error_code::CODE_STALE_NONCE)),
         ],
         None,
     );
@@ -2495,10 +2506,11 @@ fn test_unsigned_responses_need_the_transaction() -> Result<()> {
             &[
                 Box::new(tid),
                 Box::new(BINDING_SUCCESS),
-                Box::new(XorMappedAddress {
-                    ip: addr("203.0.113.1:1").ip(),
-                    port: 1,
-                }),
+                Box::new(
+                    XorMappedAddress::default()
+                        .with_ip(addr("203.0.113.1:1").ip())
+                        .with_port(1),
+                ),
             ],
             None,
         )
@@ -2831,7 +2843,7 @@ impl AllocateHarness {
         Ok(Self {
             client: Client::new(
                 ClientConfig {
-                    turn_serv_addr: ALLOCATE_SERVER.to_owned(),
+                    turn_serv_addr: Some(addr(ALLOCATE_SERVER)),
                     local_addr: addr(ALLOCATE_LOCAL),
                     transport_protocol: TransportProtocol::UDP,
                     username: "user".to_owned(),
@@ -2911,23 +2923,23 @@ impl AllocateHarness {
         all.push(Box::new(FINGERPRINT));
         let mut response = Message::new();
         response.build(&all)?;
-        self.client.handle_read(TransportMessage {
-            now: self.start,
-            transport: TransportContext {
-                local_addr: addr(ALLOCATE_LOCAL),
-                peer_addr: addr(ALLOCATE_SERVER),
-                transport_protocol: TransportProtocol::UDP,
-                ecn: None,
-            },
-            message: BytesMut::from(&response.raw[..]),
-        })
+        self.client.handle_read(TransportMessage::new(
+            self.start,
+            TransportContext::new(
+                addr(ALLOCATE_LOCAL),
+                addr(ALLOCATE_SERVER),
+                TransportProtocol::UDP,
+            ),
+            BytesMut::from(&response.raw[..]),
+        ))
     }
 
     fn error(code: ErrorCode, nonce: Option<&str>) -> Vec<Box<dyn Setter>> {
-        let mut setters: Vec<Box<dyn Setter>> = vec![Box::new(ErrorCodeAttribute {
-            code,
-            reason: b"reason".to_vec(),
-        })];
+        let mut setters: Vec<Box<dyn Setter>> = vec![Box::new(
+            ErrorCodeAttribute::default()
+                .with_code(code)
+                .with_reason(b"reason".to_vec()),
+        )];
         if let Some(nonce) = nonce {
             setters.push(Box::new(Nonce::new(ATTR_NONCE, nonce.to_owned())));
             setters.push(Box::new(Realm::new(ATTR_REALM, "realm".to_owned())));

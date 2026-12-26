@@ -1,4 +1,5 @@
-use crate::conn::*;
+use crate::alert::Alert;
+use crate::conn::v12::Conn12;
 use crate::content::*;
 use shared::error::*;
 
@@ -77,8 +78,25 @@ pub(crate) fn srv_cli_str(is_client: bool) -> String {
     "server".to_owned()
 }
 
-impl DTLSConn {
+impl Conn12 {
+    /// Goes on with the handshake as far as possible. An error ends the connection.
     pub(crate) fn handshake(&mut self, now: Instant) -> Result<()> {
+        let result = self.advance_handshake(now);
+        if result.is_err() {
+            self.fail();
+        }
+        result
+    }
+
+    /// Sends the alert of a flight that cannot be parsed or generated, and gives the error.
+    fn flight_error(&mut self, alert: Option<Alert>, err: Option<Error>) -> Error {
+        if let Some(alert) = alert {
+            self.notify(alert.alert_level, alert.alert_description);
+        }
+        err.unwrap_or_else(|| Error::Other(format!("{} failed", self.current_flight)))
+    }
+
+    fn advance_handshake(&mut self, now: Instant) -> Result<()> {
         loop {
             debug!(
                 "[handshake:{}] {}: {}",
@@ -104,7 +122,8 @@ impl DTLSConn {
                 HandshakeState::Sending => self.send(now)?,
                 HandshakeState::Waiting => self.wait()?,
                 HandshakeState::Finished => self.finish()?,
-                _ => return Err(Error::ErrInvalidFsmTransition),
+                // The peer has not answered any of the retransmissions.
+                HandshakeState::Errored => return Err(Error::ErrDeadlineExceeded),
             };
 
             if previous_handshake_state == self.current_handshake_state
@@ -141,14 +160,7 @@ impl DTLSConn {
                 .generate(&mut self.state, &self.cache, &self.handshake_config);
 
         match result {
-            Err((a, err)) => {
-                if let Some(a) = a {
-                    self.notify(a.alert_level, a.alert_description);
-                }
-                if let Some(err) = err {
-                    return Err(err);
-                }
-            }
+            Err((alert, err)) => return Err(self.flight_error(alert, err)),
             Ok(pkts) => self.flights = Some(pkts),
         };
 
@@ -261,14 +273,11 @@ impl DTLSConn {
                         err
                     );
 
-                    if let Some(alert) = alert {
-                        self.notify(alert.alert_level, alert.alert_description);
+                    // With neither, the flight is only incomplete.
+                    if alert.is_some() || err.is_some() {
+                        return Err(self.flight_error(alert, err));
                     }
-                    if let Some(err) = err {
-                        self.current_retransmit_timer = None;
-                        return Err(err);
-                    }
-                    if alert.is_none() && self.has_complete_repeated_peer_flight() {
+                    if self.has_complete_repeated_peer_flight() {
                         self.repeated_flight_seqs.clear();
                         return Ok(self.trigger_retransmit());
                     }

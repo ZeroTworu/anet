@@ -52,6 +52,7 @@ fn test_handshake_message_client_hello() -> Result<()> {
                 elliptic_curves: vec![NamedCurve::X25519],
             },
         )],
+        raw_extensions: vec![],
     };
 
     let mut reader = BufReader::new(raw_client_hello.as_slice());
@@ -71,5 +72,108 @@ fn test_handshake_message_client_hello() -> Result<()> {
         "handshakeMessageClientHello marshal: got {raw:?}, want {raw_client_hello:?}"
     );
 
+    Ok(())
+}
+
+/// A ClientHello with these encoded parts after the version and the random value.
+fn client_hello(session_id: &[u8], cipher_suites: &[u8], rest: &[u8]) -> Vec<u8> {
+    let mut raw = vec![0xfe, 0xfd];
+    raw.extend_from_slice(&[0x11; 32]);
+    raw.push(session_id.len() as u8);
+    raw.extend_from_slice(session_id);
+    raw.push(0); // no cookie
+    raw.extend_from_slice(&(cipher_suites.len() as u16).to_be_bytes());
+    raw.extend_from_slice(cipher_suites);
+    raw.extend_from_slice(&[1, 0]); // null compression
+    raw.extend_from_slice(rest);
+    raw
+}
+
+const SUPPORTED_GROUPS_X25519: [u8; 10] = [0, 8, 0, 10, 0, 4, 0, 2, 0, 0x1d];
+
+#[test]
+fn session_id_is_skipped() -> Result<()> {
+    for session_id in [&[][..], &[0xc0; 1], &[0xc0; 32]] {
+        let raw = client_hello(session_id, &[0xc0, 0x2b], &SUPPORTED_GROUPS_X25519);
+        let hello = HandshakeMessageClientHello::unmarshal(&mut raw.as_slice())?;
+        assert!(hello.cookie.is_empty());
+        assert_eq!(
+            hello.cipher_suites,
+            [CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Gcm_Sha256]
+        );
+        assert_eq!(hello.extensions.len(), 1);
+    }
+
+    let raw = client_hello(&[0xc0; 33], &[0xc0, 0x2b], &SUPPORTED_GROUPS_X25519);
+    assert!(HandshakeMessageClientHello::unmarshal(&mut raw.as_slice()).is_err());
+    Ok(())
+}
+
+#[test]
+fn odd_cipher_suite_length_is_refused() {
+    let raw = client_hello(&[], &[0xc0, 0x2b, 0xc0], &SUPPORTED_GROUPS_X25519);
+    assert_eq!(
+        HandshakeMessageClientHello::unmarshal(&mut raw.as_slice()),
+        Err(Error::ErrLengthMismatch)
+    );
+}
+
+#[test]
+fn hello_without_extensions_is_accepted() -> Result<()> {
+    let raw = client_hello(&[], &[0xc0, 0x2b], &[]);
+    let hello = HandshakeMessageClientHello::unmarshal(&mut raw.as_slice())?;
+    assert!(hello.extensions.is_empty());
+    Ok(())
+}
+
+#[test]
+fn extension_longer_than_its_block_is_refused() {
+    // An unknown extension that claims 5 bytes, of which the block has 1.
+    let raw = client_hello(&[], &[0xc0, 0x2b], &[0, 5, 0xaa, 0xaa, 0, 5, 0]);
+    assert_eq!(
+        HandshakeMessageClientHello::unmarshal(&mut raw.as_slice()),
+        Err(Error::ErrBufferTooSmall)
+    );
+}
+
+#[test]
+fn malformed_known_extension_is_refused() {
+    for extension in [
+        &[0, 10, 0, 4, 0, 4, 0, 0x1d][..], // supported groups: 4 bytes of groups, but only 2 follow
+        &[0, 14, 0, 0],                    // use_srtp: empty
+        &[0, 0, 0, 0],                     // server_name: empty, which only a server may send
+    ] {
+        let mut block = (extension.len() as u16).to_be_bytes().to_vec();
+        block.extend_from_slice(extension);
+        let raw = client_hello(&[], &[0xc0, 0x2b], &block);
+        assert!(
+            HandshakeMessageClientHello::unmarshal(&mut raw.as_slice()).is_err(),
+            "{extension:?}"
+        );
+    }
+}
+
+#[test]
+fn unknown_extension_is_only_kept_raw() -> Result<()> {
+    let raw = client_hello(
+        &[],
+        &[0xc0, 0x2b],
+        &[0, 13, 0xaa, 0xaa, 0, 1, 0, 0, 10, 0, 4, 0, 2, 0, 0x1d],
+    );
+    let hello = HandshakeMessageClientHello::unmarshal(&mut raw.as_slice())?;
+    assert_eq!(hello.extensions.len(), 1);
+    assert_eq!(
+        hello.raw_extensions,
+        [
+            RawExtension {
+                extension_type: 0xaaaa,
+                data: vec![0],
+            },
+            RawExtension {
+                extension_type: 10,
+                data: vec![0, 2, 0, 0x1d],
+            },
+        ]
+    );
     Ok(())
 }

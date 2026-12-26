@@ -16,7 +16,15 @@ use shared::error::Result;
 ///
 /// [RFC 5766 Section 14.4](https://www.rfc-editor.org/rfc/rfc5766#section-14.4).
 #[derive(Default, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Data(pub Vec<u8>);
+
+impl Data {
+    /// Wraps the value.
+    pub const fn new(value: Vec<u8>) -> Self {
+        Self(value)
+    }
+}
 
 impl Setter for Data {
     /// Adds `DATA` to message.

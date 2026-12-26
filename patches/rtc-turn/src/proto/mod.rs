@@ -44,7 +44,15 @@ use stun::message::*;
 
 /// `Protocol` is IANA assigned protocol number.
 #[derive(PartialEq, Eq, Default, Debug, Clone, Copy, Hash)]
+#[non_exhaustive]
 pub struct Protocol(pub u8);
+
+impl Protocol {
+    /// Wraps the value.
+    pub const fn new(value: u8) -> Self {
+        Self(value)
+    }
+}
 
 /// `PROTO_TCP` is IANA assigned protocol number for TCP.
 pub const PROTO_TCP: Protocol = Protocol(6);

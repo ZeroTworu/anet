@@ -24,7 +24,15 @@ pub const DEFAULT_LIFETIME: Duration = Duration::from_secs(10 * 60);
 ///
 /// [RFC 5766 Section 14.2](https://www.rfc-editor.org/rfc/rfc5766#section-14.2).
 #[derive(Default, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Lifetime(pub Duration);
+
+impl Lifetime {
+    /// Wraps the value.
+    pub const fn new(value: Duration) -> Self {
+        Self(value)
+    }
+}
 
 impl fmt::Display for Lifetime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

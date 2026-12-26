@@ -37,13 +37,12 @@ fn main() {
     let mut receiver = CryptoGcm::new(provider, &remote_key, &remote_iv, &local_key, &local_iv)
         .expect("create receiver cipher");
 
-    let header = RecordLayerHeader {
-        content_type: ContentType::ApplicationData,
-        protocol_version: PROTOCOL_VERSION1_2,
-        epoch: 1,
-        sequence_number: 1,
-        content_len: payload_len as u16,
-    };
+    let header = RecordLayerHeader::default()
+        .with_content_type(ContentType::ApplicationData)
+        .with_protocol_version(PROTOCOL_VERSION1_2)
+        .with_epoch(1)
+        .with_sequence_number(1)
+        .with_content_len(payload_len as u16);
     let mut raw = Vec::with_capacity(13 + payload_len);
     header.marshal(&mut raw).unwrap();
     raw.extend(std::iter::repeat_n(0x5au8, payload_len));

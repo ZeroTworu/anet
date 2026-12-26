@@ -131,10 +131,24 @@ fn test_encryption_keys() -> Result<()> {
         CipherSuiteHash::Sha256,
     )?;
 
+    // `Debug` of the keys does not print them, so compare the fields that can differ first.
     assert_eq!(
-        expected_encryption_keys, keys,
-        "master_secret exp: {expected_encryption_keys:?} actual: {keys:?}",
+        expected_encryption_keys.client_write_key,
+        keys.client_write_key
     );
+    assert_eq!(
+        expected_encryption_keys.server_write_key,
+        keys.server_write_key
+    );
+    assert_eq!(
+        expected_encryption_keys.client_write_iv,
+        keys.client_write_iv
+    );
+    assert_eq!(
+        expected_encryption_keys.server_write_iv,
+        keys.server_write_iv
+    );
+    assert_eq!(expected_encryption_keys, keys);
 
     Ok(())
 }
@@ -278,4 +292,23 @@ fn test_verify_data() -> Result<()> {
     );
 
     Ok(())
+}
+
+#[test]
+fn test_encryption_keys_are_not_printed() {
+    let keys = EncryptionKeys {
+        master_secret: vec![201; 48],
+        client_mac_key: vec![202; 20],
+        server_mac_key: vec![203; 20],
+        client_write_key: vec![204; 16],
+        server_write_key: vec![205; 16],
+        client_write_iv: vec![206; 4],
+        server_write_iv: vec![207; 4],
+    };
+    for text in [format!("{keys:?}"), format!("{keys}")] {
+        for byte in 201..=207 {
+            assert!(!text.contains(&byte.to_string()), "{text}");
+        }
+        assert!(text.contains("master_secret: [REDACTED; 48 bytes]"));
+    }
 }

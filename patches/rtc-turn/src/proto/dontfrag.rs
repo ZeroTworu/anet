@@ -7,6 +7,7 @@ use stun::message::*;
 
 /// `DontFragmentAttr` represents `DONT-FRAGMENT` attribute.
 #[derive(Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DontFragmentAttr;
 
 impl Setter for DontFragmentAttr {

@@ -76,6 +76,15 @@ pub enum CipherSuiteId {
     /// `TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256` (`0xcca9`).
     Tls_Ecdhe_Ecdsa_With_ChaCha20_Poly1305_Sha256 = 0xcca9,
 
+    // DTLS 1.3. They leave the key exchange and the kind of certificate open, and no connection of
+    // this crate can use them yet.
+    /// `TLS_AES_128_GCM_SHA256` (`0x1301`).
+    Tls_Aes_128_Gcm_Sha256 = 0x1301,
+    /// `TLS_AES_256_GCM_SHA384` (`0x1302`).
+    Tls_Aes_256_Gcm_Sha384 = 0x1302,
+    /// `TLS_CHACHA20_POLY1305_SHA256` (`0x1303`).
+    Tls_ChaCha20_Poly1305_Sha256 = 0x1303,
+
     /// A code point this crate does not implement.
     Unsupported,
 }
@@ -112,6 +121,11 @@ impl fmt::Display for CipherSuiteId {
             CipherSuiteId::Tls_Ecdhe_Ecdsa_With_ChaCha20_Poly1305_Sha256 => {
                 write!(f, "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256")
             }
+            CipherSuiteId::Tls_Aes_128_Gcm_Sha256 => write!(f, "TLS_AES_128_GCM_SHA256"),
+            CipherSuiteId::Tls_Aes_256_Gcm_Sha384 => write!(f, "TLS_AES_256_GCM_SHA384"),
+            CipherSuiteId::Tls_ChaCha20_Poly1305_Sha256 => {
+                write!(f, "TLS_CHACHA20_POLY1305_SHA256")
+            }
 
             _ => write!(f, "Unsupported CipherSuiteID"),
         }
@@ -140,6 +154,11 @@ impl From<u16> for CipherSuiteId {
             // CHACHA20_POLY1305_SHA256
             0xcca8 => CipherSuiteId::Tls_Ecdhe_Rsa_With_ChaCha20_Poly1305_Sha256,
             0xcca9 => CipherSuiteId::Tls_Ecdhe_Ecdsa_With_ChaCha20_Poly1305_Sha256,
+
+            // DTLS 1.3
+            0x1301 => CipherSuiteId::Tls_Aes_128_Gcm_Sha256,
+            0x1302 => CipherSuiteId::Tls_Aes_256_Gcm_Sha384,
+            0x1303 => CipherSuiteId::Tls_ChaCha20_Poly1305_Sha256,
 
             _ => CipherSuiteId::Unsupported,
         }
@@ -174,6 +193,9 @@ impl From<&str> for CipherSuiteId {
             "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256" => {
                 CipherSuiteId::Tls_Ecdhe_Ecdsa_With_ChaCha20_Poly1305_Sha256
             }
+            "TLS_AES_128_GCM_SHA256" => CipherSuiteId::Tls_Aes_128_Gcm_Sha256,
+            "TLS_AES_256_GCM_SHA384" => CipherSuiteId::Tls_Aes_256_Gcm_Sha384,
+            "TLS_CHACHA20_POLY1305_SHA256" => CipherSuiteId::Tls_ChaCha20_Poly1305_Sha256,
             _ => CipherSuiteId::Unsupported,
         }
     }
@@ -201,7 +223,10 @@ impl CipherSuiteId {
             | Self::Tls_Ecdhe_Rsa_With_ChaCha20_Poly1305_Sha256 => {
                 CryptoAlgorithm::Aead(AeadAlgorithm::ChaCha20Poly1305)
             }
-            Self::Unsupported => return false,
+            Self::Tls_Aes_128_Gcm_Sha256
+            | Self::Tls_Aes_256_Gcm_Sha384
+            | Self::Tls_ChaCha20_Poly1305_Sha256
+            | Self::Unsupported => return false,
         };
         crypto.supports(CryptoAlgorithm::Hash(HashAlgorithm::Sha256))
             && crypto.supports(CryptoAlgorithm::Hmac(HmacAlgorithm::Sha256))
@@ -220,9 +245,10 @@ pub enum CipherSuiteHash {
 }
 
 impl CipherSuiteHash {
-    pub(crate) fn size(&self) -> usize {
+    /// The HMAC the PRF of the suite is built on.
+    pub(crate) fn hmac_algorithm(&self) -> HmacAlgorithm {
         match *self {
-            CipherSuiteHash::Sha256 => 32,
+            CipherSuiteHash::Sha256 => HmacAlgorithm::Sha256,
         }
     }
 }
@@ -375,5 +401,46 @@ pub(crate) fn parse_cipher_suites(
         Err(Error::ErrNoAvailableCipherSuites)
     } else {
         Ok(filtered_cipher_suites)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_and_code_points_identify_a_suite() {
+        let mut known = 0;
+        for code_point in 0..=u16::MAX {
+            let id = CipherSuiteId::from(code_point);
+            if id == CipherSuiteId::Unsupported {
+                continue;
+            }
+            known += 1;
+            assert_eq!(id as u16, code_point);
+            assert_eq!(CipherSuiteId::from(id.to_string().as_str()), id);
+        }
+        assert_eq!(known, 14);
+    }
+
+    /// The statistics report the name of the ID, where they had that of the suite.
+    #[test]
+    fn a_suite_has_the_name_of_its_id() {
+        let suites = all_cipher_suites();
+        assert_eq!(suites.len(), 11);
+        for suite in suites {
+            assert_eq!(CipherSuite::to_string(&*suite), suite.id().to_string());
+        }
+    }
+
+    #[test]
+    fn suites_of_dtls_1_3_are_not_usable_yet() {
+        let provider = crypto::default_provider().unwrap();
+        for code_point in 0x1301..=0x1303 {
+            let id = CipherSuiteId::from(code_point);
+            assert!(cipher_suite_for_id(id).is_err());
+            assert!(!id.supported_by(provider.crypto()));
+            assert!(parse_cipher_suites(&[id], true, false).is_err());
+        }
     }
 }

@@ -1,10 +1,12 @@
-use crypto::{ActiveKeyExchange, KeyExchangeAlgorithm, RTCCrypto};
+use crypto::{
+    ActiveKeyExchange, CryptoAlgorithm, CryptoError, KeyExchangeAlgorithm, RTCCrypto, SecretVec,
+};
 use shared::error::*;
 
 // https://www.iana.org/assignments/tls-parameters/tls-parameters.xml#tls-parameters-8
 #[repr(u16)]
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-/// The named elliptic curves this crate can perform ECDHE over.
+/// The groups for the key exchange: named elliptic curves, and a hybrid.
 #[non_exhaustive]
 pub enum NamedCurve {
     /// `UNSUPPORTED` (`0x0000`).
@@ -15,6 +17,9 @@ pub enum NamedCurve {
     P384 = 0x0018,
     /// `X25519` (`0x001d`).
     X25519 = 0x001d,
+    /// `X25519MLKEM768` (`0x11ec`, RFC 10024): X25519 together with ML-KEM-768, against attackers
+    /// that record traffic now and have a quantum computer later. DTLS 1.3 only.
+    X25519MlKem768 = 0x11ec,
 }
 
 impl From<u16> for NamedCurve {
@@ -23,6 +28,7 @@ impl From<u16> for NamedCurve {
             0x0017 => NamedCurve::P256,
             0x0018 => NamedCurve::P384,
             0x001d => NamedCurve::X25519,
+            0x11ec => NamedCurve::X25519MlKem768,
             _ => NamedCurve::Unsupported,
         }
     }
@@ -37,23 +43,42 @@ pub struct NamedCurveKeypair {
 
 impl NamedCurveKeypair {
     pub(crate) fn complete(&mut self, peer_public_key: &[u8]) -> Result<Vec<u8>> {
-        let active = self
-            .active
+        self.active
             .take()
-            .ok_or(Error::ErrNamedCurveAndPrivateKeyMismatch)?;
-        active
+            .ok_or(Error::ErrNamedCurveAndPrivateKeyMismatch)?
             .complete(peer_public_key)
             .map(|secret| secret.into_bytes())
             .map_err(|error| Error::Crypto(error.to_string()))
     }
+
+    /// As [`complete`](Self::complete), but tells what is wrong. It works once.
+    pub(crate) fn shared_secret(
+        &mut self,
+        peer_public_key: &[u8],
+    ) -> std::result::Result<SecretVec, CryptoError> {
+        let used = || CryptoError::Provider("the key pair has been used".into());
+        let active = self.active.take().ok_or_else(used)?;
+        active.complete(peer_public_key)
+    }
 }
 
 impl NamedCurve {
+    /// Whether DTLS 1.2 has it.
+    pub(crate) fn is_for_dtls12(self) -> bool {
+        self != Self::X25519MlKem768
+    }
+
+    pub(crate) fn supported_by(self, crypto: &dyn RTCCrypto) -> bool {
+        self.crypto_algorithm()
+            .is_ok_and(|algorithm| crypto.supports(CryptoAlgorithm::KeyExchange(algorithm)))
+    }
+
     pub(crate) const fn crypto_algorithm(self) -> Result<KeyExchangeAlgorithm> {
         match self {
             Self::P256 => Ok(KeyExchangeAlgorithm::P256),
             Self::P384 => Ok(KeyExchangeAlgorithm::P384),
             Self::X25519 => Ok(KeyExchangeAlgorithm::X25519),
+            Self::X25519MlKem768 => Ok(KeyExchangeAlgorithm::X25519MlKem768),
             Self::Unsupported => Err(Error::ErrInvalidNamedCurve),
         }
     }

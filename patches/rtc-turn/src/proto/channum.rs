@@ -29,7 +29,15 @@ pub const MAX_CHANNEL_NUMBER: u16 = 0x4FFF;
 ///
 /// [RFC 5766 Section 14.1](https://www.rfc-editor.org/rfc/rfc5766#section-14.1).
 #[derive(Default, Eq, PartialEq, Debug, Copy, Clone, Hash)]
+#[non_exhaustive]
 pub struct ChannelNumber(pub u16);
+
+impl ChannelNumber {
+    /// Wraps the value.
+    pub const fn new(value: u16) -> Self {
+        Self(value)
+    }
+}
 
 impl fmt::Display for ChannelNumber {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

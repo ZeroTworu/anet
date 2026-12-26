@@ -1,16 +1,9 @@
 use super::flight5::*;
 use super::*;
-use crate::compression_methods::*;
 use crate::config::*;
 use crate::content::*;
-use crate::extension::extension_server_name::*;
-use crate::extension::extension_supported_elliptic_curves::*;
-use crate::extension::extension_supported_point_formats::*;
-use crate::extension::extension_supported_signature_algorithms::*;
-use crate::extension::extension_use_extended_master_secret::*;
 use crate::extension::extension_use_srtp::*;
 use crate::extension::*;
-use crate::handshake::handshake_message_client_hello::*;
 use crate::handshake::handshake_message_server_key_exchange::*;
 use crate::handshake::*;
 use crate::record_layer::record_layer_header::*;
@@ -20,8 +13,6 @@ use shared::error::Error;
 use crate::cipher_suite::cipher_suite_for_id;
 use crate::prf::{prf_pre_master_secret, prf_psk_pre_master_secret};
 use crate::{find_matching_cipher_suite, find_matching_srtp_profile};
-
-use crate::extension::renegotiation_info::ExtensionRenegotiationInfo;
 
 use log::*;
 use std::fmt;
@@ -181,6 +172,19 @@ impl Flight for Flight3 {
                 ));
             }
 
+            // This server knows DTLS 1.3, and we have offered that (RFC 9846 section 4.2.3).
+            if cfg.max_version > DtlsVersion::V1_2 && h.random.is_downgrade() {
+                return Err((
+                    Some(Alert {
+                        alert_level: AlertLevel::Fatal,
+                        alert_description: AlertDescription::IllegalParameter,
+                    }),
+                    Some(Error::Other(
+                        "the DTLS version was downgraded by an attacker".to_owned(),
+                    )),
+                ));
+            }
+
             for extension in &h.extensions {
                 match extension {
                     Extension::UseSrtp(e) => {
@@ -335,63 +339,24 @@ impl Flight for Flight3 {
         &self,
         state: &mut State,
         _cache: &HandshakeCache,
-        cfg: &HandshakeConfig,
+        _cfg: &HandshakeConfig,
     ) -> Result<Vec<Packet>, (Option<Alert>, Option<Error>)> {
-        let mut extensions = vec![
-            Extension::SupportedSignatureAlgorithms(ExtensionSupportedSignatureAlgorithms {
-                signature_hash_algorithms: cfg.local_signature_schemes.clone(),
-            }),
-            Extension::RenegotiationInfo(ExtensionRenegotiationInfo {
-                renegotiated_connection: 0,
-            }),
-        ];
-
-        if cfg.local_psk_callback.is_none() {
-            extensions.extend_from_slice(&[
-                Extension::SupportedEllipticCurves(ExtensionSupportedEllipticCurves {
-                    elliptic_curves: cfg.local_named_curves.clone(),
+        let Some(offer) = &state.client_offer else {
+            return Err((
+                Some(Alert {
+                    alert_level: AlertLevel::Fatal,
+                    alert_description: AlertDescription::InternalError,
                 }),
-                Extension::SupportedPointFormats(ExtensionSupportedPointFormats {
-                    point_formats: vec![ELLIPTIC_CURVE_POINT_FORMAT_UNCOMPRESSED],
-                }),
-            ]);
-        }
-
-        if !cfg.local_srtp_protection_profiles.is_empty() {
-            extensions.push(Extension::UseSrtp(ExtensionUseSrtp {
-                protection_profiles: cfg.local_srtp_protection_profiles.clone(),
-            }));
-        }
-
-        if cfg.extended_master_secret == ExtendedMasterSecretType::Request
-            || cfg.extended_master_secret == ExtendedMasterSecretType::Require
-        {
-            extensions.push(Extension::UseExtendedMasterSecret(
-                ExtensionUseExtendedMasterSecret { supported: true },
+                Some(Error::ErrInvalidFsmTransition),
             ));
-        }
-
-        if !cfg.server_name.is_empty() {
-            extensions.push(Extension::ServerName(ExtensionServerName {
-                server_name: cfg.server_name.clone(),
-            }));
-        }
+        };
+        let hello = offer.hello(&state.cookie);
 
         Ok(vec![Packet {
             record: RecordLayer::new(
                 PROTOCOL_VERSION1_2,
                 0,
-                Content::Handshake(Handshake::new(HandshakeMessage::ClientHello(
-                    HandshakeMessageClientHello {
-                        version: PROTOCOL_VERSION1_2,
-                        random: state.local_random.clone(),
-                        cookie: state.cookie.clone(),
-
-                        cipher_suites: cfg.local_cipher_suites.clone(),
-                        compression_methods: default_compression_methods(),
-                        extensions,
-                    },
-                ))),
+                Content::Handshake(Handshake::new(HandshakeMessage::ClientHello(hello))),
             ),
             should_encrypt: false,
             reset_local_sequence_number: false,
@@ -421,6 +386,16 @@ pub(crate) fn handle_server_key_exchange(
         state.identity_hint.clone_from(&h.identity_hint);
         state.pre_master_secret = prf_psk_pre_master_secret(&psk);
     } else {
+        // The hybrid of DTLS 1.3 may be in our ClientHello, but it is not for this version.
+        if !cfg.local_named_curves.contains(&h.named_curve) {
+            return Err((
+                Some(Alert {
+                    alert_level: AlertLevel::Fatal,
+                    alert_description: AlertDescription::IllegalParameter,
+                }),
+                Some(Error::ErrInvalidNamedCurve),
+            ));
+        }
         let mut local_keypair = match h
             .named_curve
             .generate_keypair_with_crypto(cfg.provider().crypto())

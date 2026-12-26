@@ -16,7 +16,8 @@ use shared::error::*;
 /// * [RFC 5246 §7.1]
 ///
 /// [RFC 5246 §7.1]: https://tools.ietf.org/html/rfc5246#section-7.1
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Default, Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub struct ChangeCipherSpec;
 
 impl ChangeCipherSpec {

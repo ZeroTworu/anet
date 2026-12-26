@@ -1,4 +1,4 @@
-//! DTLS handshake messages.
+//! The handshake messages of DTLS 1.2. Those of DTLS 1.3 are internal.
 //!
 //! Each message type has its own module; [`HandshakeMessage`](crate::handshake::HandshakeMessage) is the parsed union of them and
 //! [`Handshake`](crate::handshake::Handshake) pairs one with its [`HandshakeHeader`](crate::handshake::handshake_header::HandshakeHeader).
@@ -75,6 +75,10 @@ pub enum HandshakeType {
     ServerHello = 2,
     /// `HELLO_VERIFY_REQUEST` (`3`).
     HelloVerifyRequest = 3,
+    /// `NEW_SESSION_TICKET` (`4`), of DTLS 1.3.
+    NewSessionTicket = 4,
+    /// `ENCRYPTED_EXTENSIONS` (`8`), of DTLS 1.3.
+    EncryptedExtensions = 8,
     /// `CERTIFICATE` (`11`).
     Certificate = 11,
     /// `SERVER_KEY_EXCHANGE` (`12`).
@@ -89,6 +93,10 @@ pub enum HandshakeType {
     ClientKeyExchange = 16,
     /// `FINISHED` (`20`).
     Finished = 20,
+    /// `KEY_UPDATE` (`24`), of DTLS 1.3.
+    KeyUpdate = 24,
+    /// `MESSAGE_HASH` (`254`): not sent, but stands for a ClientHello in the transcript of DTLS 1.3.
+    MessageHash = 254,
     #[default]
     /// A handshake type this crate does not recognise.
     Invalid,
@@ -101,6 +109,8 @@ impl fmt::Display for HandshakeType {
             HandshakeType::ClientHello => write!(f, "ClientHello"),
             HandshakeType::ServerHello => write!(f, "ServerHello"),
             HandshakeType::HelloVerifyRequest => write!(f, "HelloVerifyRequest"),
+            HandshakeType::NewSessionTicket => write!(f, "NewSessionTicket"),
+            HandshakeType::EncryptedExtensions => write!(f, "EncryptedExtensions"),
             HandshakeType::Certificate => write!(f, "Certificate"),
             HandshakeType::ServerKeyExchange => write!(f, "ServerKeyExchange"),
             HandshakeType::CertificateRequest => write!(f, "CertificateRequest"),
@@ -108,6 +118,8 @@ impl fmt::Display for HandshakeType {
             HandshakeType::CertificateVerify => write!(f, "CertificateVerify"),
             HandshakeType::ClientKeyExchange => write!(f, "ClientKeyExchange"),
             HandshakeType::Finished => write!(f, "Finished"),
+            HandshakeType::KeyUpdate => write!(f, "KeyUpdate"),
+            HandshakeType::MessageHash => write!(f, "MessageHash"),
             HandshakeType::Invalid => write!(f, "Invalid"),
         }
     }
@@ -120,6 +132,8 @@ impl From<u8> for HandshakeType {
             1 => HandshakeType::ClientHello,
             2 => HandshakeType::ServerHello,
             3 => HandshakeType::HelloVerifyRequest,
+            4 => HandshakeType::NewSessionTicket,
+            8 => HandshakeType::EncryptedExtensions,
             11 => HandshakeType::Certificate,
             12 => HandshakeType::ServerKeyExchange,
             13 => HandshakeType::CertificateRequest,
@@ -127,6 +141,8 @@ impl From<u8> for HandshakeType {
             15 => HandshakeType::CertificateVerify,
             16 => HandshakeType::ClientKeyExchange,
             20 => HandshakeType::Finished,
+            24 => HandshakeType::KeyUpdate,
+            254 => HandshakeType::MessageHash,
             _ => HandshakeType::Invalid,
         }
     }

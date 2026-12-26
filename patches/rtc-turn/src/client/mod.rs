@@ -48,12 +48,11 @@ use crate::proto::peeraddr::*;
 use crate::proto::relayaddr::RelayedAddress;
 use crate::proto::reqtrans::RequestedTransport;
 use shared::error::{Error, Result};
-use shared::util::lookup_host;
 use shared::{TransportContext, TransportMessage, TransportProtocol};
 use stun::error_code::{CODE_STALE_NONCE, CODE_UNAUTHORIZED, ErrorCodeAttribute};
 use stun::fingerprint::FINGERPRINT;
 
-const DEFAULT_RTO_IN_MS: u64 = 200;
+const DEFAULT_RTO: Duration = Duration::from_millis(200);
 const MAX_DATA_BUFFER_SIZE: usize = u16::MAX as usize; // message size limit for Chromium
 const MAX_READ_QUEUE_SIZE: usize = 1024;
 
@@ -124,11 +123,15 @@ enum AllocateState {
 // -: 63500 ms  failed
 
 /// ClientConfig is a bag of config parameters for Client.
+#[non_exhaustive]
 pub struct ClientConfig {
-    /// The STUN server to use for Binding requests, as `host:port`. May be empty.
-    pub stun_serv_addr: String, // STUN server address (e.g. "stun.abc.com:3478")
-    /// The TURN server to allocate from, as `host:port`.
-    pub turn_serv_addr: String, // TURN server address (e.g. "turn.abc.com:3478")
+    /// The STUN server that [`Client::send_binding_request`] sends to, if there is one.
+    ///
+    /// The client does no I/O, so the application looks up the name of the server.
+    pub stun_serv_addr: Option<SocketAddr>,
+    /// The TURN server to allocate from, of the same address family as
+    /// [`local_addr`](Self::local_addr).
+    pub turn_serv_addr: Option<SocketAddr>,
     /// The local address the client sends from.
     pub local_addr: SocketAddr,
     /// Whether to reach the server over UDP or TCP.
@@ -141,8 +144,9 @@ pub struct ClientConfig {
     pub realm: String,
     /// An optional `SOFTWARE` attribute value, sent for diagnostics.
     pub software: String,
-    /// The initial retransmission timeout in milliseconds; each retry doubles it.
-    pub rto_in_ms: u64,
+    /// The initial retransmission timeout; each retry doubles it. `None` is the default of 200 ms,
+    /// and so is zero.
+    pub rto: Option<Duration>,
     /// Optional upper bound for the interval between allocation Refresh requests.
     ///
     /// By default, allocations are refreshed at half the lifetime advertised by the server.
@@ -151,18 +155,83 @@ pub struct ClientConfig {
     pub allocation_refresh_interval_cap: Option<Duration>,
 }
 
+impl ClientConfig {
+    /// Sets [`stun_serv_addr`](Self::stun_serv_addr).
+    pub fn with_stun_serv_addr(mut self, stun_serv_addr: SocketAddr) -> Self {
+        self.stun_serv_addr = Some(stun_serv_addr);
+        self
+    }
+
+    /// Sets [`turn_serv_addr`](Self::turn_serv_addr).
+    pub fn with_turn_serv_addr(mut self, turn_serv_addr: SocketAddr) -> Self {
+        self.turn_serv_addr = Some(turn_serv_addr);
+        self
+    }
+
+    /// Sets [`local_addr`](Self::local_addr).
+    pub fn with_local_addr(mut self, local_addr: SocketAddr) -> Self {
+        self.local_addr = local_addr;
+        self
+    }
+
+    /// Sets [`transport_protocol`](Self::transport_protocol).
+    pub fn with_transport_protocol(mut self, transport_protocol: TransportProtocol) -> Self {
+        self.transport_protocol = transport_protocol;
+        self
+    }
+
+    /// Sets [`username`](Self::username).
+    pub fn with_username(mut self, username: String) -> Self {
+        self.username = username;
+        self
+    }
+
+    /// Sets [`password`](Self::password).
+    pub fn with_password(mut self, password: String) -> Self {
+        self.password = password;
+        self
+    }
+
+    /// Sets [`realm`](Self::realm).
+    pub fn with_realm(mut self, realm: String) -> Self {
+        self.realm = realm;
+        self
+    }
+
+    /// Sets [`software`](Self::software).
+    pub fn with_software(mut self, software: String) -> Self {
+        self.software = software;
+        self
+    }
+
+    /// Sets [`rto`](Self::rto).
+    pub fn with_rto(mut self, rto: Duration) -> Self {
+        self.rto = Some(rto);
+        self
+    }
+
+    /// Sets [`allocation_refresh_interval_cap`](Self::allocation_refresh_interval_cap).
+    pub fn with_allocation_refresh_interval_cap(
+        mut self,
+        allocation_refresh_interval_cap: Duration,
+    ) -> Self {
+        self.allocation_refresh_interval_cap = Some(allocation_refresh_interval_cap);
+        self
+    }
+}
+
 impl Default for ClientConfig {
     fn default() -> Self {
         Self {
-            stun_serv_addr: "".to_string(),
-            turn_serv_addr: "".to_string(),
+            stun_serv_addr: None,
+            turn_serv_addr: None,
             local_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
             transport_protocol: Default::default(),
             username: "".to_string(),
             password: "".to_string(),
             realm: "".to_string(),
             software: "".to_string(),
-            rto_in_ms: 0,
+            rto: None,
             allocation_refresh_interval_cap: None,
         }
     }
@@ -184,7 +253,7 @@ pub struct Client {
     software: Software,
     tr_map: TransactionMap,
     binding_mgr: BindingManager,
-    rto_in_ms: u64,
+    rto: Duration,
     allocation_refresh_interval_cap: Option<Duration>,
 
     relays: HashMap<RelayedAddr, RelayState>,
@@ -210,29 +279,25 @@ impl Client {
     /// Returns a new TURN client.
     ///
     /// The crypto provider is supplied by the caller; this crate never resolves a default.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ErrAddressFamilyMismatch`] if a server and the local address are not both IPv4 or
+    /// both IPv6.
     pub fn new(config: ClientConfig, crypto_provider: Arc<dyn RTCCryptoProvider>) -> Result<Self> {
-        let stun_serv_addr = if config.stun_serv_addr.is_empty() {
-            None
-        } else {
-            Some(lookup_host(
-                config.local_addr.is_ipv4(),
-                config.stun_serv_addr.as_str(),
-            )?)
-        };
-
-        let turn_serv_addr = if config.turn_serv_addr.is_empty() {
-            None
-        } else {
-            Some(lookup_host(
-                config.local_addr.is_ipv4(),
-                config.turn_serv_addr.as_str(),
-            )?)
-        };
+        for server in [config.stun_serv_addr, config.turn_serv_addr]
+            .into_iter()
+            .flatten()
+        {
+            if server.is_ipv4() != config.local_addr.is_ipv4() {
+                return Err(Error::ErrAddressFamilyMismatch);
+            }
+        }
 
         Ok(Client {
             crypto_provider: crypto_provider.clone(),
-            stun_serv_addr,
-            turn_serv_addr,
+            stun_serv_addr: config.stun_serv_addr,
+            turn_serv_addr: config.turn_serv_addr,
             turn_serv_alias: None,
             local_addr: config.local_addr,
             transport_protocol: config.transport_protocol,
@@ -242,11 +307,10 @@ impl Client {
             software: Software::new(ATTR_SOFTWARE, config.software),
             tr_map: TransactionMap::new(),
             binding_mgr: BindingManager::new(),
-            rto_in_ms: if config.rto_in_ms != 0 {
-                config.rto_in_ms
-            } else {
-                DEFAULT_RTO_IN_MS
-            },
+            rto: config
+                .rto
+                .filter(|rto| !rto.is_zero())
+                .unwrap_or(DEFAULT_RTO),
             allocation_refresh_interval_cap: config.allocation_refresh_interval_cap,
             relays: HashMap::new(),
             transmits: VecDeque::new(),
@@ -512,7 +576,7 @@ impl Client {
     /// a response is.
     ///
     /// Such a host calls this to route a response, rather than guessing from the peer address and
-    /// handing it to a client that will silently discard it — [`handle_read`](Self::handle_read)
+    /// handing it to a client that will silently discard it — [`handle_read`](sansio::Protocol::handle_read)
     /// drops a response with no matching transaction, as it must.
     ///
     /// Applies to responses only. TURN ChannelData carries no transaction ID at all, and
@@ -925,16 +989,11 @@ impl Client {
 
     /// WriteTo sends data to the specified destination using the base socket.
     fn write_to(&mut self, now: Instant, data: &[u8], remote: SocketAddr) {
-        self.transmits.push_back(TransportMessage {
+        self.transmits.push_back(TransportMessage::new(
             now,
-            transport: TransportContext {
-                local_addr: self.local_addr,
-                peer_addr: remote,
-                transport_protocol: self.transport_protocol,
-                ecn: None,
-            },
-            message: BytesMut::from(data),
-        });
+            TransportContext::new(self.local_addr, remote, self.transport_protocol),
+            BytesMut::from(data),
+        ));
     }
 
     /// Undoes the state a request that ran out of retransmissions left waiting on its answer, so
@@ -988,7 +1047,7 @@ impl Client {
             local_addr: self.local_addr,
             peer_addr: to,
             transport_protocol: self.transport_protocol,
-            interval: self.rto_in_ms,
+            interval: self.rto,
             integrity_key,
         });
 

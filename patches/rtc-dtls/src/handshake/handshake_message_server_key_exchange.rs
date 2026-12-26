@@ -18,7 +18,7 @@ pub struct HandshakeMessageServerKeyExchange {
     pub(crate) elliptic_curve_type: EllipticCurveType,
     pub(crate) named_curve: NamedCurve,
     pub(crate) public_key: Vec<u8>,
-    pub(crate) algorithm: SignatureHashAlgorithm,
+    pub(crate) algorithm: SignatureSchemeId,
     pub(crate) signature: Vec<u8>,
 }
 
@@ -55,8 +55,7 @@ impl HandshakeMessageServerKeyExchange {
         writer.write_u8(self.public_key.len() as u8)?;
         writer.write_all(&self.public_key)?;
 
-        writer.write_u8(self.algorithm.hash as u8)?;
-        writer.write_u8(self.algorithm.signature as u8)?;
+        writer.write_u16::<BigEndian>(self.algorithm.into())?;
 
         writer.write_u16::<BigEndian>(self.signature.len() as u16)?;
         writer.write_all(&self.signature)?;
@@ -86,10 +85,7 @@ impl HandshakeMessageServerKeyExchange {
                 elliptic_curve_type: EllipticCurveType::Unsupported,
                 named_curve: NamedCurve::Unsupported,
                 public_key: vec![],
-                algorithm: SignatureHashAlgorithm {
-                    hash: HashAlgorithm::Unsupported,
-                    signature: SignatureAlgorithm::Unsupported,
-                },
+                algorithm: SignatureSchemeId::Unknown(0),
                 signature: vec![],
             });
         }
@@ -110,18 +106,12 @@ impl HandshakeMessageServerKeyExchange {
             return Err(Error::ErrBufferTooSmall);
         }
         let public_key = data[4..offset].to_vec();
-        if data.len() <= offset {
+
+        if data.len() < offset + 2 {
             return Err(Error::ErrBufferTooSmall);
         }
-
-        let hash_algorithm = data[offset].into();
-        offset += 1;
-        if data.len() <= offset {
-            return Err(Error::ErrBufferTooSmall);
-        }
-
-        let signature_algorithm = data[offset].into();
-        offset += 1;
+        let algorithm = u16::from_be_bytes([data[offset], data[offset + 1]]).into();
+        offset += 2;
         if data.len() < offset + 2 {
             return Err(Error::ErrBufferTooSmall);
         }
@@ -139,10 +129,7 @@ impl HandshakeMessageServerKeyExchange {
             elliptic_curve_type,
             named_curve,
             public_key,
-            algorithm: SignatureHashAlgorithm {
-                hash: hash_algorithm,
-                signature: signature_algorithm,
-            },
+            algorithm,
             signature,
         })
     }

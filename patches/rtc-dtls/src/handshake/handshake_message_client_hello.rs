@@ -10,7 +10,7 @@ use crate::record_layer::record_layer_header::*;
 
 use byteorder::{BigEndian, ReadBytesExt, WriteBytesExt};
 use std::fmt;
-use std::io::{BufReader, BufWriter};
+use std::io::BufWriter;
 
 /*
 When a client first connects to a server it is required to send
@@ -29,6 +29,9 @@ pub struct HandshakeMessageClientHello {
     pub(crate) cipher_suites: Vec<CipherSuiteId>,
     pub(crate) compression_methods: CompressionMethods,
     pub(crate) extensions: Vec<Extension>,
+    /// All extensions as received, for what `extensions` leaves out. They are not compared, and only
+    /// sent if `extensions` is empty: in the second ClientHello of a client that offered DTLS 1.3.
+    pub(crate) raw_extensions: Vec<RawExtension>,
 }
 
 impl PartialEq for HandshakeMessageClientHello {
@@ -73,10 +76,21 @@ impl fmt::Debug for HandshakeMessageClientHello {
 
 const HANDSHAKE_MESSAGE_CLIENT_HELLO_VARIABLE_WIDTH_START: usize = 34;
 
+/// The longest session ID [RFC5246 Section-7.4.1.2].
+const MAX_SESSION_ID_LENGTH: usize = 32;
+
 impl HandshakeMessageClientHello {
     /// The handshake type that identifies this message on the wire.
     pub fn handshake_type(&self) -> HandshakeType {
         HandshakeType::ClientHello
+    }
+
+    fn raw_extensions_to_send(&self) -> &[RawExtension] {
+        if self.extensions.is_empty() {
+            &self.raw_extensions
+        } else {
+            &[]
+        }
     }
 
     /// The encoded size of this message in bytes.
@@ -98,6 +112,9 @@ impl HandshakeMessageClientHello {
         len += 2;
         for extension in &self.extensions {
             len += extension.size();
+        }
+        for extension in self.raw_extensions_to_send() {
+            len += 4 + extension.data.len();
         }
 
         len
@@ -136,6 +153,11 @@ impl HandshakeMessageClientHello {
             for extension in &self.extensions {
                 extension.marshal(&mut extension_writer)?;
             }
+            for extension in self.raw_extensions_to_send() {
+                extension_writer.write_u16::<BigEndian>(extension.extension_type)?;
+                extension_writer.write_u16::<BigEndian>(extension.data.len() as u16)?;
+                extension_writer.write_all(&extension.data)?;
+            }
         }
 
         writer.write_u16::<BigEndian>(extension_buffer.len() as u16)?;
@@ -154,50 +176,32 @@ impl HandshakeMessageClientHello {
         let minor = reader.read_u8()?;
         let random = HandshakeRandom::unmarshal(reader)?;
 
-        // Session ID
-        reader.read_u8()?;
+        // Session ID. Sessions are not resumed, so its value does not matter.
+        let session_id_len = reader.read_u8()? as usize;
+        if session_id_len > MAX_SESSION_ID_LENGTH {
+            return Err(Error::ErrLengthMismatch);
+        }
+        let mut session_id = [0u8; MAX_SESSION_ID_LENGTH];
+        reader.read_exact(&mut session_id[..session_id_len])?;
 
         let cookie_len = reader.read_u8()? as usize;
         let mut cookie = vec![0; cookie_len];
         reader.read_exact(&mut cookie)?;
 
-        let cipher_suites_len = reader.read_u16::<BigEndian>()? as usize / 2;
+        let cipher_suites_len = reader.read_u16::<BigEndian>()? as usize;
+        if !cipher_suites_len.is_multiple_of(2) {
+            return Err(Error::ErrLengthMismatch);
+        }
         let mut cipher_suites = vec![];
-        for _ in 0..cipher_suites_len {
+        for _ in 0..cipher_suites_len / 2 {
             let id: CipherSuiteId = reader.read_u16::<BigEndian>()?.into();
             //let cipher_suite = cipher_suite_for_id(id)?;
             cipher_suites.push(id);
         }
 
         let compression_methods = CompressionMethods::unmarshal(reader)?;
-        let mut extensions = vec![];
-
-        let extension_buffer_len = reader.read_u16::<BigEndian>()? as usize;
-        let mut extension_buffer = vec![0u8; extension_buffer_len];
-        reader.read_exact(&mut extension_buffer)?;
-
-        let mut offset = 0;
-        while offset < extension_buffer_len {
-            if offset + 4 > extension_buffer_len {
-                return Err(Error::ErrBufferTooSmall);
-            }
-
-            let mut extension_reader = BufReader::new(&extension_buffer[offset..]);
-            if let Ok(extension) = Extension::unmarshal(&mut extension_reader) {
-                extensions.push(extension);
-            } else {
-                log::warn!(
-                    "Unsupported Extension Type {} {}",
-                    extension_buffer[offset],
-                    extension_buffer[offset + 1]
-                );
-            }
-
-            let extension_len =
-                u16::from_be_bytes([extension_buffer[offset + 2], extension_buffer[offset + 3]])
-                    as usize;
-            offset += 4 + extension_len;
-        }
+        let raw_extensions = unmarshal_raw_extensions(reader)?;
+        let extensions = parse_extensions(&raw_extensions, HandshakeType::ClientHello)?;
 
         Ok(HandshakeMessageClientHello {
             version: ProtocolVersion { major, minor },
@@ -207,6 +211,7 @@ impl HandshakeMessageClientHello {
             cipher_suites,
             compression_methods,
             extensions,
+            raw_extensions,
         })
     }
 }

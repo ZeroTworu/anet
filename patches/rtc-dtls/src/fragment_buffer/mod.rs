@@ -20,7 +20,10 @@ const FRAGMENT_BUFFER_MAX_SIZE: usize = 2_000_000;
 ///
 /// This is an absolute bound rather than a cap on how many messages may be buffered: with the
 /// latter, junk under arbitrary sequence numbers could occupy every slot and lock the genuine
-/// messages out. It also keeps `current_message_sequence_number` from overflowing.
+/// messages out.
+///
+/// DTLS 1.3 has messages after the handshake as well, so there it is counted from the message that
+/// is due.
 pub(crate) const MAX_HANDSHAKE_MESSAGES: u16 = 32;
 
 /// Longest handshake message reassembled. Certificate chains are the only large ones, and other
@@ -46,12 +49,19 @@ impl Fragment {
 struct FragmentedMessage {
     handshake_type: HandshakeType,
     length: u32,
-    epoch: u16,
+    epoch: u64,
     /// Sorted by offset. No fragment contains another, so they are sorted by end as well.
     fragments: Vec<Fragment>,
 }
 
 impl FragmentedMessage {
+    /// Whether a fragment belongs to this message.
+    fn is_part(&self, epoch: u64, header: &HandshakeHeader) -> bool {
+        self.handshake_type == header.handshake_type
+            && self.length == header.length
+            && self.epoch == epoch
+    }
+
     /// Adds a non-empty fragment, unless it is redundant or the message is at its fragment cap.
     fn insert(&mut self, offset: usize, data: &[u8]) {
         let end = offset + data.len();
@@ -82,15 +92,31 @@ impl FragmentedMessage {
         self.fragments.iter().map(|f| f.data.len()).sum()
     }
 
-    fn is_complete(&self) -> bool {
+    /// How much of the message there is without a gap.
+    fn covered(&self) -> usize {
         let mut covered = 0;
         for f in &self.fragments {
             if f.offset > covered {
-                return false;
+                break;
             }
             covered = f.end();
         }
-        covered == self.length as usize
+        covered
+    }
+
+    fn is_complete(&self) -> bool {
+        self.covered() == self.length as usize
+    }
+
+    /// Whether all of the range was received.
+    fn contains(&self, offset: usize, end: usize) -> bool {
+        let mut covered = offset;
+        for f in &self.fragments {
+            if f.offset <= covered {
+                covered = covered.max(f.end());
+            }
+        }
+        covered >= end
     }
 
     /// Appends the body of a complete message to `out`. Fragments may overlap, as they do when a
@@ -104,6 +130,30 @@ impl FragmentedMessage {
     }
 }
 
+/// A handshake message put together from its fragments.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ReassembledMessage {
+    pub(crate) handshake_type: HandshakeType,
+    pub(crate) message_sequence: u16,
+    /// The epoch of its records.
+    pub(crate) epoch: u64,
+    pub(crate) body: Vec<u8>,
+}
+
+/// What a DTLS 1.3 handshake record brought.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Stored {
+    /// Whether all of it is held or was processed before. Only then may the record be acknowledged
+    /// (RFC 9147 section 7).
+    pub(crate) is_complete: bool,
+    /// Whether some of it was not received before.
+    pub(crate) is_new: bool,
+    /// Whether something before it is missing.
+    pub(crate) is_out_of_order: bool,
+    /// The highest message sequence number in it.
+    pub(crate) last_message_sequence: u16,
+}
+
 pub(crate) struct FragmentBuffer {
     // map of MessageSequenceNumbers to the messages being reassembled
     cache: HashMap<u16, FragmentedMessage>,
@@ -111,7 +161,11 @@ pub(crate) struct FragmentBuffer {
     // bytes of fragment data in cache
     size: usize,
 
-    current_message_sequence_number: u16,
+    // wider than the field on the wire, so that it can go past the last one
+    current_message_sequence_number: u32,
+
+    // whether the limit on sequence numbers moves along, as in DTLS 1.3
+    has_window: bool,
 }
 
 impl FragmentBuffer {
@@ -120,6 +174,15 @@ impl FragmentBuffer {
             cache: HashMap::new(),
             size: 0,
             current_message_sequence_number: 0,
+            has_window: false,
+        }
+    }
+
+    /// For DTLS 1.3, where messages may still come after the handshake.
+    pub(crate) fn with_window() -> Self {
+        Self {
+            has_window: true,
+            ..Self::new()
         }
     }
 
@@ -147,20 +210,127 @@ impl FragmentBuffer {
         // Validate the whole record before buffering any of it.
         let fragments = parse_fragments(reader)?;
         for (header, data) in fragments {
-            self.insert(record_layer_header.epoch, &header, data);
+            self.insert(record_layer_header.epoch.into(), &header, data);
         }
 
         Ok(true)
     }
 
-    fn insert(&mut self, epoch: u16, header: &HandshakeHeader, data: &[u8]) {
-        let seq_num = header.message_sequence;
-        if seq_num < self.current_message_sequence_number || seq_num >= MAX_HANDSHAKE_MESSAGES {
+    /// Stores the content of a DTLS 1.3 handshake record.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `ErrFragmentBufferOverflow` if it does not fit, and otherwise if it is malformed.
+    /// None of it is stored then.
+    pub(crate) fn push_content(&mut self, epoch: u64, content: &[u8]) -> Result<Stored> {
+        let fragments = parse_fragments(content)?;
+        if fragments.is_empty() {
+            return Err(Error::ErrEmptyFragment);
+        }
+        let new_size = self.size + content.len();
+        if new_size >= FRAGMENT_BUFFER_MAX_SIZE {
+            return Err(Error::ErrFragmentBufferOverflow {
+                new_size,
+                max_size: FRAGMENT_BUFFER_MAX_SIZE,
+            });
+        }
+        let mut stored = Stored {
+            is_complete: true,
+            is_new: false,
+            is_out_of_order: false,
+            last_message_sequence: 0,
+        };
+        for (header, data) in fragments {
+            let was_held = self.holds(epoch, &header);
+            stored.is_out_of_order |= !was_held && self.is_ahead(&header);
+            self.insert(epoch, &header, data);
+            let is_held = self.holds(epoch, &header);
+            stored.last_message_sequence =
+                stored.last_message_sequence.max(header.message_sequence);
+            stored.is_complete &= is_held;
+            stored.is_new |= is_held && !was_held;
+        }
+        Ok(stored)
+    }
+
+    /// The highest message sequence number in the content of a DTLS 1.3 handshake record, if all its
+    /// messages were taken before.
+    pub(crate) fn last_processed(&self, content: &[u8]) -> Option<u16> {
+        let fragments = parse_fragments(content).ok()?;
+        fragments
+            .iter()
+            .map(|(header, _)| header.message_sequence)
+            .max()
+            .filter(|last| u32::from(*last) < self.current_message_sequence_number)
+    }
+
+    /// The sequence number of the message that is due.
+    pub(crate) fn next_message_sequence(&self) -> u32 {
+        self.current_message_sequence_number
+    }
+
+    /// Whether the content of a fragment is there, or its message was already taken.
+    fn holds(&self, epoch: u64, header: &HandshakeHeader) -> bool {
+        if u32::from(header.message_sequence) < self.current_message_sequence_number {
+            return true;
+        }
+        let offset = header.fragment_offset as usize;
+        self.cache
+            .get(&header.message_sequence)
+            .is_some_and(|message| {
+                message.is_part(epoch, header)
+                    && message.contains(offset, offset + header.fragment_length as usize)
+                    // An empty part of a message is worth nothing.
+                    && (header.fragment_length > 0 || message.length == 0)
+            })
+    }
+
+    /// Whether a fragment leaves a gap to what is there.
+    fn is_ahead(&self, header: &HandshakeHeader) -> bool {
+        let message_sequence = u32::from(header.message_sequence);
+        // Those before it may be complete, and not yet taken.
+        let mut due = self.current_message_sequence_number;
+        while due < message_sequence
+            && u16::try_from(due)
+                .ok()
+                .and_then(|due| self.cache.get(&due))
+                .is_some_and(FragmentedMessage::is_complete)
+        {
+            due += 1;
+        }
+        let covered = self
+            .cache
+            .get(&header.message_sequence)
+            .map_or(0, FragmentedMessage::covered);
+        message_sequence > due
+            || (message_sequence == due && header.fragment_offset as usize > covered)
+    }
+
+    fn insert(&mut self, epoch: u64, header: &HandshakeHeader, data: &[u8]) {
+        let seq_num = u32::from(header.message_sequence);
+        let first = if self.has_window {
+            self.current_message_sequence_number
+        } else {
+            0
+        };
+        if seq_num < self.current_message_sequence_number
+            || seq_num >= first + u32::from(MAX_HANDSHAKE_MESSAGES)
+        {
             return;
         }
+        let seq_num = header.message_sequence;
         // Carries nothing, unless the message itself is empty.
         if data.is_empty() && header.length != 0 {
             return;
+        }
+
+        // What came without encryption, or with less, must not keep the message out.
+        if self.has_window
+            && let Some(old) = self.cache.get(&seq_num)
+            && old.epoch < epoch
+        {
+            self.size -= old.size();
+            self.cache.remove(&seq_num);
         }
 
         let message = self
@@ -174,11 +344,7 @@ impl FragmentBuffer {
             });
         // Every fragment of a message repeats its type and length [RFC6347 Section-4.2.3].
         // Requiring one epoch keeps plaintext from completing a message that started encrypted.
-        if message.handshake_type != header.handshake_type
-            || message.length != header.length
-            || message.epoch != epoch
-            || data.is_empty()
-        {
+        if !message.is_part(epoch, header) || data.is_empty() {
             return;
         }
 
@@ -187,34 +353,43 @@ impl FragmentBuffer {
         self.size = self.size - old_size + message.size();
     }
 
+    /// The next message, with its header, and its epoch.
     pub fn pop(&mut self) -> Result<(Vec<u8>, u16)> {
-        let seq_num = self.current_message_sequence_number;
-        if !self
-            .cache
-            .get(&seq_num)
-            .is_some_and(FragmentedMessage::is_complete)
-        {
-            return Err(Error::ErrEmptyFragment);
-        }
-        let Some(message) = self.cache.remove(&seq_num) else {
-            return Err(Error::ErrEmptyFragment);
-        };
-        self.size -= message.size();
-        // Can't overflow: sequence numbers from MAX_HANDSHAKE_MESSAGES on are never buffered.
-        self.current_message_sequence_number += 1;
-
+        let message = self.pop_message().ok_or(Error::ErrEmptyFragment)?;
+        let length = message.body.len() as u32;
         let header = HandshakeHeader {
             handshake_type: message.handshake_type,
-            length: message.length,
-            message_sequence: seq_num,
+            length,
+            message_sequence: message.message_sequence,
             fragment_offset: 0,
-            fragment_length: message.length,
+            fragment_length: length,
         };
-        let mut content = Vec::with_capacity(HANDSHAKE_HEADER_LENGTH + message.length as usize);
+        let mut content = Vec::with_capacity(HANDSHAKE_HEADER_LENGTH + message.body.len());
         header.marshal(&mut content)?;
-        message.append_to(&mut content);
+        content.extend(message.body);
 
-        Ok((content, message.epoch))
+        // It came from a record header of DTLS 1.2, which has 16 bits for it.
+        Ok((content, message.epoch as u16))
+    }
+
+    /// The next message, if all of it is there.
+    pub(crate) fn pop_message(&mut self) -> Option<ReassembledMessage> {
+        let message_sequence = u16::try_from(self.current_message_sequence_number).ok()?;
+        if !self.cache.get(&message_sequence)?.is_complete() {
+            return None;
+        }
+        let message = self.cache.remove(&message_sequence)?;
+        self.size -= message.size();
+        self.current_message_sequence_number += 1;
+
+        let mut body = Vec::with_capacity(message.length as usize);
+        message.append_to(&mut body);
+        Some(ReassembledMessage {
+            handshake_type: message.handshake_type,
+            message_sequence,
+            epoch: message.epoch,
+            body,
+        })
     }
 }
 

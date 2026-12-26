@@ -11,8 +11,9 @@
 
 [package]
 edition = "2024"
+rust-version = "1.89"
 name = "rtc-dtls"
-version = "0.21.5"
+version = "0.22.0-alpha.2"
 authors = ["Rain Liu <yliu@webrtc.rs>"]
 build = false
 autolib = false
@@ -35,16 +36,8 @@ repository = "https://github.com/webrtc-rs/rtc"
 resolver = "2"
 
 [features]
-crypto-aws-lc-rs = [
-    "crypto/crypto-aws-lc-rs",
-    "rustls/aws-lc-rs",
-    "rcgen/aws_lc_rs",
-]
-crypto-ring = [
-    "crypto/crypto-ring",
-    "rustls/ring",
-    "rcgen/ring",
-]
+crypto-aws-lc-rs = ["crypto/crypto-aws-lc-rs"]
+crypto-ring = ["crypto/crypto-ring"]
 default = ["crypto-ring"]
 
 [lib]
@@ -56,6 +49,10 @@ name = "dtls_micro"
 path = "examples/dtls_micro.rs"
 
 [[test]]
+name = "certificate_chains"
+path = "tests/certificate_chains.rs"
+
+[[test]]
 name = "client_flight_verified_once"
 path = "tests/client_flight_verified_once.rs"
 
@@ -64,8 +61,28 @@ name = "completed_handshake"
 path = "tests/completed_handshake.rs"
 
 [[test]]
+name = "crypto_only_in_rtc_crypto"
+path = "tests/crypto_only_in_rtc_crypto.rs"
+
+[[test]]
+name = "dtls12_wire"
+path = "tests/dtls12_wire.rs"
+
+[[test]]
+name = "dtls13"
+path = "tests/dtls13.rs"
+
+[[test]]
+name = "openssl_dtls13"
+path = "tests/openssl_dtls13.rs"
+
+[[test]]
 name = "retransmission_timer"
 path = "tests/retransmission_timer.rs"
+
+[[test]]
+name = "rsa_pss"
+path = "tests/rsa_pss.rs"
 
 [[test]]
 name = "srtp_profile_selection"
@@ -86,7 +103,7 @@ version = "1.5.0"
 version = "1.12.0"
 
 [dependencies.crypto]
-version = "0.21.5"
+version = "0.22.0-alpha.2"
 default-features = false
 package = "rtc-crypto"
 
@@ -108,15 +125,19 @@ default-features = false
 version = "0.8.17"
 
 [dependencies.rustls]
-version = "0.23.27"
+version = "0.23.49"
 features = ["std"]
 default-features = false
 
 [dependencies.shared]
-version = "0.21.5"
-features = ["replay"]
-default-features = false
+version = "0.22.0-alpha.2"
 package = "rtc-shared"
+
+[dependencies.webpki]
+version = "0.103.4"
+features = ["std"]
+default-features = false
+package = "rustls-webpki"
 
 [dependencies.x509-parser]
 version = "0.18.1"
@@ -148,3 +169,12 @@ version = "0.3.30"
 
 [dev-dependencies.local-sync]
 version = "0.1.1"
+
+[lints.clippy]
+exhaustive_enums = "deny"
+exhaustive_structs = "deny"
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+priority = 0
+check-cfg = ["cfg(fuzzing)"]

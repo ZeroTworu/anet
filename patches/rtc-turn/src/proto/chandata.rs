@@ -21,6 +21,7 @@ const CHANNEL_DATA_HEADER_SIZE: usize = CHANNEL_DATA_LENGTH_SIZE + CHANNEL_DATA_
 /// `ChannelData` represents the `ChannelData` Message defined in
 /// [RFC 5766 Section 11.4](https://www.rfc-editor.org/rfc/rfc5766#section-11.4).
 #[derive(Default, Debug)]
+#[non_exhaustive]
 pub struct ChannelData {
     /// The relayed payload. May be a subslice of [`Self::raw`].
     pub data: Vec<u8>, // can be subslice of Raw
@@ -28,6 +29,26 @@ pub struct ChannelData {
     pub number: ChannelNumber,
     /// The full encoded message, header included.
     pub raw: Vec<u8>,
+}
+
+impl ChannelData {
+    /// Sets [`data`](Self::data).
+    pub fn with_data(mut self, data: Vec<u8>) -> Self {
+        self.data = data;
+        self
+    }
+
+    /// Sets [`number`](Self::number).
+    pub fn with_number(mut self, number: ChannelNumber) -> Self {
+        self.number = number;
+        self
+    }
+
+    /// Sets [`raw`](Self::raw).
+    pub fn with_raw(mut self, raw: Vec<u8>) -> Self {
+        self.raw = raw;
+        self
+    }
 }
 
 impl PartialEq for ChannelData {

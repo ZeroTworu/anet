@@ -18,9 +18,18 @@ use shared::error::Result;
 ///
 /// [RFC 5766 Section 14.7](https://www.rfc-editor.org/rfc/rfc5766#section-14.7).
 #[derive(Default, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RequestedTransport {
     /// The transport the relay should use toward peers. WebRTC always requests UDP.
     pub protocol: Protocol,
+}
+
+impl RequestedTransport {
+    /// Sets [`protocol`](Self::protocol).
+    pub fn with_protocol(mut self, protocol: Protocol) -> Self {
+        self.protocol = protocol;
+        self
+    }
 }
 
 impl fmt::Display for RequestedTransport {

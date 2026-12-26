@@ -53,6 +53,7 @@ impl Addr {
 ///
 /// Client address, server address and transport together — the server keys allocations by
 /// this, so the same client may hold several over different transports.
+#[non_exhaustive]
 pub struct FiveTuple {
     /// The client's transport address.
     pub client: Addr,

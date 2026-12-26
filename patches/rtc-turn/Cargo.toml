@@ -11,8 +11,9 @@
 
 [package]
 edition = "2024"
+rust-version = "1.89"
 name = "rtc-turn"
-version = "0.21.5"
+version = "0.22.0-alpha.2"
 authors = ["Rain Liu <yliu@webrtc.rs>"]
 build = false
 autolib = false
@@ -48,7 +49,6 @@ crypto-ring = [
     "rcgen?/ring",
 ]
 default = ["crypto-ring"]
-metrics = []
 tls = [
     "dep:rustls",
     "rustls/tls12",
@@ -66,7 +66,7 @@ path = "src/lib.rs"
 version = "1.12.0"
 
 [dependencies.crypto]
-version = "0.21.5"
+version = "0.22.0-alpha.2"
 default-features = false
 package = "rtc-crypto"
 
@@ -80,22 +80,20 @@ optional = true
 default-features = false
 
 [dependencies.rustls]
-version = "0.23.27"
+version = "0.23.49"
 features = ["std"]
 optional = true
 default-features = false
 
 [dependencies.sansio]
-version = "1"
+version = "2"
 
 [dependencies.shared]
-version = "0.21.5"
-features = []
-default-features = false
+version = "0.22.0-alpha.2"
 package = "rtc-shared"
 
 [dependencies.stun]
-version = "0.21.5"
+version = "0.22.0-alpha.2"
 default-features = false
 package = "rtc-stun"
 
@@ -120,3 +118,12 @@ version = "0.11.11"
 
 [dev-dependencies.hex]
 version = "0.4.3"
+
+[lints.clippy]
+exhaustive_enums = "deny"
+exhaustive_structs = "deny"
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+priority = 0
+check-cfg = ["cfg(fuzzing)"]

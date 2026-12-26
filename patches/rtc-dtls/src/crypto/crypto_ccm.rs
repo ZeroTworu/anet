@@ -21,6 +21,7 @@ const CRYPTO_CCM_NONCE_LENGTH: usize = 12;
 
 #[derive(Clone)]
 /// The authentication tag length a CCM suite uses.
+#[non_exhaustive]
 pub enum CryptoCcmTagLen {
     /// An 8-byte tag, as the `_CCM_8` suites use.
     CryptoCcm8TagLength,

@@ -13,7 +13,7 @@ const EXTENSION_SUPPORTED_SIGNATURE_ALGORITHMS_HEADER_SIZE: usize = 6;
 /// [RFC 5246 §7.4.1.4.1]: https://tools.ietf.org/html/rfc5246#section-7.4.1.4.1
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExtensionSupportedSignatureAlgorithms {
-    pub(crate) signature_hash_algorithms: Vec<SignatureHashAlgorithm>,
+    pub(crate) signature_schemes: Vec<SignatureSchemeId>,
 }
 
 impl ExtensionSupportedSignatureAlgorithms {
@@ -24,7 +24,7 @@ impl ExtensionSupportedSignatureAlgorithms {
 
     /// The encoded size of this message in bytes.
     pub fn size(&self) -> usize {
-        2 + 2 + self.signature_hash_algorithms.len() * 2
+        2 + 2 + self.signature_schemes.len() * 2
     }
 
     /// Encodes this message to `writer`.
@@ -33,11 +33,10 @@ impl ExtensionSupportedSignatureAlgorithms {
     ///
     /// Fails on a write error, or if a field exceeds the length its wire format allows.
     pub fn marshal<W: Write>(&self, writer: &mut W) -> Result<()> {
-        writer.write_u16::<BigEndian>(2 + 2 * self.signature_hash_algorithms.len() as u16)?;
-        writer.write_u16::<BigEndian>(2 * self.signature_hash_algorithms.len() as u16)?;
-        for v in &self.signature_hash_algorithms {
-            writer.write_u8(v.hash as u8)?;
-            writer.write_u8(v.signature as u8)?;
+        writer.write_u16::<BigEndian>(2 + 2 * self.signature_schemes.len() as u16)?;
+        writer.write_u16::<BigEndian>(2 * self.signature_schemes.len() as u16)?;
+        for v in &self.signature_schemes {
+            writer.write_u16::<BigEndian>((*v).into())?;
         }
 
         Ok(writer.flush()?)
@@ -52,15 +51,11 @@ impl ExtensionSupportedSignatureAlgorithms {
         let _ = reader.read_u16::<BigEndian>()?;
 
         let algorithm_count = reader.read_u16::<BigEndian>()? as usize / 2;
-        let mut signature_hash_algorithms = vec![];
+        let mut signature_schemes = vec![];
         for _ in 0..algorithm_count {
-            let hash = reader.read_u8()?.into();
-            let signature = reader.read_u8()?.into();
-            signature_hash_algorithms.push(SignatureHashAlgorithm { hash, signature });
+            signature_schemes.push(reader.read_u16::<BigEndian>()?.into());
         }
 
-        Ok(ExtensionSupportedSignatureAlgorithms {
-            signature_hash_algorithms,
-        })
+        Ok(ExtensionSupportedSignatureAlgorithms { signature_schemes })
     }
 }

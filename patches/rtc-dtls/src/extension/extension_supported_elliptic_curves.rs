@@ -12,6 +12,7 @@ const EXTENSION_SUPPORTED_GROUPS_HEADER_SIZE: usize = 6;
 ///
 /// [RFC 8422 §5.1.1]: https://tools.ietf.org/html/rfc8422#section-5.1.1
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ExtensionSupportedEllipticCurves {
     /// The curves the sender accepts, in preference order.
     pub elliptic_curves: Vec<NamedCurve>,

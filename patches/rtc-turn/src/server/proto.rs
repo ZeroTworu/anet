@@ -86,7 +86,7 @@ impl sansio::Protocol<TaggedBytesMut, (), HostEvent> for Server {
         Server::poll_timeout(self)
     }
 
-    fn close(&mut self) -> Result<()> {
+    fn close(&mut self, _now: Instant) -> Result<()> {
         Server::close(self);
         Ok(())
     }

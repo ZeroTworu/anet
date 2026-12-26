@@ -3,6 +3,7 @@ name = "rtc-dtls"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "RTC DTLS in Rust"
 license.workspace = true
 documentation = "https://docs.rs/rtc-dtls"
@@ -13,11 +14,14 @@ categories.workspace = true
 
 [features]
 default = ["crypto-ring"]
-crypto-ring = ["crypto/crypto-ring", "rustls/ring", "rcgen/ring"]
-crypto-aws-lc-rs = ["crypto/crypto-aws-lc-rs", "rustls/aws-lc-rs", "rcgen/aws_lc_rs"]
+crypto-ring = ["crypto/crypto-ring"]
+crypto-aws-lc-rs = ["crypto/crypto-aws-lc-rs"]
+
+[lints]
+workspace = true
 
 [dependencies]
-shared = { workspace = true, default-features = false, features = ["replay"] }
+shared.workspace = true
 crypto.workspace = true
 
 bytes.workspace = true
@@ -26,6 +30,7 @@ x509-parser.workspace = true
 der-parser.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
+webpki.workspace = true
 rkyv.workspace = true
 bytecheck.workspace = true
 log.workspace = true

@@ -79,11 +79,11 @@ fn fixture_with_config(config: ServerConfig) -> Fixture {
     let now = Instant::now();
     let provider = default_provider().unwrap();
     let mut server = Server::new(config, Arc::new(Users), provider.clone(), now).unwrap();
-    let transport = TransportContext {
-        local_addr: "192.0.2.1:3478".parse().unwrap(),
-        peer_addr: "192.0.2.10:12345".parse().unwrap(),
-        ..Default::default()
-    };
+    let transport = TransportContext::new(
+        "192.0.2.1:3478".parse().unwrap(),
+        "192.0.2.10:12345".parse().unwrap(),
+        Default::default(),
+    );
     let mut unauth = Message::new();
     unauth.set_type(MessageType::new(METHOD_ALLOCATE, CLASS_REQUEST));
     unauth.new_transaction_id().unwrap();
@@ -581,11 +581,11 @@ fn ipv6_relay_request_and_family_validation() {
 fn tunneled_clients_cannot_allocate() {
     let mut f = fixture();
     for client in ["[2001:0:1234::1]:12345", "[2002:cb00:7101::1]:12345"] {
-        let transport = TransportContext {
-            local_addr: "[2001:db8::1]:3478".parse().unwrap(),
-            peer_addr: client.parse().unwrap(),
-            ..f.transport
-        };
+        let transport = TransportContext::new(
+            "[2001:db8::1]:3478".parse().unwrap(),
+            client.parse().unwrap(),
+            f.transport.transport_protocol,
+        );
         let nonce = f.server.nonce(f.now, FiveTuple::from(transport)).unwrap();
         let allocate = request(
             METHOD_ALLOCATE,
@@ -628,7 +628,7 @@ fn unknown_required_attribute_returns_signed_420() {
     struct Unknown;
     impl Setter for Unknown {
         fn add_to(&self, message: &mut Message) -> Result<()> {
-            message.add(AttrType(0x1234), &[0; 4]);
+            message.add(AttrType::new(0x1234), &[0; 4]);
             Ok(())
         }
     }
@@ -664,7 +664,7 @@ fn existing_client_can_allocate_forward_and_release_without_network_io() {
     .unwrap();
     let mut client = Client::new(
         ClientConfig {
-            turn_serv_addr: server_addr.to_string(),
+            turn_serv_addr: Some(server_addr),
             local_addr: client_addr,
             username: "alice".into(),
             password: "password".into(),
@@ -674,11 +674,7 @@ fn existing_client_can_allocate_forward_and_release_without_network_io() {
         provider,
     )
     .unwrap();
-    let transport = TransportContext {
-        local_addr: server_addr,
-        peer_addr: client_addr,
-        ..Default::default()
-    };
+    let transport = TransportContext::new(server_addr, client_addr, Default::default());
     let mut id = None;
 
     // Feed packets directly between the real client and server, with no sockets or sleeps.
@@ -708,15 +704,15 @@ fn existing_client_can_allocate_forward_and_release_without_network_io() {
                     }
                     Event::SendToClient { data, .. } => {
                         client
-                            .handle_read(TransportMessage {
+                            .handle_read(TransportMessage::new(
                                 now,
-                                transport: TransportContext {
-                                    local_addr: transport.peer_addr,
-                                    peer_addr: transport.local_addr,
-                                    ..Default::default()
-                                },
-                                message: data,
-                            })
+                                TransportContext::new(
+                                    transport.peer_addr,
+                                    transport.local_addr,
+                                    Default::default(),
+                                ),
+                                data,
+                            ))
                             .unwrap();
                     }
                     Event::ReleaseRelay { .. } => {}
@@ -783,15 +779,11 @@ fn existing_client_can_allocate_forward_and_release_without_network_io() {
             }
             Event::SendToClient { data, .. } => {
                 client
-                    .handle_read(TransportMessage {
+                    .handle_read(TransportMessage::new(
                         now,
-                        transport: TransportContext {
-                            local_addr: client_addr,
-                            peer_addr: server_addr,
-                            ..Default::default()
-                        },
-                        message: data,
-                    })
+                        TransportContext::new(client_addr, server_addr, Default::default()),
+                        data,
+                    ))
                     .unwrap();
             }
             event => panic!("unexpected event: {event:?}"),
@@ -1557,11 +1549,11 @@ fn protocol_adapter_preserves_actions_feedback_and_deadlines() {
     );
     let adapter: &mut Adapter = &mut f.server;
     adapter
-        .handle_read(TaggedBytesMut {
-            now: f.now,
+        .handle_read(TaggedBytesMut::new(
+            f.now,
             transport,
-            message: BytesMut::from(packet.raw.as_slice()),
-        })
+            BytesMut::from(packet.raw.as_slice()),
+        ))
         .unwrap();
     let Some(Event::AllocateRelay { allocation_id, .. }) = adapter.poll_event() else {
         panic!()
@@ -1581,7 +1573,7 @@ fn protocol_adapter_preserves_actions_feedback_and_deadlines() {
         .handle_timeout(f.now + Duration::from_secs(40))
         .unwrap();
     assert!(adapter.poll_timeout().unwrap() > f.now + Duration::from_secs(40));
-    adapter.close().unwrap();
+    adapter.close(Instant::now()).unwrap();
     let mut released = HashSet::new();
     while let Some(event) = adapter.poll_event() {
         let Event::ReleaseRelay { allocation_id } = event else {
@@ -1764,7 +1756,7 @@ fn attributes_after_message_integrity_are_ignored() {
     .unwrap();
     // MESSAGE-INTEGRITY-SHA256 (comprehension-required, unsupported here) and a LIFETIME that
     // would shorten the allocation if it were acted on.
-    allocate.add(AttrType(0x001C), &[0u8; 32]);
+    allocate.add(AttrType::new(0x001C), &[0u8; 32]);
     allocate.add(ATTR_LIFETIME, &3000u32.to_be_bytes());
     FINGERPRINT.add_to(&mut allocate).unwrap();
 

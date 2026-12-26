@@ -20,7 +20,7 @@ server's Certificate message).
 /// and signature algorithms.
 pub struct HandshakeMessageCertificateRequest {
     pub(crate) certificate_types: Vec<ClientCertificateType>,
-    pub(crate) signature_hash_algorithms: Vec<SignatureHashAlgorithm>,
+    pub(crate) signature_schemes: Vec<SignatureSchemeId>,
 }
 
 const HANDSHAKE_MESSAGE_CERTIFICATE_REQUEST_MIN_LENGTH: usize = 5;
@@ -33,7 +33,7 @@ impl HandshakeMessageCertificateRequest {
 
     /// The encoded size of this message in bytes.
     pub fn size(&self) -> usize {
-        1 + self.certificate_types.len() + 2 + self.signature_hash_algorithms.len() * 2 + 2
+        1 + self.certificate_types.len() + 2 + self.signature_schemes.len() * 2 + 2
     }
 
     /// Encodes this message to `writer`.
@@ -47,10 +47,9 @@ impl HandshakeMessageCertificateRequest {
             writer.write_u8(*v as u8)?;
         }
 
-        writer.write_u16::<BigEndian>(2 * self.signature_hash_algorithms.len() as u16)?;
-        for v in &self.signature_hash_algorithms {
-            writer.write_u8(v.hash as u8)?;
-            writer.write_u8(v.signature as u8)?;
+        writer.write_u16::<BigEndian>(2 * self.signature_schemes.len() as u16)?;
+        for v in &self.signature_schemes {
+            writer.write_u16::<BigEndian>((*v).into())?;
         }
 
         writer.write_all(&[0x00, 0x00])?; // Distinguished Names Length
@@ -72,19 +71,16 @@ impl HandshakeMessageCertificateRequest {
             certificate_types.push(cert_type);
         }
 
-        let signature_hash_algorithms_length = reader.read_u16::<BigEndian>()?;
+        let signature_schemes_length = reader.read_u16::<BigEndian>()?;
 
-        let mut signature_hash_algorithms = vec![];
-        for _ in (0..signature_hash_algorithms_length).step_by(2) {
-            let hash = reader.read_u8()?.into();
-            let signature = reader.read_u8()?.into();
-
-            signature_hash_algorithms.push(SignatureHashAlgorithm { hash, signature });
+        let mut signature_schemes = vec![];
+        for _ in (0..signature_schemes_length).step_by(2) {
+            signature_schemes.push(reader.read_u16::<BigEndian>()?.into());
         }
 
         Ok(HandshakeMessageCertificateRequest {
             certificate_types,
-            signature_hash_algorithms,
+            signature_schemes,
         })
     }
 }

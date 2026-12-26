@@ -8,6 +8,7 @@ use shared::error::{Error, Result};
 /// All times are advanced explicitly by the host. This initial server implements the
 /// RFC 5766 long-term credential profile with MESSAGE-INTEGRITY (HMAC-SHA1).
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct ServerConfig {
     /// Authentication realm. Credential keys must be derived for this exact realm.
     pub realm: String,
@@ -36,6 +37,86 @@ pub struct ServerConfig {
     pub max_replay_entries: usize,
     /// Maximum control message size. Relay payloads have their separate UDP limit.
     pub max_request_bytes: usize,
+}
+
+impl ServerConfig {
+    /// Sets [`realm`](Self::realm).
+    pub fn with_realm(mut self, realm: String) -> Self {
+        self.realm = realm;
+        self
+    }
+
+    /// Sets [`default_lifetime`](Self::default_lifetime).
+    pub fn with_default_lifetime(mut self, default_lifetime: Duration) -> Self {
+        self.default_lifetime = default_lifetime;
+        self
+    }
+
+    /// Sets [`max_lifetime`](Self::max_lifetime).
+    pub fn with_max_lifetime(mut self, max_lifetime: Duration) -> Self {
+        self.max_lifetime = max_lifetime;
+        self
+    }
+
+    /// Sets [`nonce_lifetime`](Self::nonce_lifetime).
+    pub fn with_nonce_lifetime(mut self, nonce_lifetime: Duration) -> Self {
+        self.nonce_lifetime = nonce_lifetime;
+        self
+    }
+
+    /// Sets [`pending_lifetime`](Self::pending_lifetime).
+    pub fn with_pending_lifetime(mut self, pending_lifetime: Duration) -> Self {
+        self.pending_lifetime = pending_lifetime;
+        self
+    }
+
+    /// Sets [`replay_lifetime`](Self::replay_lifetime).
+    pub fn with_replay_lifetime(mut self, replay_lifetime: Duration) -> Self {
+        self.replay_lifetime = replay_lifetime;
+        self
+    }
+
+    /// Sets [`max_allocations`](Self::max_allocations).
+    pub fn with_max_allocations(mut self, max_allocations: usize) -> Self {
+        self.max_allocations = max_allocations;
+        self
+    }
+
+    /// Sets [`max_allocations_per_user`](Self::max_allocations_per_user).
+    pub fn with_max_allocations_per_user(mut self, max_allocations_per_user: usize) -> Self {
+        self.max_allocations_per_user = max_allocations_per_user;
+        self
+    }
+
+    /// Sets [`max_permissions`](Self::max_permissions).
+    pub fn with_max_permissions(mut self, max_permissions: usize) -> Self {
+        self.max_permissions = max_permissions;
+        self
+    }
+
+    /// Sets [`max_channels`](Self::max_channels).
+    pub fn with_max_channels(mut self, max_channels: usize) -> Self {
+        self.max_channels = max_channels;
+        self
+    }
+
+    /// Sets [`max_events`](Self::max_events).
+    pub fn with_max_events(mut self, max_events: usize) -> Self {
+        self.max_events = max_events;
+        self
+    }
+
+    /// Sets [`max_replay_entries`](Self::max_replay_entries).
+    pub fn with_max_replay_entries(mut self, max_replay_entries: usize) -> Self {
+        self.max_replay_entries = max_replay_entries;
+        self
+    }
+
+    /// Sets [`max_request_bytes`](Self::max_request_bytes).
+    pub fn with_max_request_bytes(mut self, max_request_bytes: usize) -> Self {
+        self.max_request_bytes = max_request_bytes;
+        self
+    }
 }
 
 impl Default for ServerConfig {

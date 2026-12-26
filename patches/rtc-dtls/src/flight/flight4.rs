@@ -188,15 +188,8 @@ impl Flight4 {
                 },
             ]);
 
-            // Verify that the pair of hash algorithm and signature is listed.
-            let mut valid_signature_scheme = false;
-            for ss in &cfg.local_signature_schemes {
-                if ss.hash == h.algorithm.hash && ss.signature == h.algorithm.signature {
-                    valid_signature_scheme = true;
-                    break;
-                }
-            }
-            if !valid_signature_scheme {
+            // Verify that the signature scheme is listed.
+            if !cfg.local_signature_schemes.contains(&h.algorithm) {
                 return Err((
                     Some(Alert {
                         alert_level: AlertLevel::Fatal,
@@ -209,7 +202,7 @@ impl Flight4 {
             if let Err(err) = verify_certificate_verify(
                 cfg.provider().crypto(),
                 &plain_text,
-                &h.algorithm,
+                h.algorithm,
                 &h.signature,
                 &state.peer_certificates,
                 cfg.insecure_verification,
@@ -226,29 +219,22 @@ impl Flight4 {
             let mut chains = vec![];
             let mut verified = false;
             if cfg.client_auth as u8 >= ClientAuthType::VerifyClientCertIfGiven as u8 {
-                if let Some(client_cert_verifier) = &cfg.client_cert_verifier {
-                    chains =
-                        match verify_client_cert(&state.peer_certificates, client_cert_verifier) {
-                            Ok(chains) => chains,
-                            Err(err) => {
-                                return Err((
-                                    Some(Alert {
-                                        alert_level: AlertLevel::Fatal,
-                                        alert_description: AlertDescription::BadCertificate,
-                                    }),
-                                    Some(err),
-                                ));
-                            }
-                        };
-                } else {
-                    return Err((
-                        Some(Alert {
-                            alert_level: AlertLevel::Fatal,
-                            alert_description: AlertDescription::BadCertificate,
-                        }),
-                        Some(Error::ErrInvalidCertificate),
-                    ));
-                }
+                chains = match verify_client_cert(
+                    &state.peer_certificates,
+                    &cfg.client_cas,
+                    cfg.provider().crypto(),
+                ) {
+                    Ok(chains) => chains,
+                    Err(err) => {
+                        return Err((
+                            Some(Alert {
+                                alert_level: AlertLevel::Fatal,
+                                alert_description: AlertDescription::BadCertificate,
+                            }),
+                            Some(err),
+                        ));
+                    }
+                };
 
                 verified = true
             }
@@ -696,6 +682,7 @@ impl Flight for Flight4 {
                         },
                         compression_method: default_compression_methods().ids[0],
                         extensions,
+                        raw_extensions: vec![],
                     },
                 ))),
             ),
@@ -747,7 +734,7 @@ impl Flight for Flight4 {
             }
 
             // Find compatible signature scheme
-            let signature_hash_algo = match select_signature_scheme(
+            let signature_scheme = match select_signature_scheme(
                 &cfg.local_signature_schemes,
                 &certificate.private_key,
             ) {
@@ -769,7 +756,7 @@ impl Flight for Flight4 {
                     &server_random,
                     &local_keypair.public_key,
                     state.named_curve,
-                    &signature_hash_algo,
+                    signature_scheme,
                     &certificate.private_key,
                 ) {
                     Ok(s) => s,
@@ -796,10 +783,7 @@ impl Flight for Flight4 {
                                 elliptic_curve_type: EllipticCurveType::NamedCurve,
                                 named_curve: state.named_curve,
                                 public_key: local_keypair.public_key.clone(),
-                                algorithm: SignatureHashAlgorithm {
-                                    hash: signature_hash_algo.hash,
-                                    signature: signature_hash_algo.signature,
-                                },
+                                algorithm: signature_scheme,
                                 signature: state.local_key_signature.clone(),
                             },
                         ))),
@@ -820,7 +804,7 @@ impl Flight for Flight4 {
                                     ClientCertificateType::RsaSign,
                                     ClientCertificateType::EcdsaSign,
                                 ],
-                                signature_hash_algorithms: cfg.local_signature_schemes.clone(),
+                                signature_schemes: cfg.local_signature_schemes.clone(),
                             },
                         ))),
                     ),
@@ -844,10 +828,7 @@ impl Flight for Flight4 {
                             elliptic_curve_type: EllipticCurveType::Unsupported,
                             named_curve: NamedCurve::Unsupported,
                             public_key: vec![],
-                            algorithm: SignatureHashAlgorithm {
-                                hash: HashAlgorithm::Unsupported,
-                                signature: SignatureAlgorithm::Unsupported,
-                            },
+                            algorithm: SignatureSchemeId::Unknown(0),
                             signature: vec![],
                         },
                     ))),

@@ -24,6 +24,7 @@ impl From<u8> for CompressionMethodId {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 /// The compression-methods list offered or selected in a hello message.
+#[non_exhaustive]
 pub struct CompressionMethods {
     /// The methods, in preference order.
     pub ids: Vec<CompressionMethodId>,

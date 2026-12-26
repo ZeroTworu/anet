@@ -21,10 +21,7 @@ fn test_handshake_message_server_key_exchange() -> Result<()> {
         elliptic_curve_type: EllipticCurveType::NamedCurve,
         named_curve: NamedCurve::X25519,
         public_key: raw_server_key_exchange[4..69].to_vec(),
-        algorithm: SignatureHashAlgorithm {
-            hash: HashAlgorithm::Sha1,
-            signature: SignatureAlgorithm::Ecdsa,
-        },
+        algorithm: SignatureSchemeId::EcdsaWithSha1,
 
         signature: raw_server_key_exchange[73..144].to_vec(),
     };

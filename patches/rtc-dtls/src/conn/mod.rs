@@ -7,37 +7,24 @@
 //!
 //! Normally an application drives [`Endpoint`](crate::endpoint::Endpoint) instead, which owns one
 //! of these per remote address.
-#[cfg(test)]
-mod conn_test;
 
-use crate::alert::*;
-use crate::application_data::*;
-use crate::content::*;
+mod selecting;
+pub(crate) mod v12;
+mod v13;
+#[cfg(all(test, any(feature = "crypto-ring", feature = "crypto-aws-lc-rs")))]
+mod version_test;
+
+use crate::config::{DtlsVersion, HandshakeConfig};
 use crate::curve::named_curve::NamedCurve;
-use crate::extension::extension_use_srtp::*;
-use crate::flight::flight0::*;
-use crate::flight::flight1::*;
-use crate::flight::flight5::*;
-use crate::flight::flight6::*;
-use crate::flight::*;
-use crate::fragment_buffer::*;
-use crate::handshake::handshake_cache::*;
-use crate::handshake::handshake_header::HandshakeHeader;
-use crate::handshake::*;
-use crate::handshaker::*;
-use crate::record_layer::record_layer_header::*;
-use crate::record_layer::*;
-use crate::state::*;
-use std::collections::VecDeque;
-
-use shared::{error::*, replay_detector::*};
-
-use crate::config::HandshakeConfig;
+use crate::state::State;
 use bytes::BytesMut;
-use log::*;
-use std::io::BufWriter;
+use selecting::Selecting;
+use shared::error::{Error, Result};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use v12::Conn12;
+use v13::Conn13;
 
 pub(crate) const INITIAL_TICKER_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) const COOKIE_LENGTH: usize = 20;
@@ -66,948 +53,329 @@ pub(crate) static INVALID_KEYING_LABELS: &[&str] = &[
     "key expansion",
 ];
 
-// Conn represents a DTLS connection
-/// One DTLS association: the handshake state machine plus the record layer around it.
+/// A datagram to send, which knows where its handshake records are.
+///
+/// The records themselves do not always show it: DTLS 1.3 encrypts their type.
+#[derive(Default)]
+pub(crate) struct Datagram {
+    pub(crate) data: BytesMut,
+    /// The length of each part, and whether it is of the handshake.
+    parts: Vec<(bool, usize)>,
+}
+
+impl Datagram {
+    /// Adds a record. Adjacent records of the handshake make up one part.
+    pub(crate) fn push(&mut self, is_handshake: bool, record: &[u8]) {
+        self.data.extend_from_slice(record);
+        match self.parts.last_mut() {
+            Some((true, len)) if is_handshake => *len += record.len(),
+            _ => self.parts.push((is_handshake, record.len())),
+        }
+    }
+
+    /// Takes the datagram apart, with whether each part is of the handshake.
+    pub(crate) fn into_parts(self) -> impl Iterator<Item = (bool, BytesMut)> {
+        let Self { mut data, parts } = self;
+        parts
+            .into_iter()
+            .map(move |(is_handshake, len)| (is_handshake, data.split_to(len)))
+    }
+}
+
+/// One DTLS association. Which protocol it speaks is decided when it is created.
 pub struct DTLSConn {
-    is_client: bool,
-    maximum_transmission_unit: usize,
-    pub(crate) maximum_retransmit_number: usize,
-    replay_protection_window: usize,
-    replay_detector: Vec<Box<dyn ReplayDetector>>,
-    incoming_decrypted_packets: VecDeque<BytesMut>, // Decrypted Application Data or error, pull by calling `Read`
-    incoming_encrypted_packets: VecDeque<Vec<u8>>,
-    fragment_buffer: FragmentBuffer,
-    pub(crate) cache: HandshakeCache, // caching of handshake messages for verifyData generation
-    pub(crate) outgoing_packets: VecDeque<Packet>,
-    outgoing_queued_packets: VecDeque<Packet>,
-    outgoing_compacted_raw_packets: VecDeque<BytesMut>,
+    protocol: Protocol,
+}
 
-    pub(crate) state: State, // Internal state
-
-    pub(crate) handshake_completed_at: Option<Instant>,
-    connection_closed_by_user: bool,
-    // closeLock              sync.Mutex
-    closed: bool, //  *closer.Closer
-    /// The peer sent close_notify. Its reply has been queued; the connection is finished.
-    pub(crate) closed_by_peer: bool,
-    //handshakeLoopsFinished sync.WaitGroup
-
-    //readDeadline  :deadline.Deadline,
-    //writeDeadline :deadline.Deadline,
-
-    //log logging.LeveledLogger
-    /*
-    reading               chan struct{}
-    handshakeRecv         chan chan struct{}
-    cancelHandshaker      func()
-    cancelHandshakeReader func()
-    */
-    pub(crate) current_handshake_state: HandshakeState,
-    pub(crate) current_retransmit_timer: Option<Instant>,
-    pub(crate) current_retransmit_interval: Duration,
-    pub(crate) current_retransmit_count: usize,
-
-    pub(crate) current_flight: Box<dyn Flight>,
-    pub(crate) flights: Option<Vec<Packet>>,
-    pub(crate) handshake_config: Arc<HandshakeConfig>,
-    pub(crate) retransmit: bool,
-    pub(crate) handshake_rx: Option<()>,
-    pub(crate) prev_flight_recv_range: Option<(u16, u16)>,
-    pub(crate) repeated_flight_seqs: std::collections::HashSet<u16>,
-    /// Whether the datagram most recently passed to [`Self::read`] carried an accepted handshake
-    /// record. After completion, only an authenticated repeat of the peer's Finished is accepted.
-    /// Reset on every `read`, unlike the sticky `handshake_rx`, so a completed association can tell
-    /// an RFC 6347 §4.2.4 last-flight repeat from ordinary post-handshake application data.
-    pub(crate) received_handshake_in_last_datagram: bool,
+enum Protocol {
+    /// A server that waits for the ClientHello to know the version.
+    Selecting(Box<Selecting>),
+    V12(Box<Conn12>),
+    V13(Box<Conn13>),
 }
 
 impl DTLSConn {
     /// Creates a connection in the given role, ready to handshake.
     ///
-    /// # Errors
-    ///
-    /// Fails if the configuration is invalid — no certificate for a server, or an unusable cipher
-    /// suite list.
+    /// An `initial_state` is that of a DTLS 1.2 handshake which has completed before.
     pub fn new(
         handshake_config: Arc<HandshakeConfig>,
         is_client: bool,
         initial_state: Option<State>,
     ) -> Self {
-        let (state, flight, initial_fsm_state) = if let Some(state) = initial_state {
-            let flight = if is_client {
-                Box::new(Flight5 {}) as Box<dyn Flight>
-            } else {
-                Box::new(Flight6 {}) as Box<dyn Flight>
-            };
-
-            (state, flight, HandshakeState::Finished)
-        } else {
-            let flight = if is_client {
-                Box::new(Flight1 {}) as Box<dyn Flight>
-            } else {
-                Box::new(Flight0 {}) as Box<dyn Flight>
-            };
-
-            (
-                State::new(handshake_config.crypto_provider.clone(), is_client),
-                flight,
-                HandshakeState::Preparing,
-            )
+        let allows = |version| {
+            handshake_config.min_version <= version && version <= handshake_config.max_version
         };
+        let protocol = if initial_state.is_none() && allows(DtlsVersion::V1_3) {
+            if is_client || !allows(DtlsVersion::V1_2) {
+                Protocol::V13(Box::new(Conn13::new(handshake_config, is_client)))
+            } else {
+                Protocol::Selecting(Box::new(Selecting::new(handshake_config)))
+            }
+        } else {
+            Protocol::V12(Box::new(Conn12::new(
+                handshake_config,
+                is_client,
+                initial_state,
+            )))
+        };
+        Self { protocol }
+    }
 
-        Self {
-            is_client,
-            maximum_transmission_unit: handshake_config.maximum_transmission_unit,
-            maximum_retransmit_number: handshake_config.maximum_retransmit_number,
-            replay_protection_window: handshake_config.replay_protection_window,
-            replay_detector: vec![],
-            incoming_decrypted_packets: VecDeque::new(),
-            incoming_encrypted_packets: VecDeque::new(),
-            fragment_buffer: FragmentBuffer::new(),
-            outgoing_packets: VecDeque::new(),
-            outgoing_queued_packets: VecDeque::new(),
-            outgoing_compacted_raw_packets: VecDeque::new(),
-
-            cache: HandshakeCache::new(),
-            state,
-            handshake_completed_at: None,
-            connection_closed_by_user: false,
-            closed: false,
-            closed_by_peer: false,
-
-            current_handshake_state: initial_fsm_state,
-            current_retransmit_timer: None,
-            current_retransmit_interval: handshake_config.retransmit_interval,
-            current_retransmit_count: 0,
-
-            current_flight: flight,
-            flights: None,
-            handshake_config,
-            retransmit: false,
-            handshake_rx: None,
-            prev_flight_recv_range: None,
-            repeated_flight_seqs: std::collections::HashSet::new(),
-            received_handshake_in_last_datagram: false,
+    /// Begins the handshake: a client gets its ClientHello to send.
+    pub(crate) fn start(&mut self, now: Instant) -> Result<()> {
+        match &mut self.protocol {
+            Protocol::Selecting(_) => Ok(()),
+            Protocol::V12(conn) => conn.handshake(now),
+            Protocol::V13(conn) => conn.start(now),
         }
     }
 
-    pub(crate) fn has_complete_repeated_peer_flight(&self) -> bool {
-        self.prev_flight_recv_range.is_some_and(|(start, end)| {
-            start < end && (start..end).all(|seq| self.repeated_flight_seqs.contains(&seq))
-        })
+    /// Feeds one received datagram into the connection, and goes on with the handshake.
+    ///
+    /// What there is to send, an alert included, comes from [`Self::outgoing_raw_packet`]
+    /// whether or not this fails.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a record is malformed, the peer sent a fatal alert or closed the connection, or
+    /// the handshake cannot go on.
+    pub fn read(&mut self, now: Instant, buf: &[u8]) -> Result<()> {
+        match &mut self.protocol {
+            Protocol::Selecting(selecting) => match selecting.read(buf) {
+                Some(version) => self.use_version(now, version, buf),
+                None => Ok(()),
+            },
+            Protocol::V12(conn) => conn.read(now, buf),
+            Protocol::V13(conn) => {
+                let result = conn.read(now, buf);
+                if conn.must_use_dtls12 {
+                    self.fall_back(now, buf)
+                } else {
+                    result
+                }
+            }
+        }
     }
 
-    // Read reads data from the connection.
+    /// Goes on with the version for the ClientHello of a client, which is read again.
+    fn use_version(&mut self, now: Instant, version: DtlsVersion, datagram: &[u8]) -> Result<()> {
+        let Protocol::Selecting(selecting) = &mut self.protocol else {
+            return Ok(());
+        };
+        let config = selecting.config.clone();
+        let undecided = std::mem::take(&mut selecting.undecided);
+        let writes = std::mem::take(&mut selecting.early_writes);
+        self.protocol = match version {
+            DtlsVersion::V1_2 => Protocol::V12(Box::new(Conn12::new(config, false, None))),
+            DtlsVersion::V1_3 => Protocol::V13(Box::new(Conn13::new(config, false))),
+        };
+        for data in writes {
+            self.write(now, &data)?;
+        }
+        undecided.read_again(datagram, |data| self.read(now, data))
+    }
+
+    /// Goes on with DTLS 1.2 after a server has selected it.
+    fn fall_back(&mut self, now: Instant, datagram: &[u8]) -> Result<()> {
+        let config = match &self.protocol {
+            Protocol::V13(conn) => conn.config().clone(),
+            _ => return Ok(()),
+        };
+        // Something has to be there while the connection is taken apart. It stays if that fails.
+        let mut failed = Conn13::new(config, true);
+        failed.fail();
+        let failed = Protocol::V13(Box::new(failed));
+        let Protocol::V13(conn) = std::mem::replace(&mut self.protocol, failed) else {
+            return Ok(());
+        };
+        let (conn, result) = conn.into_dtls12(now, datagram)?;
+        self.protocol = Protocol::V12(Box::new(conn));
+        result
+    }
+
     /// Takes the next decrypted application payload, if one is ready.
     pub fn incoming_application_data(&mut self) -> Option<BytesMut> {
-        if !self.is_handshake_completed() {
-            None
-        } else {
-            self.incoming_decrypted_packets.pop_front()
+        match &mut self.protocol {
+            Protocol::Selecting(_) => None,
+            Protocol::V12(conn) => conn.incoming_application_data(),
+            Protocol::V13(conn) => conn.incoming_application_data(),
         }
     }
 
     /// Takes the next datagram the caller should send.
     pub fn outgoing_raw_packet(&mut self) -> Option<BytesMut> {
-        if let Err(err) = self.handle_outgoing_packets() {
-            warn!(
-                "handle_outgoing_packets [{}] with error {}",
-                srv_cli_str(self.is_client),
-                err
-            );
-        }
-        self.outgoing_compacted_raw_packets.pop_front()
+        self.outgoing_datagram().map(|datagram| datagram.data)
     }
 
-    // Write writes p to the DTLS connection
+    /// As [`Self::outgoing_raw_packet`], with what the datagram is made of.
+    pub(crate) fn outgoing_datagram(&mut self) -> Option<Datagram> {
+        match &mut self.protocol {
+            Protocol::Selecting(_) => None,
+            Protocol::V12(conn) => conn.outgoing_datagram(),
+            Protocol::V13(conn) => conn.outgoing_datagram(),
+        }
+    }
+
     /// Queues `p` as application data, encrypting it once the handshake has completed.
     ///
     /// # Errors
     ///
-    /// Fails if the connection is closed or the handshake has not finished.
-    pub fn write(&mut self, p: &[u8]) -> Result<()> {
-        if self.is_connection_closed() {
-            return Err(Error::ErrConnClosed);
-        }
-
-        let pkt = Packet {
-            record: RecordLayer::new(
-                PROTOCOL_VERSION1_2,
-                self.get_local_epoch(),
-                Content::ApplicationData(ApplicationData {
-                    data: BytesMut::from(p),
-                }),
-            ),
-            should_encrypt: true,
-            reset_local_sequence_number: false,
-        };
-
-        if self.is_handshake_completed() {
-            self.write_packets(vec![pkt]);
-        } else {
-            self.outgoing_queued_packets.push_back(pkt);
-        }
-
-        Ok(())
-    }
-
-    // Close closes the connection.
-    /// Begins an orderly shutdown by queueing a `close_notify` alert.
-    pub fn close(&mut self) {
-        if !self.closed {
-            self.closed = true;
-
-            // Discard error from notify() to return non-error on the first user call of Close()
-            // even if the underlying connection is already closed.
-            self.notify(AlertLevel::Warning, AlertDescription::CloseNotify);
-        }
-    }
-
-    /// connection_state returns basic DTLS details about the connection.
-    /// Note that this replaced the `Export` function of v1.
-    pub fn connection_state(&self) -> &State {
-        &self.state
-    }
-
-    /// selected_srtp_protection_profile returns the SRTPProtectionProfile
-    /// negotiated via the `use_srtp` extension
-    /// ([`SrtpProtectionProfile::Unsupported`] when SRTP is not negotiated).
-    pub(crate) fn selected_srtp_protection_profile(&self) -> SrtpProtectionProfile {
-        self.state.srtp_protection_profile
-    }
-
-    pub(crate) fn notify(&mut self, level: AlertLevel, desc: AlertDescription) {
-        self.write_packets(vec![Packet {
-            record: RecordLayer::new(
-                PROTOCOL_VERSION1_2,
-                self.get_local_epoch(),
-                Content::Alert(Alert {
-                    alert_level: level,
-                    alert_description: desc,
-                }),
-            ),
-            should_encrypt: self.is_handshake_completed(),
-            reset_local_sequence_number: false,
-        }]);
-    }
-
-    pub(crate) fn write_packets(&mut self, pkts: Vec<Packet>) {
-        for pkt in pkts {
-            self.outgoing_packets.push_back(pkt);
-        }
-    }
-
-    fn handle_outgoing_packets(&mut self) -> Result<()> {
-        if self.is_handshake_completed() {
-            while let Some(mut pkt) = self.outgoing_queued_packets.pop_front() {
-                pkt.record.record_layer_header.epoch = self.get_local_epoch();
-                self.write_packets(vec![pkt]);
+    /// Fails if the connection is closed. With DTLS 1.3, it also fails if `p` is longer than 2^14
+    /// bytes, or if the keys have reached their limit and the peer does not answer an update.
+    pub fn write(&mut self, now: Instant, p: &[u8]) -> Result<()> {
+        match &mut self.protocol {
+            Protocol::Selecting(selecting) => {
+                selecting.early_writes.push(p.to_vec());
+                Ok(())
             }
+            Protocol::V12(conn) => conn.write(p),
+            Protocol::V13(conn) => conn.write(now, p),
         }
-
-        let mut raw_packets = vec![];
-        while let Some(p) = self.outgoing_packets.pop_front() {
-            if let Content::Handshake(h) = &p.record.content {
-                let mut handshake_raw = vec![];
-                {
-                    let mut writer = BufWriter::<&mut Vec<u8>>::new(handshake_raw.as_mut());
-                    p.record.marshal(&mut writer)?;
-                }
-                debug!(
-                    "Send [handshake:{}] -> {} (epoch: {}, seq: {})",
-                    srv_cli_str(self.is_client),
-                    h.handshake_header.handshake_type,
-                    p.record.record_layer_header.epoch,
-                    h.handshake_header.message_sequence
-                );
-                self.cache.push(
-                    handshake_raw[RECORD_LAYER_HEADER_SIZE..].to_vec(),
-                    p.record.record_layer_header.epoch,
-                    h.handshake_header.message_sequence,
-                    h.handshake_header.handshake_type,
-                    self.is_client,
-                );
-
-                let raw_handshake_packets = self.process_handshake_packet(&p, h)?;
-                raw_packets.extend_from_slice(&raw_handshake_packets);
-            } else {
-                /*if let Content::Alert(a) = &p.record.content {
-                    if a.alert_description == AlertDescription::CloseNotify {
-                        closed = true;
-                    }
-                }*/
-
-                let raw_packet = self.process_packet(p)?;
-                raw_packets.push(raw_packet);
-            }
-        }
-
-        if !raw_packets.is_empty() {
-            let compacted_raw_packets =
-                compact_raw_packets(&raw_packets, self.maximum_transmission_unit);
-
-            for compacted_raw_packets in compacted_raw_packets {
-                self.outgoing_compacted_raw_packets
-                    .push_back(compacted_raw_packets);
-            }
-        }
-
-        Ok(())
     }
 
-    fn process_packet(&mut self, mut p: Packet) -> Result<Vec<u8>> {
-        let epoch = p.record.record_layer_header.epoch as usize;
-        let seq = {
-            while self.state.local_sequence_number.len() <= epoch {
-                self.state.local_sequence_number.push(0);
-            }
-
-            self.state.local_sequence_number[epoch] += 1;
-            self.state.local_sequence_number[epoch] - 1
-        };
-        //debug!("{}: seq = {}", srv_cli_str(is_client), seq);
-
-        if seq > MAX_SEQUENCE_NUMBER {
-            // RFC 6347 Section 4.1.0
-            // The implementation must either abandon an association or rehandshake
-            // prior to allowing the sequence number to wrap.
-            return Err(Error::ErrSequenceNumberOverflow);
-        }
-        p.record.record_layer_header.sequence_number = seq;
-
-        // Marshal straight into the Vec: `BufWriter` would heap-allocate an
-        // 8 KiB staging buffer for every outbound record.
-        let mut raw_packet = vec![];
-        p.record.marshal(&mut raw_packet)?;
-
-        if p.should_encrypt
-            && let Some(cipher_suite) = &mut self.state.cipher_suite
-        {
-            raw_packet = cipher_suite.encrypt(&p.record.record_layer_header, &raw_packet)?;
-        }
-
-        Ok(raw_packet)
-    }
-
-    fn process_handshake_packet(&mut self, p: &Packet, h: &Handshake) -> Result<Vec<Vec<u8>>> {
-        let mut raw_packets = vec![];
-
-        let handshake_fragments = DTLSConn::fragment_handshake(self.maximum_transmission_unit, h)?;
-
-        let epoch = p.record.record_layer_header.epoch as usize;
-
-        while self.state.local_sequence_number.len() <= epoch {
-            self.state.local_sequence_number.push(0);
-        }
-
-        for handshake_fragment in &handshake_fragments {
-            let seq = {
-                self.state.local_sequence_number[epoch] += 1;
-                self.state.local_sequence_number[epoch] - 1
-            };
-            //debug!("seq = {}", seq);
-            if seq > MAX_SEQUENCE_NUMBER {
-                return Err(Error::ErrSequenceNumberOverflow);
-            }
-
-            let record_layer_header = RecordLayerHeader {
-                protocol_version: p.record.record_layer_header.protocol_version,
-                content_type: p.record.record_layer_header.content_type,
-                content_len: handshake_fragment.len() as u16,
-                epoch: p.record.record_layer_header.epoch,
-                sequence_number: seq,
-            };
-
-            let mut record_layer_header_bytes = vec![];
-            {
-                let mut writer = BufWriter::<&mut Vec<u8>>::new(record_layer_header_bytes.as_mut());
-                record_layer_header.marshal(&mut writer)?;
-            }
-
-            //p.record.record_layer_header = record_layer_header;
-
-            let mut raw_packet = vec![];
-            raw_packet.extend_from_slice(&record_layer_header_bytes);
-            raw_packet.extend_from_slice(handshake_fragment);
-            if p.should_encrypt
-                && let Some(cipher_suite) = &mut self.state.cipher_suite
-            {
-                raw_packet = cipher_suite.encrypt(&record_layer_header, &raw_packet)?;
-            }
-
-            raw_packets.push(raw_packet);
-        }
-
-        Ok(raw_packets)
-    }
-
-    fn fragment_handshake(maximum_transmission_unit: usize, h: &Handshake) -> Result<Vec<Vec<u8>>> {
-        let mut content = vec![];
-        {
-            let mut writer = BufWriter::<&mut Vec<u8>>::new(content.as_mut());
-            h.handshake_message.marshal(&mut writer)?;
-        }
-
-        let mut fragmented_handshakes = vec![];
-
-        let mut content_fragments = split_bytes(&content, maximum_transmission_unit);
-        if content_fragments.is_empty() {
-            content_fragments = vec![vec![]];
-        }
-
-        let mut offset = 0;
-        for content_fragment in &content_fragments {
-            let content_fragment_len = content_fragment.len();
-
-            let handshake_header_fragment = HandshakeHeader {
-                handshake_type: h.handshake_header.handshake_type,
-                length: h.handshake_header.length,
-                message_sequence: h.handshake_header.message_sequence,
-                fragment_offset: offset as u32,
-                fragment_length: content_fragment_len as u32,
-            };
-
-            offset += content_fragment_len;
-
-            let mut handshake_header_fragment_raw = vec![];
-            {
-                let mut writer =
-                    BufWriter::<&mut Vec<u8>>::new(handshake_header_fragment_raw.as_mut());
-                handshake_header_fragment.marshal(&mut writer)?;
-            }
-
-            let mut fragmented_handshake = vec![];
-            fragmented_handshake.extend_from_slice(&handshake_header_fragment_raw);
-            fragmented_handshake.extend_from_slice(content_fragment);
-
-            fragmented_handshakes.push(fragmented_handshake);
-        }
-
-        Ok(fragmented_handshakes)
-    }
-
-    pub(crate) fn set_handshake_completed(&mut self, now: Instant) {
-        self.handshake_completed_at = Some(now);
-        // Handshake records are no longer reassembled, so release whatever is left.
-        self.fragment_buffer = FragmentBuffer::new();
-    }
-
-    pub(crate) fn is_handshake_completed(&self) -> bool {
-        self.handshake_completed_at.is_some()
-    }
-
-    /// Feeds one received datagram into the connection.
-    ///
-    /// Records whether this datagram carried a handshake record in
-    /// `received_handshake_in_last_datagram`, which a completed association uses to tell an
-    /// RFC 6347 §4.2.4 last-flight repeat from ordinary post-handshake application data.
+    /// Changes the keys of both directions (RFC 9147 section 8). DTLS 1.3 does that by itself
+    /// before they reach their limits.
     ///
     /// # Errors
     ///
-    /// Fails if the record is malformed or fails authentication.
-    pub fn read(&mut self, buf: &[u8]) -> Result<()> {
-        // Per RFC 6347: buffer future-epoch packets only until Finished is received
-        // (i.e. until handshake completes). After that, discard them.
-        let enqueue = !self.is_handshake_completed();
-        self.received_handshake_in_last_datagram = false;
-        for pkt in unpack_datagram(buf)? {
-            let (hs, alert, err) = self.handle_incoming_packet(pkt, enqueue);
-            if let Some(alert) = alert {
-                self.outgoing_packets.push_back(Packet {
-                    record: RecordLayer::new(
-                        PROTOCOL_VERSION1_2,
-                        self.state.local_epoch,
-                        Content::Alert(Alert {
-                            alert_level: alert.alert_level,
-                            alert_description: alert.alert_description,
-                        }),
-                    ),
-                    should_encrypt: self.is_handshake_completed(),
-                    reset_local_sequence_number: false,
-                });
-
-                if alert.alert_description == AlertDescription::CloseNotify {
-                    // A close_notify is only queued here as the reply to the peer's own.
-                    self.closed_by_peer = true;
-                }
-                if alert.alert_level == AlertLevel::Fatal
-                    || alert.alert_description == AlertDescription::CloseNotify
-                {
-                    return Err(Error::ErrAlertFatalOrClose);
-                }
-            }
-
-            if let Some(err) = err {
-                return Err(err);
-            }
-
-            if hs {
-                self.received_handshake_in_last_datagram = true;
-                self.handshake_rx = Some(());
-            }
+    /// Fails with DTLS 1.2, which cannot do that, or if the handshake is not complete.
+    pub fn update_keys(&mut self, now: Instant) -> Result<()> {
+        match &mut self.protocol {
+            Protocol::Selecting(_) => Err(Error::HandshakeInProgress),
+            Protocol::V12(_) => Err(Error::ErrUnsupportedProtocolVersion),
+            Protocol::V13(conn) => conn.update_keys(now),
         }
-
-        Ok(())
     }
 
-    pub(crate) fn handle_incoming_queued_packets(&mut self) -> Result<bool> {
-        // Drain queued future-epoch packets once the cipher suite is initialized,
-        // which may happen before handshake_completed (e.g. Finished arrived before
-        // ChangeCipherSpec bumped remote_epoch, so Finished was queued).
-        let cipher_ready = self
-            .state
-            .cipher_suite
-            .as_ref()
-            .is_some_and(|cs| cs.is_initialized());
-        let mut is_handshake = false;
-        if cipher_ready {
-            while let Some(p) = self.incoming_encrypted_packets.pop_front() {
-                let (hs, alert, err) = self.handle_incoming_packet(p, false); // don't re-enqueue
-                if hs {
-                    is_handshake = true;
-                    self.handshake_rx = Some(());
-                }
-                if let Some(alert) = alert {
-                    self.outgoing_packets.push_back(Packet {
-                        record: RecordLayer::new(
-                            PROTOCOL_VERSION1_2,
-                            self.state.local_epoch,
-                            Content::Alert(Alert {
-                                alert_level: alert.alert_level,
-                                alert_description: alert.alert_description,
-                            }),
-                        ),
-                        should_encrypt: self.is_handshake_completed(),
-                        reset_local_sequence_number: false,
-                    });
-
-                    if alert.alert_description == AlertDescription::CloseNotify {
-                        // A close_notify is only queued here as the reply to the peer's own.
-                        self.closed_by_peer = true;
-                    }
-                    if alert.alert_level == AlertLevel::Fatal
-                        || alert.alert_description == AlertDescription::CloseNotify
-                    {
-                        return Err(Error::ErrAlertFatalOrClose);
-                    }
-                }
-
-                if let Some(err) = err {
-                    return Err(err);
-                }
+    /// Begins an orderly shutdown by queueing a `close_notify` alert.
+    pub fn close(&mut self) {
+        match &mut self.protocol {
+            Protocol::Selecting(selecting) => {
+                // Either version closes in the same way.
+                let mut conn = Conn13::new(selecting.config.clone(), false);
+                conn.close();
+                self.protocol = Protocol::V13(Box::new(conn));
             }
+            Protocol::V12(conn) => conn.close(),
+            Protocol::V13(conn) => conn.close(),
         }
-
-        Ok(is_handshake)
     }
 
-    /// Holds a record that can't be decrypted yet, unless the queue is full.
+    /// When the connection next needs [`Self::handle_timeout`].
+    pub fn poll_timeout(&self) -> Option<Instant> {
+        match &self.protocol {
+            Protocol::Selecting(_) => None,
+            Protocol::V12(conn) => conn.poll_timeout(),
+            Protocol::V13(conn) => conn.poll_timeout(),
+        }
+    }
+
+    /// Does what is due at `now`, such as sending a handshake flight again.
     ///
-    /// Dropping is safe for a genuine record: the peer retransmits its flight, and by then the
-    /// cipher suite is initialized, the queue is drained, and nothing needs to be queued.
-    fn enqueue_encrypted_packet(&mut self, pkt: Vec<u8>) {
-        if early_queue_has_room(
-            self.incoming_encrypted_packets.iter().map(Vec::len),
-            pkt.len(),
-        ) {
-            self.incoming_encrypted_packets.push_back(pkt);
-        } else {
-            debug!(
-                "{}: early record queue is full, dropping packet",
-                srv_cli_str(self.is_client)
-            );
+    /// What there is to send comes from [`Self::outgoing_raw_packet`] whether or not this fails.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the handshake has exhausted its retransmissions.
+    pub fn handle_timeout(&mut self, now: Instant) -> Result<()> {
+        match &mut self.protocol {
+            Protocol::Selecting(_) => Ok(()),
+            Protocol::V12(conn) => conn.handle_timeout(now),
+            Protocol::V13(conn) => conn.handle_timeout(now),
         }
     }
 
-    fn handle_incoming_packet(
-        &mut self,
-        mut pkt: Vec<u8>,
-        enqueue: bool,
-    ) -> (bool, Option<Alert>, Option<Error>) {
-        // Parse the 13-byte header from the slice directly: `BufReader` would
-        // heap-allocate an 8 KiB buffer for every inbound record.
-        let mut reader = pkt.as_slice();
-        let h = match RecordLayerHeader::unmarshal(&mut reader) {
-            Ok(h) => h,
-            Err(err) => {
-                // Decode error must be silently discarded
-                // [RFC6347 Section-4.1.2.7]
-                debug!(
-                    "{}: discarded broken packet: {}",
-                    srv_cli_str(self.is_client),
-                    err
-                );
-                return (false, None, None);
-            }
-        };
-
-        // ChangeCipherSpec isn't authenticated, so anyone can send one. The only one there is, as
-        // renegotiation isn't supported, is that of the handshake, from epoch 0 to epoch 1. Any
-        // other must not change the epoch, take up a replay detector, or be answered by an alert.
-        if h.content_type == ContentType::ChangeCipherSpec
-            && (h.epoch != 0 || self.is_handshake_completed())
-        {
-            debug!(
-                "{}: discarded unexpected ChangeCipherSpec (epoch: {}, seq: {})",
-                srv_cli_str(self.is_client),
-                h.epoch,
-                h.sequence_number,
-            );
-            return (false, None, None);
+    /// Starts the retransmission timer again from `now`, if it runs.
+    pub(crate) fn restart_retransmit_timer(&mut self, now: Instant) {
+        match &mut self.protocol {
+            Protocol::Selecting(_) => {}
+            Protocol::V12(conn) => conn.restart_retransmit_timer(now),
+            Protocol::V13(conn) => conn.restart_retransmit_timer(now),
         }
-
-        // Validate epoch
-        let epoch = self.state.remote_epoch;
-        if h.epoch > epoch {
-            if h.epoch > epoch + 1 {
-                debug!(
-                    "{}: discarded future packet (epoch: {}, seq: {})",
-                    srv_cli_str(self.is_client),
-                    h.epoch,
-                    h.sequence_number,
-                );
-                return (false, None, None);
-            }
-            if enqueue {
-                debug!(
-                    "{}: received packet of next epoch, queuing packet",
-                    srv_cli_str(self.is_client)
-                );
-                self.enqueue_encrypted_packet(pkt);
-            }
-            return (false, None, None);
-        }
-
-        // Once the handshake has completed, a genuine peer only sends old-epoch handshake
-        // records, to repeat its final flight (RFC 6347 4.2.4 retransmission relies on them).
-        // Any other old-epoch record is plaintext that can only be forged or stale: acting on it
-        // (an alert, or our fatal alert answering bad ApplicationData, ChangeCipherSpec or an
-        // undecodable record) would let anyone spoofing the peer's address tear down the
-        // association without keys. So it is silently discarded [RFC6347 Section-4.1.2.7].
-        // Before the handshake completes, old epochs must be accepted [RFC6347 Section-4.1].
-        if h.epoch < epoch
-            && self.is_handshake_completed()
-            && h.content_type != ContentType::Handshake
-        {
-            debug!(
-                "{}: discarded {:?} record from old epoch {} (current: {}, seq: {})",
-                srv_cli_str(self.is_client),
-                h.content_type,
-                h.epoch,
-                epoch,
-                h.sequence_number,
-            );
-            return (false, None, None);
-        }
-
-        // Anti-replay protection
-        while self.replay_detector.len() <= h.epoch as usize {
-            self.replay_detector
-                .push(Box::new(SlidingWindowDetector::new(
-                    self.replay_protection_window,
-                    MAX_SEQUENCE_NUMBER,
-                )));
-        }
-
-        let ok = self.replay_detector[h.epoch as usize].check(h.sequence_number);
-        if !ok {
-            debug!(
-                "{}: discarded duplicated packet (epoch: {}, seq: {})",
-                srv_cli_str(self.is_client),
-                h.epoch,
-                h.sequence_number,
-            );
-            return (false, None, None);
-        }
-
-        // Decrypt
-        if h.epoch != 0 {
-            let invalid_cipher_suite = {
-                if let Some(cipher_suite) = &self.state.cipher_suite {
-                    !cipher_suite.is_initialized()
-                } else {
-                    true
-                }
-            };
-            if invalid_cipher_suite {
-                if enqueue {
-                    debug!(
-                        "{}: handshake not finished, queuing packet",
-                        srv_cli_str(self.is_client)
-                    );
-                    self.enqueue_encrypted_packet(pkt);
-                }
-                return (false, None, None);
-            }
-
-            if let Some(cipher_suite) = &mut self.state.cipher_suite {
-                pkt = match cipher_suite.decrypt(&pkt) {
-                    Ok(pkt) => pkt,
-                    Err(err) => {
-                        debug!("{}: decrypt failed: {}", srv_cli_str(self.is_client), err);
-
-                        // During a PSK handshake, a decrypt failure means a key mismatch, so
-                        // alert. Afterwards, anyone can forge such a record, so silently
-                        // discard it [RFC6347 Section-4.1.2.7].
-                        if cipher_suite.is_psk() && !self.is_handshake_completed() {
-                            return (
-                                false,
-                                Some(Alert {
-                                    alert_level: AlertLevel::Fatal,
-                                    alert_description: AlertDescription::UnknownPskIdentity,
-                                }),
-                                None,
-                            );
-                        } else {
-                            return (false, None, None);
-                        }
-                    }
-                };
-            }
-        }
-
-        // Once complete, neither plaintext handshake records nor a new transcript
-        // may trigger a last-flight retransmission. Authenticate a repeat and match it
-        // against the Finished already received before signaling the endpoint.
-        if self.is_handshake_completed() && h.content_type == ContentType::Handshake {
-            let repeats_finished = h.epoch != 0
-                && self.cache.matches_received_finished(
-                    &pkt[RECORD_LAYER_HEADER_SIZE..],
-                    h.epoch,
-                    !self.is_client,
-                );
-            if repeats_finished {
-                self.replay_detector[h.epoch as usize].accept();
-            }
-            return (repeats_finished, None, None);
-        }
-
-        let is_handshake = match self.fragment_buffer.push(&pkt) {
-            Ok(is_handshake) => is_handshake,
-            Err(err) => {
-                // Decode error must be silently discarded
-                // [RFC6347 Section-4.1.2.7]
-                debug!(
-                    "{}: defragment failed: {}",
-                    srv_cli_str(self.is_client),
-                    err
-                );
-                return (false, None, None);
-            }
-        };
-        if is_handshake {
-            self.replay_detector[h.epoch as usize].accept();
-            if self.current_handshake_state == HandshakeState::Waiting {
-                self.cache.match_repeated_messages(
-                    &pkt[RECORD_LAYER_HEADER_SIZE..],
-                    h.epoch,
-                    !self.is_client,
-                    None,
-                    Some(&mut self.repeated_flight_seqs),
-                );
-            }
-            while let Ok((out, epoch)) = self.fragment_buffer.pop() {
-                //log::debug!("Extension Debug: out.len()={}", out.len());
-                let mut reader = out.as_slice();
-                let raw_handshake = match Handshake::unmarshal(&mut reader) {
-                    Ok(rh) => {
-                        debug!(
-                            "Recv [handshake:{}] -> {} (epoch: {}, seq: {})",
-                            srv_cli_str(self.is_client),
-                            rh.handshake_header.handshake_type,
-                            h.epoch,
-                            rh.handshake_header.message_sequence
-                        );
-                        rh
-                    }
-                    Err(err) => {
-                        debug!(
-                            "{}: handshake parse failed: {}",
-                            srv_cli_str(self.is_client),
-                            err
-                        );
-                        continue;
-                    }
-                };
-
-                self.cache.push(
-                    out,
-                    epoch,
-                    raw_handshake.handshake_header.message_sequence,
-                    raw_handshake.handshake_header.handshake_type,
-                    !self.is_client,
-                );
-            }
-
-            return (true, None, None);
-        }
-
-        let mut reader = pkt.as_slice();
-        let r = match RecordLayer::unmarshal(&mut reader) {
-            Ok(r) => r,
-            Err(err) => {
-                return (
-                    false,
-                    Some(Alert {
-                        alert_level: AlertLevel::Fatal,
-                        alert_description: AlertDescription::DecodeError,
-                    }),
-                    Some(err),
-                );
-            }
-        };
-
-        match r.content {
-            Content::Alert(mut a) => {
-                debug!("{}: <- {}", srv_cli_str(self.is_client), a);
-                if a.alert_description == AlertDescription::CloseNotify {
-                    // Respond with a close_notify [RFC5246 Section 7.2.1]
-                    a = Alert {
-                        alert_level: AlertLevel::Warning,
-                        alert_description: AlertDescription::CloseNotify,
-                    };
-                }
-                self.replay_detector[h.epoch as usize].accept();
-                return (
-                    false,
-                    Some(a),
-                    Some(Error::Other(format!("Error of Alert {a}"))),
-                );
-            }
-            Content::ChangeCipherSpec(_) => {
-                let invalid_cipher_suite = {
-                    if let Some(cipher_suite) = &self.state.cipher_suite {
-                        !cipher_suite.is_initialized()
-                    } else {
-                        true
-                    }
-                };
-
-                if invalid_cipher_suite {
-                    if enqueue {
-                        debug!(
-                            "{}: CipherSuite not initialized, queuing packet",
-                            srv_cli_str(self.is_client)
-                        );
-                        self.enqueue_encrypted_packet(pkt);
-                    }
-                    return (false, None, None);
-                }
-
-                debug!(
-                    "{}: <- ChangeCipherSpec (epoch: {})",
-                    srv_cli_str(self.is_client),
-                    h.epoch
-                );
-
-                if epoch == 0 {
-                    self.state.remote_epoch = 1;
-                    self.replay_detector[h.epoch as usize].accept();
-                }
-            }
-            Content::ApplicationData(a) => {
-                if h.epoch == 0 {
-                    warn!(
-                        "{}: <- Unexpected ApplicationData Message",
-                        srv_cli_str(self.is_client),
-                    );
-                    return (
-                        false,
-                        Some(Alert {
-                            alert_level: AlertLevel::Fatal,
-                            alert_description: AlertDescription::UnexpectedMessage,
-                        }),
-                        Some(Error::ErrApplicationDataEpochZero),
-                    );
-                }
-
-                // Not delivered until the handshake completes, so bounded until then.
-                if !self.is_handshake_completed()
-                    && !early_queue_has_room(
-                        self.incoming_decrypted_packets.iter().map(BytesMut::len),
-                        a.data.len(),
-                    )
-                {
-                    debug!(
-                        "{}: early application data queue is full, dropping packet",
-                        srv_cli_str(self.is_client)
-                    );
-                    return (false, None, None);
-                }
-
-                self.replay_detector[h.epoch as usize].accept();
-
-                self.incoming_decrypted_packets.push_back(a.data);
-            }
-            _ => {
-                warn!(
-                    "{}: <- Unexpected Handshake Message",
-                    srv_cli_str(self.is_client),
-                );
-                return (
-                    false,
-                    Some(Alert {
-                        alert_level: AlertLevel::Fatal,
-                        alert_description: AlertDescription::UnexpectedMessage,
-                    }),
-                    Some(Error::ErrUnhandledContextType),
-                );
-            }
-        };
-
-        (false, None, None)
     }
 
-    fn is_connection_closed(&self) -> bool {
-        self.closed
+    /// What has been negotiated so far.
+    pub fn connection_state(&self) -> &State {
+        match &self.protocol {
+            Protocol::Selecting(selecting) => &selecting.state,
+            Protocol::V12(conn) => conn.connection_state(),
+            Protocol::V13(conn) => conn.connection_state(),
+        }
     }
 
-    pub(crate) fn set_local_epoch(&mut self, epoch: u16) {
-        self.state.local_epoch = epoch;
+    pub(crate) fn is_handshake_completed(&self) -> bool {
+        match &self.protocol {
+            Protocol::Selecting(_) => false,
+            Protocol::V12(conn) => conn.is_handshake_completed(),
+            Protocol::V13(conn) => conn.is_handshake_completed(),
+        }
     }
 
-    pub(crate) fn get_local_epoch(&self) -> u16 {
-        self.state.local_epoch
+    /// Whether the peer sent close_notify. The reply is queued, and the connection is finished.
+    pub(crate) fn is_closed_by_peer(&self) -> bool {
+        match &self.protocol {
+            Protocol::Selecting(_) => false,
+            Protocol::V12(conn) => conn.closed_by_peer,
+            Protocol::V13(conn) => conn.closed_by_peer,
+        }
+    }
+
+    /// Whether an error has ended the connection, such as a fatal alert of the peer.
+    pub(crate) fn has_failed(&self) -> bool {
+        match &self.protocol {
+            Protocol::Selecting(_) => false,
+            Protocol::V12(conn) => conn.failed,
+            Protocol::V13(conn) => conn.failed,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn v12(&self) -> &Conn12 {
+        match &self.protocol {
+            Protocol::V12(conn) => conn,
+            _ => panic!("not DTLS 1.2"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn v12_mut(&mut self) -> &mut Conn12 {
+        match &mut self.protocol {
+            Protocol::V12(conn) => conn,
+            _ => panic!("not DTLS 1.2"),
+        }
+    }
+}
+
+/// What has arrived before the version was known: the records with parts of a handshake message. The
+/// connection of the right version reads them again.
+#[derive(Default)]
+struct Undecided {
+    records: VecDeque<Vec<u8>>,
+}
+
+impl Undecided {
+    /// Keeps a record. The oldest ones make room for it, as the peer sends them again if they are
+    /// missing.
+    fn push(&mut self, record: &[u8]) {
+        while !early_queue_has_room(self.records.iter().map(Vec::len), record.len())
+            && self.records.pop_front().is_some()
+        {}
+        self.records.push_back(record.to_vec());
+    }
+
+    /// Reads them, and then all of the datagram that told the version. The result is that of the
+    /// latter.
+    fn read_again(self, datagram: &[u8], mut read: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        for record in &self.records {
+            // They were fine before, and must not keep the last one from being read.
+            let _ = read(record);
+        }
+        read(datagram)
     }
 }
 
 /// Whether a queue holding records of the sizes in `queued` may take one more of `size` bytes.
 fn early_queue_has_room(queued: impl ExactSizeIterator<Item = usize>, size: usize) -> bool {
     queued.len() < MAX_EARLY_RECORDS && queued.sum::<usize>() + size <= MAX_EARLY_BYTES
-}
-
-fn compact_raw_packets(raw_packets: &[Vec<u8>], maximum_transmission_unit: usize) -> Vec<BytesMut> {
-    let mut combined_raw_packets = vec![];
-    let mut current_combined_raw_packet = BytesMut::new();
-
-    for raw_packet in raw_packets {
-        if !current_combined_raw_packet.is_empty()
-            && current_combined_raw_packet.len() + raw_packet.len() >= maximum_transmission_unit
-        {
-            combined_raw_packets.push(current_combined_raw_packet);
-            current_combined_raw_packet = BytesMut::new();
-        }
-        current_combined_raw_packet.extend_from_slice(raw_packet);
-    }
-
-    if !current_combined_raw_packet.is_empty() {
-        combined_raw_packets.push(current_combined_raw_packet);
-    }
-
-    combined_raw_packets
-}
-
-fn split_bytes(bytes: &[u8], split_len: usize) -> Vec<Vec<u8>> {
-    let mut splits = vec![];
-    let num_bytes = bytes.len();
-    for i in (0..num_bytes).step_by(split_len) {
-        let mut j = i + split_len;
-        if j > num_bytes {
-            j = num_bytes;
-        }
-
-        splits.push(bytes[i..j].to_vec());
-    }
-
-    splits
 }

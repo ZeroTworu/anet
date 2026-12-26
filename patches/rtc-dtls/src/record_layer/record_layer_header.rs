@@ -51,6 +51,7 @@ pub const PROTOCOL_VERSION1_2: ProtocolVersion = ProtocolVersion {
 ///
 /// [RFC 4346 §6.2.1]: https://tools.ietf.org/html/rfc4346#section-6.2.1
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+#[non_exhaustive]
 pub struct ProtocolVersion {
     /// The major version byte.
     pub major: u8,
@@ -60,6 +61,7 @@ pub struct ProtocolVersion {
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
 /// The header on every DTLS record.
+#[non_exhaustive]
 pub struct RecordLayerHeader {
     /// What the record body holds.
     pub content_type: ContentType,
@@ -71,6 +73,38 @@ pub struct RecordLayerHeader {
     pub sequence_number: u64, // uint48 in spec
     /// The body length in bytes.
     pub content_len: u16,
+}
+
+impl RecordLayerHeader {
+    /// Sets [`content_type`](Self::content_type).
+    pub fn with_content_type(mut self, content_type: ContentType) -> Self {
+        self.content_type = content_type;
+        self
+    }
+
+    /// Sets [`protocol_version`](Self::protocol_version).
+    pub fn with_protocol_version(mut self, protocol_version: ProtocolVersion) -> Self {
+        self.protocol_version = protocol_version;
+        self
+    }
+
+    /// Sets [`epoch`](Self::epoch).
+    pub fn with_epoch(mut self, epoch: u16) -> Self {
+        self.epoch = epoch;
+        self
+    }
+
+    /// Sets [`sequence_number`](Self::sequence_number).
+    pub fn with_sequence_number(mut self, sequence_number: u64) -> Self {
+        self.sequence_number = sequence_number;
+        self
+    }
+
+    /// Sets [`content_len`](Self::content_len).
+    pub fn with_content_len(mut self, content_len: u16) -> Self {
+        self.content_len = content_len;
+        self
+    }
 }
 
 impl RecordLayerHeader {

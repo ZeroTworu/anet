@@ -56,13 +56,12 @@ const MAC_SHA1: &[u8] = &[
 /// The header must be marshalled rather than zero-filled, because `decrypt` re-parses it from
 /// the ciphertext buffer.
 fn record() -> (RecordLayerHeader, Vec<u8>) {
-    let header = RecordLayerHeader {
-        content_type: ContentType::ApplicationData,
-        protocol_version: PROTOCOL_VERSION1_2,
-        epoch: 1,
-        sequence_number: 1,
-        content_len: PAYLOAD_LEN as u16,
-    };
+    let header = RecordLayerHeader::default()
+        .with_content_type(ContentType::ApplicationData)
+        .with_protocol_version(PROTOCOL_VERSION1_2)
+        .with_epoch(1)
+        .with_sequence_number(1)
+        .with_content_len(PAYLOAD_LEN as u16);
     let mut raw = Vec::with_capacity(RECORD_LAYER_HEADER_SIZE + PAYLOAD_LEN);
     header.marshal(&mut raw).unwrap();
     raw.extend((0..PAYLOAD_LEN).map(|index| index as u8));

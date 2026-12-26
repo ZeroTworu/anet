@@ -10,7 +10,7 @@ use std::io::{Read, Write};
 #[derive(Clone, Debug, PartialEq, Eq)]
 /// A signature over the handshake so far, proving possession of the certificate's private key.
 pub struct HandshakeMessageCertificateVerify {
-    pub(crate) algorithm: SignatureHashAlgorithm,
+    pub(crate) algorithm: SignatureSchemeId,
     pub(crate) signature: Vec<u8>,
 }
 
@@ -33,8 +33,7 @@ impl HandshakeMessageCertificateVerify {
     ///
     /// Fails on a write error, or if a field exceeds the length its wire format allows.
     pub fn marshal<W: Write>(&self, writer: &mut W) -> Result<()> {
-        writer.write_u8(self.algorithm.hash as u8)?;
-        writer.write_u8(self.algorithm.signature as u8)?;
+        writer.write_u16::<BigEndian>(self.algorithm.into())?;
         writer.write_u16::<BigEndian>(self.signature.len() as u16)?;
         writer.write_all(&self.signature)?;
 
@@ -47,17 +46,13 @@ impl HandshakeMessageCertificateVerify {
     ///
     /// Fails if `reader` is truncated or its contents are not a valid encoding.
     pub fn unmarshal<R: Read>(reader: &mut R) -> Result<Self> {
-        let hash_algorithm = reader.read_u8()?.into();
-        let signature_algorithm = reader.read_u8()?.into();
+        let algorithm = reader.read_u16::<BigEndian>()?.into();
         let signature_length = reader.read_u16::<BigEndian>()? as usize;
         let mut signature = vec![0; signature_length];
         reader.read_exact(&mut signature)?;
 
         Ok(HandshakeMessageCertificateVerify {
-            algorithm: SignatureHashAlgorithm {
-                hash: hash_algorithm,
-                signature: signature_algorithm,
-            },
+            algorithm,
             signature,
         })
     }

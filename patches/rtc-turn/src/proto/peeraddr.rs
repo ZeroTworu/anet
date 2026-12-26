@@ -17,11 +17,26 @@ use stun::xoraddr::*;
 ///
 /// [RFC 5766 Section 14.3](https://www.rfc-editor.org/rfc/rfc5766#section-14.3).
 #[derive(PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub struct PeerAddress {
     /// The peer IP address.
     pub ip: IpAddr,
     /// The peer port.
     pub port: u16,
+}
+
+impl PeerAddress {
+    /// Sets [`ip`](Self::ip).
+    pub fn with_ip(mut self, ip: IpAddr) -> Self {
+        self.ip = ip;
+        self
+    }
+
+    /// Sets [`port`](Self::port).
+    pub fn with_port(mut self, port: u16) -> Self {
+        self.port = port;
+        self
+    }
 }
 
 impl Default for PeerAddress {
@@ -45,10 +60,9 @@ impl fmt::Display for PeerAddress {
 impl Setter for PeerAddress {
     /// Adds `XOR-PEER-ADDRESS` to message.
     fn add_to(&self, m: &mut Message) -> Result<()> {
-        let a = XorMappedAddress {
-            ip: self.ip,
-            port: self.port,
-        };
+        let a = XorMappedAddress::default()
+            .with_ip(self.ip)
+            .with_port(self.port);
         a.add_to_as(m, ATTR_XOR_PEER_ADDRESS)
     }
 }
