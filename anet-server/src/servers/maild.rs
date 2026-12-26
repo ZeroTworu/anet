@@ -7,8 +7,9 @@ use anet_common::consts::{MIN_HANDSHAKE_LEN, NONCE_LEN};
 use anet_common::maild::{
     derive_handshake_eph_secret, derive_hs_filename, derive_ring_dir_name, format_slot_filename,
     parse_maild_accounts_from_dsn, parse_padding_buckets, virtual_addr_from_token, CloudEntry,
-    MaildAccount, MaildApiError, MaildCloudClient, MaildPathNaming, RingEnvelope, RxRingWindow,
-    TxRingWindow, RING_FLAG_ACK_ONLY, RING_FLAG_HAS_POLL_HINT,
+    MaildAccount, MaildApiError, MaildCloudClient, MaildDnsResolver, MaildMetaLimiter,
+    MaildPathNaming, RingEnvelope, RxRingWindow, TxRingWindow, RING_FLAG_ACK_ONLY,
+    RING_FLAG_HAS_POLL_HINT,
 };
 use anet_common::transport::{unwrap_packet, wrap_packet_slice};
 use bytes::Bytes;
@@ -111,17 +112,17 @@ struct ServerSessionEntry {
     shared_key: [u8; 32],
     client_info: Arc<ClientTransportInfo>,
     session_pool: Arc<SessionRingPool>,
+    created_at: Instant,
     stop_flag: AtomicBool,
     last_activity_ms: AtomicU64,
 }
 
 struct AccountScheduler {
     account_idx: usize,
+    num_accounts: usize,
     account: MaildAccount,
     client: MaildCloudClient,
     upload_sem: Arc<Semaphore>,
-    meta_min_gap: Duration,
-    meta_next_at: Mutex<Instant>,
     rings: DashMap<String, Arc<ServerAccountRing>>,
     up_dir_to_session: DashMap<String, String>,
     pending_hs: DashMap<String, PendingHandshake>,
@@ -132,43 +133,22 @@ struct AccountScheduler {
 impl AccountScheduler {
     fn new(
         account_idx: usize,
+        num_accounts: usize,
         account: MaildAccount,
         client: MaildCloudClient,
         upload_slots_per_account: usize,
-        meta_rps_budget: usize,
     ) -> Self {
-        let rps = meta_rps_budget.clamp(2, 50) as u64;
-        let gap_ms = (1000 / rps).max(15);
         Self {
             account_idx,
+            num_accounts: num_accounts.max(1),
             account,
             client,
             upload_sem: Arc::new(Semaphore::new(upload_slots_per_account.clamp(1, 8))),
-            meta_min_gap: Duration::from_millis(gap_ms),
-            meta_next_at: Mutex::new(Instant::now()),
             rings: DashMap::new(),
             up_dir_to_session: DashMap::new(),
             pending_hs: DashMap::new(),
             server_reply_files: DashMap::new(),
             failed_candidates: DashMap::new(),
-        }
-    }
-
-    async fn pace_meta(&self) {
-        let wait_dur = {
-            let mut next_at = self.meta_next_at.lock().await;
-            let now = Instant::now();
-            if *next_at > now {
-                let target = *next_at;
-                *next_at = target + self.meta_min_gap;
-                target.saturating_duration_since(now)
-            } else {
-                *next_at = now + self.meta_min_gap;
-                Duration::ZERO
-            }
-        };
-        if !wait_dur.is_zero() {
-            tokio::time::sleep(wait_dur).await;
         }
     }
 
@@ -188,14 +168,16 @@ fn compute_poll_hint_ms(
     meta_rps_budget: usize,
 ) -> u16 {
     let active_n = scheduler.active_client_count(active_window_ms).max(1) as u64;
-    let client_rps_share = (meta_rps_budget as u64 / 2).max(2);
-    let ms = (1000 * active_n) / client_rps_share;
+    let acc_n = scheduler.num_accounts.max(1) as u64;
+    let per_acc_share = (meta_rps_budget as u64 / (2 * acc_n)).max(2);
+    let ms = (1000 * active_n) / per_acc_share;
     ms.clamp(poll_active_ms.max(80), 1500) as u16
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run_client_downlink_batcher(
     mut rx_router: mpsc::Receiver<Bytes>,
+    registry: Arc<ClientRegistry>,
     client_info: Arc<ClientTransportInfo>,
     session_entry: Arc<ServerSessionEntry>,
     naming: MaildPathNaming,
@@ -215,10 +197,17 @@ async fn run_client_downlink_batcher(
     );
 
     while !session_entry.stop_flag.load(Ordering::Relaxed) {
+        if rx_router.is_closed() || registry.get_by_session(&client_info.session_id).is_none() {
+            session_entry.stop_flag.store(true, Ordering::SeqCst);
+            break;
+        }
         if batcher.is_empty() {
             tokio::select! {
                 pkt_opt = rx_router.recv() => {
-                    let Some(pkt) = pkt_opt else { break };
+                    let Some(pkt) = pkt_opt else {
+                        session_entry.stop_flag.store(true, Ordering::SeqCst);
+                        break;
+                    };
                     batcher.push(pkt);
                 }
                 _ = tokio::time::sleep(Duration::from_millis(500)) => continue,
@@ -232,9 +221,15 @@ async fn run_client_downlink_batcher(
             }
         }
 
-        if !batcher.has_priority() && batcher.current_bytes() < max_batch_bytes && coalesce_ms > 0 {
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(coalesce_ms);
-            while batcher.current_bytes() < max_batch_bytes && !batcher.has_priority() {
+        if batcher.current_bytes() < max_batch_bytes && coalesce_ms > 0 {
+            let wait_start = tokio::time::Instant::now();
+            while batcher.current_bytes() < max_batch_bytes {
+                let cap_ms = if batcher.has_priority() {
+                    coalesce_ms.min(25)
+                } else {
+                    coalesce_ms
+                };
+                let deadline = wait_start + Duration::from_millis(cap_ms);
                 let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if rem.is_zero() {
                     break;
@@ -242,7 +237,10 @@ async fn run_client_downlink_batcher(
                 tokio::select! {
                     biased;
                     pkt_opt = rx_router.recv() => {
-                        let Some(pkt) = pkt_opt else { return };
+                        let Some(pkt) = pkt_opt else {
+                            session_entry.stop_flag.store(true, Ordering::SeqCst);
+                            return;
+                        };
                         batcher.push(pkt);
                     }
                     _ = tokio::time::sleep(rem) => break,
@@ -261,6 +259,10 @@ async fn run_client_downlink_batcher(
         let wait_started = Instant::now();
         let mut last_stall_log = Instant::now();
         while !session_entry.stop_flag.load(Ordering::Relaxed) {
+            if rx_router.is_closed() || registry.get_by_session(&client_info.session_id).is_none() {
+                session_entry.stop_flag.store(true, Ordering::SeqCst);
+                break;
+            }
             let rings = session_entry.session_pool.rings.read().await.clone();
             if !rings.is_empty() {
                 let any_healthy = rings.iter().any(|r| r.healthy.load(Ordering::Acquire));
@@ -409,15 +411,30 @@ async fn run_client_downlink_batcher(
                         ..
                     }) => {
                         warn!(
-                            "[Maild Downlink][{}][Acc #{}] Rate limit/captcha uploading {} (attempt {}): {message}",
-                            ring.session_id, ring.account_idx, slot_path, attempt
+                            "[Maild Downlink][{}][Acc #{}] Rate limit/captcha uploading {} (attempt {}, captcha={}): {message}",
+                            ring.session_id, ring.account_idx, slot_path, attempt, is_captcha
                         );
-                        if is_captcha {
+                        if attempt >= 3 {
                             ring.healthy.store(false, Ordering::Release);
-                            tokio::time::sleep(throttle_backoff).await;
+                        }
+                        let wait = ring
+                            .scheduler
+                            .client
+                            .meta_limiter()
+                            .remaining_cooldown()
+                            .await
+                            .max(delay.min(Duration::from_secs(2)))
+                            .min(throttle_backoff.max(Duration::from_secs(15)));
+                        let deadline = Instant::now() + wait;
+                        while !sess_c.stop_flag.load(Ordering::Relaxed) {
+                            let rem = deadline.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                break;
+                            }
+                            tokio::time::sleep(rem.min(Duration::from_millis(500))).await;
+                        }
+                        if attempt >= 3 {
                             ring.healthy.store(true, Ordering::Release);
-                        } else {
-                            tokio::time::sleep(delay.min(throttle_backoff)).await;
                         }
                     }
                     Err(e) => {
@@ -603,7 +620,15 @@ async fn process_ring_entries(
     if cur_rx_contig > last_acked {
         let unacked = cur_rx_contig - last_acked;
         let since_ack = now_epoch_ms().saturating_sub(ring.last_ack_sent_ms.load(Ordering::Relaxed));
-        if (unacked >= ack_threshold || since_ack >= 150)
+        let in_cooldown = !ring
+            .scheduler
+            .client
+            .meta_limiter()
+            .remaining_cooldown()
+            .await
+            .is_zero();
+        if !in_cooldown
+            && (unacked >= ack_threshold || since_ack >= 300)
             && ring
                 .ack_inflight
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -738,13 +763,34 @@ async fn run_account_scheduler_loop(
 
     loop {
         let now = Instant::now();
+        let has_pending_hs = !scheduler.pending_hs.is_empty();
+        let has_recent_unbound_session = active_sessions.iter().any(|sess_ref| {
+            let sess = sess_ref.value();
+            !sess.stop_flag.load(Ordering::Relaxed)
+                && !scheduler.rings.contains_key(&sess.session_id)
+                && sess.created_at.elapsed() <= Duration::from_secs(10)
+        });
+        let adaptive_root_interval_ms = if has_pending_hs || has_recent_unbound_session {
+            250
+        } else if scheduler.account_idx == 0 {
+            handshake_poll_ms.max(500)
+        } else {
+            (handshake_poll_ms * 4).max(4_000)
+        };
+        if (has_pending_hs || has_recent_unbound_session)
+            && scheduler.client.meta_limiter().remaining_cooldown().await.is_zero()
+        {
+            let fast_cap = now + Duration::from_millis(250);
+            if next_root_poll > fast_cap {
+                next_root_poll = fast_cap;
+            }
+        }
 
         // 1. Poll root_dir for Handshakes (Phase 1 / Phase 3) & Secondary Account Multi-Account Striping Binds
         if now >= next_root_poll {
-            scheduler.pace_meta().await;
             match scheduler.client.list_folder(&root_dir).await {
                 Ok(entries) => {
-                    next_root_poll = Instant::now() + Duration::from_millis(handshake_poll_ms);
+                    next_root_poll = Instant::now() + Duration::from_millis(adaptive_root_interval_ms);
 
                     // 1a. Match newly created ring directories from already authenticated sessions (Active-Active bind)
                     if !active_sessions.is_empty() {
@@ -859,6 +905,7 @@ async fn run_account_scheduler_loop(
                                                     shared_key,
                                                     client_info: client_info.clone(),
                                                     session_pool: session_pool.clone(),
+                                                    created_at: Instant::now(),
                                                     stop_flag: AtomicBool::new(false),
                                                     last_activity_ms: AtomicU64::new(now_epoch_ms()),
                                                 });
@@ -897,9 +944,11 @@ async fn run_account_scheduler_loop(
 
                                                 let naming_c = naming.clone();
                                                 let buckets_c = padding_buckets.clone();
+                                                let reg_dl = registry.clone();
                                                 tokio::spawn(async move {
                                                     run_client_downlink_batcher(
                                                         rx_router,
+                                                        reg_dl,
                                                         client_info,
                                                         session_entry,
                                                         naming_c,
@@ -1056,8 +1105,10 @@ async fn run_account_scheduler_loop(
                                     scheduler.account_idx, entry.home, wait_secs
                                 );
                                 if is_rate_limited {
-                                    next_root_poll =
-                                        Instant::now() + throttle_backoff.max(Duration::from_secs(3));
+                                    let cd = scheduler.client.meta_limiter().remaining_cooldown().await;
+                                    next_root_poll = Instant::now()
+                                        + cd.max(Duration::from_secs(1))
+                                        + Duration::from_millis(250);
                                     break;
                                 }
                             }
@@ -1069,7 +1120,10 @@ async fn run_account_scheduler_loop(
                         "[Maild Server][Acc #{}] Rate limit polling root_dir: {message}",
                         scheduler.account_idx
                     );
-                    next_root_poll = Instant::now() + throttle_backoff;
+                    let cd = scheduler.client.meta_limiter().remaining_cooldown().await;
+                    next_root_poll = Instant::now()
+                        + cd.max(Duration::from_secs(1))
+                        + Duration::from_millis(250);
                 }
                 Err(e) => {
                     warn!("[Maild Server][Acc #{}] Root poll error ({}): {e:#}", scheduler.account_idx, root_dir);
@@ -1109,11 +1163,20 @@ async fn run_account_scheduler_loop(
         let now_ms = now_epoch_ms();
 
         for ring in rings_snapshot {
+            if registry.get_by_session(&ring.session_id).is_none() {
+                if let Some((_, sess)) = active_sessions.remove(&ring.session_id) {
+                    sess.stop_flag.store(true, Ordering::SeqCst);
+                    sess.session_pool.pool_updated.notify_waiters();
+                }
+                if let Some((_, removed_ring)) = scheduler.rings.remove(&ring.session_id) {
+                    scheduler.up_dir_to_session.remove(&removed_ring.up_dir_name);
+                }
+                continue;
+            }
             let due = *ring.next_poll_at.lock().await <= Instant::now();
             if !due {
                 continue;
             }
-            scheduler.pace_meta().await;
             match scheduler.client.list_folder(&ring.up_dir).await {
                 Ok(entries) => {
                     ring.healthy.store(true, Ordering::Release);
@@ -1146,7 +1209,7 @@ async fn run_account_scheduler_loop(
                     let since_active =
                         now_ms.saturating_sub(ring.last_activity_ms.load(Ordering::Relaxed));
                     let next_delay_ms = if had_new {
-                        0
+                        poll_active_ms.min(80)
                     } else if since_active <= poll_active_window_ms {
                         (poll_active_ms.saturating_mul(active_n)).clamp(poll_active_ms, 1500)
                     } else {
@@ -1163,7 +1226,9 @@ async fn run_account_scheduler_loop(
                         "[Maild Server][Acc #{}] Rate limit polling {}: {message}",
                         scheduler.account_idx, ring.up_dir
                     );
-                    *ring.next_poll_at.lock().await = Instant::now() + throttle_backoff;
+                    let cd = scheduler.client.meta_limiter().remaining_cooldown().await;
+                    *ring.next_poll_at.lock().await =
+                        Instant::now() + cd.max(Duration::from_secs(1)) + Duration::from_millis(250);
                 }
                 Err(e) => {
                     warn!(
@@ -1210,7 +1275,7 @@ pub async fn run_maild_server(
     let workers_per_dir = cfg.workers_per_dir.clamp(1, 8);
     let upload_slots_per_account = cfg.upload_slots_per_account.clamp(1, 8);
     let max_inflight = cfg.max_inflight.clamp(1, ring_slots);
-    let meta_rps_budget = cfg.meta_rps_budget.clamp(2, 50);
+    let meta_rps_budget = cfg.meta_rps_budget.clamp(2, 30);
     let poll_active_ms = cfg.poll_active_ms.clamp(50, 5_000);
     let poll_quiet_ms = cfg.poll_quiet_ms.clamp(250, 30_000);
     let poll_active_window_ms = cfg.poll_active_window_ms.clamp(1_000, 60_000);
@@ -1226,8 +1291,9 @@ pub async fn run_maild_server(
     let safe_base_ip = get_safe_fake_base(&config.network.net);
     let tls_cfg = config.stealth.to_tls_client_config();
 
+    let num_accounts = accounts.len().max(1);
     info!(
-        "[Maild Server] Initializing with {} account(s) (Root: {}, RingSlots: {}, Batch: {} KiB, UploadSlots/acc: {}, MetaRPS/acc: {})",
+        "[Maild Server] Initializing with {} account(s) (Root: {}, RingSlots: {}, Batch: {} KiB, UploadSlots/acc: {}, SharedMetaRPS: {})",
         accounts.len(),
         root_dir,
         ring_slots,
@@ -1236,22 +1302,26 @@ pub async fn run_maild_server(
         meta_rps_budget
     );
 
+    let shared_dns = Arc::new(MaildDnsResolver::new());
+    let shared_meta_limiter = Arc::new(MaildMetaLimiter::new(meta_rps_budget));
     let active_sessions: Arc<DashMap<String, Arc<ServerSessionEntry>>> = Arc::new(DashMap::new());
     let mut schedulers = Vec::with_capacity(accounts.len());
     for (idx, acc) in accounts.into_iter().enumerate() {
-        let client = MaildCloudClient::new(
+        let client = MaildCloudClient::new_with_shared(
             acc.clone(),
             tls_cfg.clone(),
             command_timeout,
             upload_slots_per_account.saturating_mul(3).max(8),
+            shared_dns.clone(),
+            shared_meta_limiter.clone(),
         )
         .with_context(|| format!("Failed to initialize MaildCloudClient for {}", acc.email))?;
         schedulers.push(Arc::new(AccountScheduler::new(
             idx,
+            num_accounts,
             acc,
             client,
             upload_slots_per_account,
-            meta_rps_budget,
         )));
     }
 

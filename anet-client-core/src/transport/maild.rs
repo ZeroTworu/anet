@@ -9,7 +9,8 @@ use anet_common::maild::{
     derive_handshake_eph_secret, derive_hs_filename, derive_ring_dir_name, format_slot_filename,
     parse_dsn_query_pairs, parse_maild_accounts_from_dsn, parse_padding_buckets,
     percent_decode_str, random_hs_filename,
-    MaildAccount, MaildApiError, MaildCloudClient, MaildDnsResolver, MaildPathNaming, RingEnvelope, RxRingWindow,
+    MaildAccount, MaildApiError, MaildCloudClient, MaildDnsResolver, MaildMetaLimiter, MaildPathNaming,
+    RingEnvelope, RxRingWindow,
     TxRingWindow, RING_FLAG_ACK_ONLY, RING_FLAG_BIND_ONLY,
 };
 use anet_common::stream_framing::{frame_packet_into, FrameReader};
@@ -241,6 +242,11 @@ impl MaildCloudTransport {
                             cfg.max_inflight = n;
                         }
                     }
+                    "meta_rps_budget" | "meta_rps" => {
+                        if let Ok(n) = val.parse::<usize>() {
+                            cfg.meta_rps_budget = n;
+                        }
+                    }
                     "poll_active_ms" => {
                         if let Ok(n) = val.parse::<u64>() {
                             cfg.poll_active_ms = n;
@@ -312,17 +318,31 @@ async fn upload_with_retries(
                 ..
             }) => {
                 warn!(
-                    "[Maild Client][{}] Rate limit/captcha on upload {} (attempt {}): {message}",
+                    "[Maild Client][{}] Rate limit/captcha on upload {} (attempt {}, captcha={}): {message}",
                     client.email(),
                     slot_path,
-                    attempts
+                    attempts,
+                    is_captcha
                 );
-                if is_captcha {
+                if attempts >= 3 {
                     healthy.store(false, Ordering::Release);
-                    tokio::time::sleep(throttle_backoff).await;
+                }
+                let wait = client
+                    .meta_limiter()
+                    .remaining_cooldown()
+                    .await
+                    .max(delay.min(Duration::from_secs(2)))
+                    .min(throttle_backoff.max(Duration::from_secs(15)));
+                let deadline = Instant::now() + wait;
+                while !stop_flag.load(Ordering::Relaxed) {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    tokio::time::sleep(rem.min(Duration::from_millis(500))).await;
+                }
+                if attempts >= 3 {
                     healthy.store(true, Ordering::Release);
-                } else {
-                    tokio::time::sleep(delay.min(throttle_backoff)).await;
                 }
             }
             Err(e) => {
@@ -403,10 +423,16 @@ async fn run_client_uplink_dispatcher(
             }
         }
 
-        // Adaptive coalesce: flush priority traffic immediately; wait up to coalesce_ms for bulk bursts
-        if !batcher.has_priority() && batcher.current_bytes() < max_batch_bytes && coalesce_ms > 0 {
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(coalesce_ms);
-            while batcher.current_bytes() < max_batch_bytes && !batcher.has_priority() {
+        // Adaptive coalesce: bound priority micro-batches to <=25ms so small interactive packets coalesce cleanly
+        if batcher.current_bytes() < max_batch_bytes && coalesce_ms > 0 {
+            let wait_start = tokio::time::Instant::now();
+            while batcher.current_bytes() < max_batch_bytes {
+                let cap_ms = if batcher.has_priority() {
+                    coalesce_ms.min(25)
+                } else {
+                    coalesce_ms
+                };
+                let deadline = wait_start + Duration::from_millis(cap_ms);
                 let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if rem.is_zero() {
                     break;
@@ -511,8 +537,10 @@ async fn run_client_uplink_dispatcher(
         slot.last_acked_rx.fetch_max(ring_ack, Ordering::Release);
         let now_ms = now_epoch_ms();
         slot.last_ack_sent_ms.store(now_ms, Ordering::Release);
-        tunnel_last_activity_ms.store(now_ms, Ordering::Relaxed);
-        tunnel_reader_wake_notify.notify_waiters();
+        let prev_act_ms = tunnel_last_activity_ms.swap(now_ms, Ordering::Relaxed);
+        if now_ms.saturating_sub(prev_act_ms) > 1_000 {
+            tunnel_reader_wake_notify.notify_waiters();
+        }
 
         let raw_len = raw_batch.len();
         let env = RingEnvelope {
@@ -588,6 +616,7 @@ async fn run_client_account_poller(
     let mut dl_fail_streak = 0u32;
     let mut rx_batches = 0u64;
     let mut poll_err_streak = 0u32;
+    let mut last_poll_at: Option<Instant> = None;
     let ack_threshold = ((max_inflight / 2).max(2)) as u64;
 
     info!(
@@ -596,23 +625,36 @@ async fn run_client_account_poller(
     );
 
     while !stop_flag.load(Ordering::Relaxed) {
-        if !force_immediate {
-            let since_active = now_epoch_ms().saturating_sub(tunnel_last_activity_ms.load(Ordering::Relaxed));
-            let wait_ms = if since_active <= poll_active_window_ms {
-                let hint = slot.server_poll_hint_ms.load(Ordering::Relaxed);
-                poll_active_ms.max(hint).clamp(50, 5_000)
-            } else {
-                poll_quiet_ms.max(250)
-            };
-            tokio::select! {
-                _ = tunnel_reader_wake_notify.notified() => {}
-                _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+        let since_active = now_epoch_ms().saturating_sub(tunnel_last_activity_ms.load(Ordering::Relaxed));
+        let wait_ms = if force_immediate {
+            poll_active_ms.min(80)
+        } else if since_active <= poll_active_window_ms {
+            let hint = slot.server_poll_hint_ms.load(Ordering::Relaxed);
+            poll_active_ms.max(hint).clamp(50, 5_000)
+        } else {
+            poll_quiet_ms.max(250)
+        };
+        force_immediate = false;
+        let mut woken_by_tx = false;
+        tokio::select! {
+            _ = tunnel_reader_wake_notify.notified() => {
+                woken_by_tx = true;
+            }
+            _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+        }
+        if woken_by_tx {
+            if let Some(prev_poll) = last_poll_at {
+                let min_gap = Duration::from_millis(poll_active_ms.min(80));
+                let elapsed = prev_poll.elapsed();
+                if elapsed < min_gap {
+                    tokio::time::sleep(min_gap - elapsed).await;
+                }
             }
         }
-        force_immediate = false;
         if stop_flag.load(Ordering::Relaxed) {
             break;
         }
+        last_poll_at = Some(Instant::now());
 
         let entries = match slot.client.list_folder(&slot.dn_dir).await {
             Ok(list) => {
@@ -641,7 +683,17 @@ async fn run_client_account_poller(
                     "[Maild Downlink][Acc #{}] Rate limit/captcha polling {}: {message}",
                     slot.index, slot.dn_dir
                 );
-                tokio::time::sleep(throttle_backoff).await;
+                let cd = slot.client.meta_limiter().remaining_cooldown().await;
+                let wait = (cd.max(Duration::from_secs(1)) + Duration::from_millis(250))
+                    .min(throttle_backoff.max(Duration::from_secs(15)));
+                let deadline = Instant::now() + wait;
+                while !stop_flag.load(Ordering::Relaxed) {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    tokio::time::sleep(rem.min(Duration::from_millis(500))).await;
+                }
                 continue;
             }
             Err(e) => {
@@ -783,7 +835,9 @@ async fn run_client_account_poller(
         if cur_rx_contig > last_acked {
             let unacked = cur_rx_contig - last_acked;
             let since_ack = now_epoch_ms().saturating_sub(slot.last_ack_sent_ms.load(Ordering::Relaxed));
-            if (unacked >= ack_threshold || since_ack >= 150)
+            let in_cooldown = !slot.client.meta_limiter().remaining_cooldown().await.is_zero();
+            if !in_cooldown
+                && (unacked >= ack_threshold || since_ack >= 300)
                 && slot
                     .ack_inflight
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -851,6 +905,7 @@ impl ClientTransport for MaildCloudTransport {
         let coalesce_ms = cfg.batch_coalesce_ms.clamp(0, 100);
         let workers_per_dir = cfg.workers_per_dir.clamp(1, 8);
         let max_inflight = cfg.max_inflight.clamp(1, ring_slots);
+        let meta_rps_budget = cfg.meta_rps_budget.clamp(2, 30);
         let poll_active_ms = cfg.poll_active_ms.clamp(50, 5_000);
         let poll_quiet_ms = cfg.poll_quiet_ms.clamp(250, 30_000);
         let poll_active_window_ms = cfg.poll_active_window_ms.clamp(1_000, 60_000);
@@ -861,23 +916,26 @@ impl ClientTransport for MaildCloudTransport {
         let tls_cfg = self.server.effective_tls_config(&self.config.stealth);
 
         info!(
-            "[Maild Client] Connecting (Accounts: {}, RingSlots: {}, Batch: {} KiB, Workers/dir: {}, MaxInflight: {})",
+            "[Maild Client] Connecting (Accounts: {}, RingSlots: {}, Batch: {} KiB, Workers/dir: {}, MaxInflight: {}, SharedMetaRPS: {})",
             accounts.len(),
             ring_slots,
             max_batch_bytes / 1024,
             workers_per_dir,
-            max_inflight
+            max_inflight,
+            meta_rps_budget
         );
 
         let dns_resolver = Arc::new(MaildDnsResolver::new());
+        let shared_meta_limiter = Arc::new(MaildMetaLimiter::new(meta_rps_budget));
         let mut clients = Vec::with_capacity(accounts.len());
         for acc in &accounts {
-            clients.push(MaildCloudClient::new_with_resolver(
+            clients.push(MaildCloudClient::new_with_shared(
                 acc.clone(),
                 tls_cfg.clone(),
                 command_timeout,
                 workers_per_dir.saturating_mul(3).max(8),
                 dns_resolver.clone(),
+                shared_meta_limiter.clone(),
             )?);
         }
 
@@ -1196,7 +1254,7 @@ mod tests {
         let mut core = CoreConfig::default();
         core.maild.max_batch_kb = 128;
         let server = ServerConfig {
-            dsn: "maild://u%40mail.ru:p@cloud.mail.ru:443?root_dir=%2FBackup%2FData&path_domain_sep=custom42&ring_slots=16&max_batch_kb=256&workers_per_dir=4&max_inflight=8&poll_active_ms=75&poll_quiet_ms=1500&padding_buckets=32768,131072".to_string(),
+            dsn: "maild://u%40mail.ru:p@cloud.mail.ru:443?root_dir=%2FBackup%2FData&path_domain_sep=custom42&ring_slots=16&max_batch_kb=256&workers_per_dir=4&max_inflight=8&meta_rps_budget=12&poll_active_ms=75&poll_quiet_ms=1500&padding_buckets=32768,131072".to_string(),
             ..Default::default()
         };
         let transport = MaildCloudTransport::new(core, server);
@@ -1207,6 +1265,7 @@ mod tests {
         assert_eq!(eff.max_batch_kb, 256);
         assert_eq!(eff.workers_per_dir, 4);
         assert_eq!(eff.max_inflight, 8);
+        assert_eq!(eff.meta_rps_budget, 12);
         assert_eq!(eff.poll_active_ms, 75);
         assert_eq!(eff.poll_quiet_ms, 1500);
         assert_eq!(eff.padding_buckets, "32768,131072");

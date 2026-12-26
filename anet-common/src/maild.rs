@@ -1,6 +1,5 @@
 use crate::boring_tls::TlsClientConfig;
 use crate::consts::TRANSPORT_ENVELOPE_OVERHEAD;
-use crate::http_help::BrowserProfile;
 use anyhow::{Context, Result};
 use bytes::{BufMut, Bytes, BytesMut};
 use log::{debug, error, info, warn};
@@ -723,11 +722,124 @@ impl reqwest::dns::Resolve for MaildDnsResolver {
     }
 }
 
+#[derive(Debug)]
+struct MaildMetaLimiterState {
+    next_slot_at: Instant,
+    cooldown_until: Instant,
+    last_rate_limit_at: Option<Instant>,
+    captcha_streak: u32,
+}
+
+/// Shared per-process / per-egress-IP rate limiter and SmartCaptcha WAF cooldown coordinator
+/// across all Mail.ru Cloud accounts used by a single client or server instance.
+#[derive(Debug)]
+pub struct MaildMetaLimiter {
+    min_gap: Duration,
+    state: Mutex<MaildMetaLimiterState>,
+}
+
+impl MaildMetaLimiter {
+    pub fn new(max_rps: usize) -> Self {
+        let rps = max_rps.clamp(1, 30) as u64;
+        let gap_ms = (1000 / rps).max(33);
+        let now = Instant::now();
+        Self {
+            min_gap: Duration::from_millis(gap_ms),
+            state: Mutex::new(MaildMetaLimiterState {
+                next_slot_at: now,
+                cooldown_until: now,
+                last_rate_limit_at: None,
+                captcha_streak: 0,
+            }),
+        }
+    }
+
+    pub fn min_gap(&self) -> Duration {
+        self.min_gap
+    }
+
+    pub async fn remaining_cooldown(&self) -> Duration {
+        let st = self.state.lock().await;
+        st.cooldown_until.saturating_duration_since(Instant::now())
+    }
+
+    /// Acquires a staggered `/api/m1/` (or auth/dispatcher) request slot, waiting out any active WAF cooldown.
+    pub async fn acquire(&self) {
+        loop {
+            let wait_dur = {
+                let mut st = self.state.lock().await;
+                let now = Instant::now();
+                let base = st.next_slot_at.max(st.cooldown_until);
+                let slot_at = if base > now { base } else { now };
+                st.next_slot_at = slot_at + self.min_gap;
+                slot_at.saturating_duration_since(now)
+            };
+            if !wait_dur.is_zero() {
+                tokio::time::sleep(wait_dur).await;
+            }
+            if self.remaining_cooldown().await.is_zero() {
+                return;
+            }
+        }
+    }
+
+    /// Waits out any active WAF cooldown without consuming a `/api/m1/` RPS slot (used for shard PUT/GET).
+    pub async fn wait_cooldown_only(&self) {
+        loop {
+            let rem = self.remaining_cooldown().await;
+            if rem.is_zero() {
+                return;
+            }
+            tokio::time::sleep(rem).await;
+        }
+    }
+
+    /// Records a 429 / HTML SmartCaptcha response with 2s wave deduplication, exponential backoff, and jitter.
+    pub async fn on_rate_limited(&self, is_captcha: bool) -> Duration {
+        let mut st = self.state.lock().await;
+        let now = Instant::now();
+        let same_wave = st
+            .last_rate_limit_at
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(2));
+        if !same_wave {
+            st.last_rate_limit_at = Some(now);
+            st.captcha_streak = st.captcha_streak.saturating_add(1);
+            let exp = st.captcha_streak.saturating_sub(1).min(4);
+            let base_ms = if is_captcha { 4_000u64 } else { 2_000u64 };
+            let raw_ms = base_ms.saturating_mul(1u64 << exp).min(60_000);
+            let jitter_span = (raw_ms * 30 / 100).max(1);
+            let jitter_ms = (OsRng.next_u32() as u64) % jitter_span;
+            let target = now + Duration::from_millis((raw_ms + jitter_ms).min(75_000));
+            if target > st.cooldown_until {
+                st.cooldown_until = target;
+            }
+        } else {
+            let min_target = now + Duration::from_millis(if is_captcha { 4_000 } else { 2_000 });
+            if min_target > st.cooldown_until {
+                st.cooldown_until = min_target;
+            }
+        }
+        if st.cooldown_until > st.next_slot_at {
+            st.next_slot_at = st.cooldown_until;
+        }
+        st.cooldown_until.saturating_duration_since(now)
+    }
+
+    /// Clears backoff streak on a clean API response once any prior cooldown window has elapsed.
+    pub async fn record_success(&self) {
+        let mut st = self.state.lock().await;
+        if Instant::now() >= st.cooldown_until && st.captcha_streak > 0 {
+            st.captcha_streak = 0;
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct MaildCloudClient {
     account: MaildAccount,
     http: Client,
     dns_resolver: Arc<MaildDnsResolver>,
+    meta_limiter: Arc<MaildMetaLimiter>,
     token_state: Arc<Mutex<Option<OAuthTokenCache>>>,
     shard_state: Arc<Mutex<Option<ShardEndpoints>>>,
     prewarmed_download_bases: Arc<StdRwLock<Vec<String>>>,
@@ -759,13 +871,33 @@ impl MaildCloudClient {
         pool_max_idle: usize,
         dns_resolver: Arc<MaildDnsResolver>,
     ) -> Result<Self> {
-        let profile = BrowserProfile::with_tls_config(tls_config);
-        let builder = profile
-            .build_reqwest_builder(profile.cookie_jar.clone())?
+        Self::new_with_shared(
+            account,
+            tls_config,
+            request_timeout,
+            pool_max_idle,
+            dns_resolver,
+            Arc::new(MaildMetaLimiter::new(10)),
+        )
+    }
+
+    pub fn new_with_shared(
+        account: MaildAccount,
+        tls_config: TlsClientConfig,
+        request_timeout: Duration,
+        pool_max_idle: usize,
+        dns_resolver: Arc<MaildDnsResolver>,
+        meta_limiter: Arc<MaildMetaLimiter>,
+    ) -> Result<Self> {
+        // Use plain HTTP/1.1 BoringSSL TLS without BrowserProfile's Chrome/Firefox JA3 or h2 ALPN,
+        // avoiding a JA3 vs `rclone/v1.68.0` User-Agent mismatch at Mail.ru SmartCaptcha WAF.
+        let mut builder = Client::builder()
             .cookie_store(false)
             .http1_only()
             .tls_alps_h2(false)
             .tls_ech_grease(false)
+            .tls_danger_accept_invalid_certs(!tls_config.verify_peer)
+            .tls_danger_accept_invalid_hostnames(!tls_config.verify_peer)
             .dns_resolver(dns_resolver.clone())
             .user_agent(MAILD_SHARD_USER_AGENT)
             .timeout(request_timeout)
@@ -773,6 +905,14 @@ impl MaildCloudClient {
             .pool_max_idle_per_host(pool_max_idle.max(4))
             .pool_idle_timeout(Some(Duration::from_secs(90)))
             .tcp_nodelay(true);
+        if tls_config.tls_frag.enabled {
+            builder = builder.tls_hello_fragment(
+                tls_config.tls_frag.min_len,
+                tls_config.tls_frag.max_len,
+                tls_config.tls_frag.min_delay_ms,
+                tls_config.tls_frag.max_delay_ms,
+            );
+        }
         let http = builder
             .build()
             .context("Failed to build MaildCloudClient reqwest client")?;
@@ -781,6 +921,7 @@ impl MaildCloudClient {
             account,
             http,
             dns_resolver,
+            meta_limiter,
             token_state: Arc::new(Mutex::new(None)),
             shard_state: Arc::new(Mutex::new(None)),
             prewarmed_download_bases: Arc::new(StdRwLock::new(Vec::new())),
@@ -788,6 +929,10 @@ impl MaildCloudClient {
             upload_mode: Arc::new(AtomicU8::new(UPLOAD_MODE_QUERY_TOKEN)),
             download_mode: Arc::new(AtomicU8::new(DOWNLOAD_MODE_BEARER)),
         })
+    }
+
+    pub fn meta_limiter(&self) -> &Arc<MaildMetaLimiter> {
+        &self.meta_limiter
     }
 
     pub fn email(&self) -> &str {
@@ -1012,6 +1157,7 @@ impl MaildCloudClient {
     }
 
     async fn execute_oauth_request(&self, body: String) -> std::result::Result<OAuthTokenCache, MaildApiError> {
+        self.meta_limiter.acquire().await;
         let req = self
             .apply_api_headers(self.http.post(MAILD_OAUTH_TOKEN_URL))
             .header("Content-Type", "application/x-www-form-urlencoded")
@@ -1029,6 +1175,7 @@ impl MaildCloudClient {
             .map_err(|e| MaildApiError::Network(format!("o2.mail.ru/token read: {e:#}")))?;
 
         if Self::detect_html_captcha(&headers, &raw) {
+            self.meta_limiter.on_rate_limited(true).await;
             return Err(MaildApiError::RateLimited {
                 status: status.as_u16(),
                 is_captcha: true,
@@ -1039,6 +1186,7 @@ impl MaildCloudClient {
             });
         }
         if status == StatusCode::TOO_MANY_REQUESTS {
+            self.meta_limiter.on_rate_limited(false).await;
             return Err(MaildApiError::RateLimited {
                 status: 429,
                 is_captcha: false,
@@ -1060,6 +1208,7 @@ impl MaildCloudClient {
                 .unwrap_or_else(|| format!("HTTP {status} without access_token"));
             return Err(MaildApiError::AuthFailed(err_desc));
         };
+        self.meta_limiter.record_success().await;
         let ttl_secs = parsed.expires_in.unwrap_or(3600).max(120);
         Ok(OAuthTokenCache {
             access_token,
@@ -1117,6 +1266,7 @@ impl MaildCloudClient {
     }
 
     async fn fetch_single_shard(&self, endpoint: &str) -> std::result::Result<String, MaildApiError> {
+        self.meta_limiter.acquire().await;
         let url = format!("{MAILD_DISPATCHER_BASE}/{endpoint}");
         let req = self.apply_api_headers(self.http.get(&url));
         let resp = req
@@ -1130,6 +1280,7 @@ impl MaildCloudClient {
             .await
             .map_err(|e| MaildApiError::Network(format!("dispatcher/{endpoint} read: {e:#}")))?;
         if Self::detect_html_captcha(&headers, &raw) {
+            self.meta_limiter.on_rate_limited(true).await;
             return Err(MaildApiError::RateLimited {
                 status: status.as_u16(),
                 is_captcha: true,
@@ -1137,6 +1288,14 @@ impl MaildCloudClient {
                     "dispatcher/{endpoint} HTML challenge ({})",
                     Self::html_preview(&raw)
                 ),
+            });
+        }
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            self.meta_limiter.on_rate_limited(false).await;
+            return Err(MaildApiError::RateLimited {
+                status: 429,
+                is_captcha: false,
+                message: format!("dispatcher/{endpoint} HTTP 429"),
             });
         }
         if !status.is_success() {
@@ -1166,6 +1325,7 @@ impl MaildCloudClient {
                 }
             }
         }
+        self.meta_limiter.record_success().await;
         if trimmed.ends_with('/') {
             Ok(trimmed.to_string())
         } else {
@@ -1185,6 +1345,7 @@ impl MaildCloudClient {
         let form_body = encode_form_pairs(params);
 
         for attempt in 0..2u8 {
+            self.meta_limiter.acquire().await;
             let query = encode_form_pairs(&[("access_token", &token)]);
             let url = format!("{meta_base}{method}?{query}");
             let req = self
@@ -1208,6 +1369,7 @@ impl MaildCloudClient {
                 continue;
             }
             if Self::detect_html_captcha(&headers, &raw) {
+                self.meta_limiter.on_rate_limited(true).await;
                 return Err(MaildApiError::RateLimited {
                     status: status.as_u16(),
                     is_captcha: true,
@@ -1215,6 +1377,7 @@ impl MaildCloudClient {
                 });
             }
             if status == StatusCode::TOO_MANY_REQUESTS {
+                self.meta_limiter.on_rate_limited(false).await;
                 return Err(MaildApiError::RateLimited {
                     status: 429,
                     is_captcha: false,
@@ -1231,12 +1394,14 @@ impl MaildCloudClient {
             let txt = String::from_utf8_lossy(&raw);
             let txt_lower = txt.to_ascii_lowercase();
             if allow_exists && (status == StatusCode::OK || status == StatusCode::BAD_REQUEST) && txt_lower.contains("exists") {
+                self.meta_limiter.record_success().await;
                 return Ok(serde_json::json!({ "status": 200 }));
             }
             if allow_not_exists
                 && (status == StatusCode::BAD_REQUEST || status == StatusCode::NOT_FOUND)
                 && (txt_lower.contains("not_exists") || txt_lower.contains("notexists"))
             {
+                self.meta_limiter.record_success().await;
                 return Ok(serde_json::json!({ "status": 200 }));
             }
 
@@ -1257,11 +1422,15 @@ impl MaildCloudClient {
                 continue;
             }
             if api_status == 429 {
+                self.meta_limiter.on_rate_limited(false).await;
                 return Err(MaildApiError::RateLimited {
                     status: 429,
                     is_captcha: false,
                     message: format!("{method} API status 429"),
                 });
+            }
+            if api_status < 500 {
+                self.meta_limiter.record_success().await;
             }
             if allow_exists && api_status >= 400 && txt_lower.contains("exists") {
                 return Ok(serde_json::json!({ "status": 200 }));
@@ -1476,11 +1645,13 @@ impl MaildCloudClient {
 
         let file_hash = loop {
             attempts += 1;
+            self.meta_limiter.wait_cooldown_only().await;
             let (status, headers, raw) = self
                 .put_upload_raw(&upload_base, payload.clone(), cur_mode, &token)
                 .await?;
 
             if Self::detect_html_captcha(&headers, &raw) {
+                self.meta_limiter.on_rate_limited(true).await;
                 return Err(MaildApiError::RateLimited {
                     status: status.as_u16(),
                     is_captcha: true,
@@ -1488,6 +1659,7 @@ impl MaildCloudClient {
                 });
             }
             if status == StatusCode::TOO_MANY_REQUESTS {
+                self.meta_limiter.on_rate_limited(false).await;
                 return Err(MaildApiError::RateLimited {
                     status: 429,
                     is_captcha: false,
@@ -1612,10 +1784,12 @@ impl MaildCloudClient {
         let mut refreshed = false;
         let mut last_not_found_preview = String::new();
         for attempt in 0..=DOWNLOAD_MODE_COUNT {
+            self.meta_limiter.wait_cooldown_only().await;
             let (status, headers, raw) = self
                 .get_download_raw(&download_base, &rel_segments, &rel_flat, cur_mode, &token)
                 .await?;
             if Self::detect_html_challenge(status, &headers, &raw) {
+                self.meta_limiter.on_rate_limited(true).await;
                 return Err(MaildApiError::RateLimited {
                     status: status.as_u16(),
                     is_captcha: true,
@@ -1623,6 +1797,7 @@ impl MaildCloudClient {
                 });
             }
             if status == StatusCode::TOO_MANY_REQUESTS {
+                self.meta_limiter.on_rate_limited(false).await;
                 return Err(MaildApiError::RateLimited {
                     status: 429,
                     is_captcha: false,
@@ -1868,5 +2043,40 @@ mod tests {
             resolver.resolve(name).await.unwrap().collect()
         });
         assert_eq!(resolved, vec![SocketAddr::new(v4, 0)]);
+    }
+
+    #[test]
+    fn meta_limiter_enforces_shared_pacing_and_wave_deduplicated_backoff() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let limiter = Arc::new(MaildMetaLimiter::new(10));
+            assert_eq!(limiter.min_gap(), Duration::from_millis(100));
+
+            let started = Instant::now();
+            let mut futs = Vec::new();
+            for _ in 0..4 {
+                let l = limiter.clone();
+                futs.push(tokio::spawn(async move { l.acquire().await }));
+            }
+            for f in futs {
+                f.await.unwrap();
+            }
+            // 4 staggered acquires at 100ms min_gap must span >= ~250ms (3 gaps)
+            assert!(started.elapsed() >= Duration::from_millis(240));
+
+            // Parallel wave of rate limits within 2s must not multiply streak past 1 (base 4s + <=30% jitter)
+            let d1 = limiter.on_rate_limited(true).await;
+            let d2 = limiter.on_rate_limited(true).await;
+            assert!(d1 >= Duration::from_millis(3800) && d1 <= Duration::from_millis(5500));
+            assert!(d2 >= Duration::from_millis(3800) && d2 <= Duration::from_millis(5500));
+            assert!(limiter.remaining_cooldown().await > Duration::from_secs(3));
+
+            // record_success during active cooldown must NOT clear streak/cooldown
+            limiter.record_success().await;
+            assert!(limiter.remaining_cooldown().await > Duration::from_secs(3));
+        });
     }
 }
