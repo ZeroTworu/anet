@@ -175,10 +175,11 @@ impl AhttpClientFactory {
         };
         builder = builder.http2_max_concurrent_streams(max_streams);
 
-        let max_header = self
-            .ahttp_cfg
-            .http2_max_header_list_size
-            .unwrap_or(self.profile.h2_max_header_list_size);
+        let max_header = match self.ahttp_cfg.http2_max_header_list_size {
+            Some(0) => None,
+            Some(v) => Some(v),
+            None => self.profile.h2_max_header_list_size,
+        };
         builder = builder.http2_max_header_list_size(max_header);
 
         if let Some(ka_interval) = self.ahttp_cfg.http2_keep_alive_interval_secs {
