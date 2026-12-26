@@ -265,8 +265,8 @@ pub const SSH_CHANNEL_WINDOW_SIZE: u32 = 4 * 1024 * 1024;
 pub const SSH_MAX_PACKET_SIZE: u32 = 32 * 1024;
 
 /// Дефолтный идентификационный баннер SSHv2 (RFC 4253), маскирующий библиотеку `russh`
-/// под стандартный демон/клиент OpenSSH Ubuntu LTS для обхода сигнатурных правил ТСПУ.
-pub const DEFAULT_SSH_BANNER: &str = "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5";
+/// под актуальный штатный OpenSSH 10.6p2 для обхода сигнатурных правил ТСПУ.
+pub const DEFAULT_SSH_BANNER: &str = "SSH-2.0-OpenSSH_10.6p2";
 
 /// Нормализует пользовательскую строку SSH-баннера (гарантирует префикс `SSH-2.0-` и отсутствие `\r\n`).
 pub fn normalize_ssh_banner(custom: Option<&str>) -> String {

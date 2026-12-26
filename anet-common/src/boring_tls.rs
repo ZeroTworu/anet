@@ -1,7 +1,8 @@
 use base64::prelude::*;
 use boring::ssl::{
-    CertificateCompressionAlgorithm, CertificateCompressor, ConnectConfiguration, SslConnector,
-    SslConnectorBuilder, SslMethod, SslRef, SslVerifyMode, SslVersion,
+    CertificateCompressionAlgorithm, CertificateCompressor, ConnectConfiguration, SslCipherId,
+    SslConnector, SslConnectorBuilder, SslMethod, SslRef, SslVerifyMode, SslVersion,
+    Tls13CipherList,
 };
 use foreign_types::ForeignTypeRef;
 use boring::x509::store::X509StoreBuilder;
@@ -33,7 +34,9 @@ pub enum TlsFingerprint {
     Chrome,
     /// Mozilla Firefox (NSS v162+):
     /// GREASE выключен, фиксированный порядок расширений (permute_extensions = false),
-    /// кривые X25519MLKEM768:X25519:P-256:P-384:P-521, OCSP Stapling без SCT, ECH GREASE, cert_compression [zlib, brotli, zstd].
+    /// кривые X25519MLKEM768:X25519:P-256:P-384:P-521, три key_share (X25519MLKEM768, X25519, P-256),
+    /// TLS 1.3 cipher order AES-128-GCM -> ChaCha20-Poly1305 -> AES-256-GCM,
+    /// OCSP Stapling + SCT, ECH GREASE, cert_compression [zlib, brotli, zstd].
     Firefox,
     /// Apple Safari / WebKit (macOS / iOS 27.2+):
     /// GREASE включен, фиксированный порядок расширений (permute_extensions = false),
@@ -703,7 +706,6 @@ const FIREFOX_CIPHERS: &str = "\
     ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:\
     ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:\
     ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:\
-    ECDHE-ECDSA-AES256-SHA:ECDHE-ECDSA-AES128-SHA:\
     ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:\
     AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA";
 
@@ -723,14 +725,60 @@ const CHACHA_FIRST_CIPHERS: &str = "\
     AES128-GCM-SHA256:AES256-GCM-SHA384";
 
 const CHROME_SIGALGS: &str = "\
+    mldsa44:mldsa65:mldsa87:\
     ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:\
     ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:\
     rsa_pss_rsae_sha512:rsa_pkcs1_sha512";
 
+/// Реальные Trust Anchor ID из ClientHello Chrome 159 (расширение `0xca34`):
+/// сериализованный список `00 b8` + 184 байта relative OID (28 идентификаторов).
+const CHROME_TRUST_ANCHOR_IDS: &[&str] = &[
+    "44947.2.1",
+    "44947.2.6",
+    "44947.2.13",
+    "44947.2.14",
+    "44947.2.15",
+    "44947.2.18",
+    "44947.2.19",
+    "44947.2.20",
+    "52580.200109.1.7",
+    "52580.200109.1.8",
+    "52580.200109.1.9",
+    "52580.200109.1.10",
+    "52580.200109.1.11",
+    "52580.200109.1.12",
+    "52580.200109.1.13",
+    "52580.200109.1.18",
+    "52580.200109.1.19",
+    "11129.9.1",
+    "11129.9.4",
+    "11129.9.5",
+    "11129.9.6",
+    "11129.9.7",
+    "11129.9.8",
+    "11129.9.10",
+    "11129.9.11",
+    "11129.9.12",
+    "11129.9.13",
+    "11129.9.15",
+];
+
 const FIREFOX_SIGALGS: &str = "\
     ecdsa_secp256r1_sha256:ecdsa_secp384r1_sha384:ecdsa_secp521r1_sha512:\
     rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:\
-    rsa_pkcs1_sha256:rsa_pkcs1_sha384:rsa_pkcs1_sha512";
+    rsa_pkcs1_sha256:rsa_pkcs1_sha384:rsa_pkcs1_sha512:\
+    ecdsa_sha1:rsa_pkcs1_sha1";
+
+/// Порядок TLS 1.3 cipher suites из живого ClientHello Firefox 162.
+const FIREFOX_TLS13_CIPHER_ORDER: &[SslCipherId] = &[
+    SslCipherId::AES_128_GCM_SHA256,
+    SslCipherId::CHACHA20_POLY1305_SHA256,
+    SslCipherId::AES_256_GCM_SHA384,
+];
+
+/// Группы `key_share` из живого ClientHello Firefox 162:
+/// `X25519MLKEM768` (1216 Б), `x25519` (32 Б), `secp256r1` (65 Б).
+const FIREFOX_CLIENT_KEY_SHARES: &[u16] = &[0x11ec, 0x001d, 0x0017];
 
 const SAFARI_SIGALGS: &str = "\
     ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:\
@@ -953,24 +1001,42 @@ pub fn parse_trust_anchor_id(spec: &str) -> anyhow::Result<Vec<u8>> {
 fn apply_trust_anchors(
     builder: &mut SslConnectorBuilder,
     ov: Option<&crate::config::BrowserProfileConfig>,
+    family: TlsFingerprint,
 ) {
-    let Some(ov) = ov else {
-        return;
+    let default_ids: &[&str] = match family {
+        TlsFingerprint::Chrome | TlsFingerprint::Auto => CHROME_TRUST_ANCHOR_IDS,
+        _ => &[],
     };
-    let enabled = match ov.trust_anchors {
-        Some(v) => v,
-        None => !ov.trust_anchor_ids.is_empty(),
+    let explicit_ids: Vec<&str> = ov
+        .map(|o| {
+            o.trust_anchor_ids
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let requested = ov.and_then(|o| o.trust_anchors);
+    let use_default = requested.is_none() && explicit_ids.is_empty() && !default_ids.is_empty();
+    let send_empty_marker = requested == Some(true) && explicit_ids.is_empty() && !use_default;
+    let enabled = match requested {
+        Some(false) => false,
+        _ => !explicit_ids.is_empty() || use_default || send_empty_marker,
     };
     if !enabled {
         return;
     }
 
-    let mut parsed_ids = Vec::with_capacity(ov.trust_anchor_ids.len());
-    for raw_id in &ov.trust_anchor_ids {
-        let trimmed = raw_id.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
+    let ids: Vec<&str> = if !explicit_ids.is_empty() {
+        explicit_ids
+    } else if use_default {
+        default_ids.to_vec()
+    } else {
+        Vec::new()
+    };
+
+    let mut parsed_ids = Vec::with_capacity(ids.len());
+    for trimmed in ids {
         match parse_trust_anchor_id(trimmed) {
             Ok(bytes) => parsed_ids.push(bytes),
             Err(e) => {
@@ -1047,8 +1113,18 @@ pub fn effective_tls_profile_extensions(cfg: &TlsClientConfig) -> EffectiveTlsPr
     }
 }
 
-/// Применяет per-connection TLS-расширения (`ech_grease` `0xfe0d` и `alps_h2` `0x44cd`)
-/// к объекту `ConnectConfiguration` перед выполнением хендшейка BoringSSL.
+/// Возвращает группы `key_share` TLS 1.3 для заданного профиля браузера.
+/// Firefox 162 отправляет три ключа (`X25519MLKEM768`, `x25519`, `secp256r1`);
+/// для остальных профилей используется встроенный выбор BoringSSL (до двух групп).
+pub fn effective_client_key_shares(cfg: &TlsClientConfig) -> Option<Vec<u16>> {
+    match effective_base_family(cfg) {
+        TlsFingerprint::Firefox => Some(FIREFOX_CLIENT_KEY_SHARES.to_vec()),
+        _ => None,
+    }
+}
+
+/// Применяет per-connection TLS-расширения (`ech_grease` `0xfe0d`, `alps_h2` и
+/// `key_share` для Firefox) к объекту `ConnectConfiguration` перед выполнением хендшейка BoringSSL.
 pub fn apply_ssl_profile_extensions(
     ssl_config: &mut ConnectConfiguration,
     cfg: &TlsClientConfig,
@@ -1072,6 +1148,21 @@ pub fn apply_ssl_profile_extensions(
         };
         if rc != 1 {
             log::debug!("[TLS] Failed to enable ALPS for h2");
+        }
+    }
+    if let Some(shares) = effective_client_key_shares(cfg) {
+        let ssl_ref: &SslRef = &*ssl_config;
+        // SAFETY: ssl_ref points to a valid BoringSSL SSL instance prior to handshake,
+        // and `shares` is a unique subsequence of the configured supported groups.
+        let rc = unsafe {
+            boring_sys::SSL_set1_client_key_shares(
+                ssl_ref.as_ptr(),
+                shares.as_ptr(),
+                shares.len(),
+            )
+        };
+        if rc != 1 {
+            log::debug!("[TLS] Failed to configure Firefox client key shares");
         }
     }
 }
@@ -1134,7 +1225,7 @@ pub fn build_ssl_connector_base_with_config(
                 .filter(|s| !s.is_empty())
                 .unwrap_or(CHROME_SIGALGS);
             let _ = builder.set_sigalgs_list(sigalgs);
-            apply_trust_anchors(&mut builder, ov.as_ref());
+            apply_trust_anchors(&mut builder, ov.as_ref(), TlsFingerprint::Chrome);
         }
         TlsFingerprint::Firefox => {
             let ov = get_browser_profile_override(TlsFingerprint::Firefox);
@@ -1160,7 +1251,7 @@ pub fn build_ssl_connector_base_with_config(
             if ov
                 .as_ref()
                 .and_then(|o| o.signed_cert_timestamps)
-                .unwrap_or(false)
+                .unwrap_or(true)
             {
                 builder.enable_signed_cert_timestamps();
             }
@@ -1176,6 +1267,11 @@ pub fn build_ssl_connector_base_with_config(
                 .filter(|s| !s.is_empty())
                 .unwrap_or(FIREFOX_CIPHERS);
             builder.set_cipher_list(ciphers)?;
+            let tls13_order: Vec<&[SslCipherId]> = FIREFOX_TLS13_CIPHER_ORDER
+                .iter()
+                .map(std::slice::from_ref)
+                .collect();
+            builder.set_tls13_cipher_list(&Tls13CipherList::new(&tls13_order))?;
             let sigalgs = ov
                 .as_ref()
                 .and_then(|o| o.sigalgs.as_deref())
@@ -1183,7 +1279,7 @@ pub fn build_ssl_connector_base_with_config(
                 .filter(|s| !s.is_empty())
                 .unwrap_or(FIREFOX_SIGALGS);
             let _ = builder.set_sigalgs_list(sigalgs);
-            apply_trust_anchors(&mut builder, ov.as_ref());
+            apply_trust_anchors(&mut builder, ov.as_ref(), TlsFingerprint::Firefox);
         }
         TlsFingerprint::Safari => {
             let ov = get_browser_profile_override(TlsFingerprint::Safari);
@@ -1232,7 +1328,7 @@ pub fn build_ssl_connector_base_with_config(
                 .filter(|s| !s.is_empty())
                 .unwrap_or(SAFARI_SIGALGS);
             let _ = builder.set_sigalgs_list(sigalgs);
-            apply_trust_anchors(&mut builder, ov.as_ref());
+            apply_trust_anchors(&mut builder, ov.as_ref(), TlsFingerprint::Safari);
         }
         TlsFingerprint::Randomized => {
             let base_family = effective_base_family(cfg);
@@ -1297,7 +1393,7 @@ pub fn build_ssl_connector_base_with_config(
                 _ => SAFARI_SIGALGS,
             };
             let _ = builder.set_sigalgs_list(sigalgs);
-            apply_trust_anchors(&mut builder, ov.as_ref());
+            apply_trust_anchors(&mut builder, ov.as_ref(), base_family);
         }
     }
 
@@ -1804,6 +1900,8 @@ mod tests {
         extensions: Vec<u16>,
         alpn_protocols: Vec<String>,
         supported_groups: Vec<u16>,
+        signature_algorithms: Vec<u16>,
+        key_shares: Vec<u16>,
         sni: Option<String>,
         trust_anchors_data: Option<Vec<u8>>,
     }
@@ -1850,6 +1948,8 @@ mod tests {
         let mut extensions = Vec::new();
         let mut alpn_protocols = Vec::new();
         let mut supported_groups = Vec::new();
+        let mut signature_algorithms = Vec::new();
+        let mut key_shares = Vec::new();
         let mut sni = None;
         let mut trust_anchors_data = None;
 
@@ -1904,6 +2004,31 @@ mod tests {
                             }
                         }
                     }
+                    // signature_algorithms
+                    0x000d if ext_data.len() >= 2 => {
+                        let list_len = u16::from_be_bytes([ext_data[0], ext_data[1]]) as usize;
+                        let sigs_raw = &ext_data[2..(2 + list_len).min(ext_data.len())];
+                        for s in sigs_raw.chunks_exact(2) {
+                            signature_algorithms.push(u16::from_be_bytes([s[0], s[1]]));
+                        }
+                    }
+                    // key_share (0x0033)
+                    0x0033 if ext_data.len() >= 2 => {
+                        let list_len = u16::from_be_bytes([ext_data[0], ext_data[1]]) as usize;
+                        let mut p = 2;
+                        let end = (2 + list_len).min(ext_data.len());
+                        while p + 4 <= end {
+                            let group = u16::from_be_bytes([ext_data[p], ext_data[p + 1]]);
+                            let key_len =
+                                u16::from_be_bytes([ext_data[p + 2], ext_data[p + 3]]) as usize;
+                            p += 4;
+                            if p + key_len > end {
+                                break;
+                            }
+                            key_shares.push(group);
+                            p += key_len;
+                        }
+                    }
                     // trust_anchors (0xca34)
                     0xca34 => {
                         trust_anchors_data = Some(ext_data.to_vec());
@@ -1920,6 +2045,8 @@ mod tests {
             extensions,
             alpn_protocols,
             supported_groups,
+            signature_algorithms,
+            key_shares,
             sni,
             trust_anchors_data,
         })
@@ -2035,6 +2162,26 @@ mod tests {
             ch_chrome.extensions.contains(&0x0012),
             "Chrome profile must include signed_certificate_timestamp (SCT)"
         );
+        for mldsa_code in [0x0904u16, 0x0905, 0x0906] {
+            assert!(
+                ch_chrome.signature_algorithms.contains(&mldsa_code),
+                "Chrome profile must offer ML-DSA signature scheme 0x{mldsa_code:04x}"
+            );
+        }
+        let pos_mldsa87 = ch_chrome
+            .signature_algorithms
+            .iter()
+            .position(|&s| s == 0x0906)
+            .unwrap();
+        let pos_ecdsa256 = ch_chrome
+            .signature_algorithms
+            .iter()
+            .position(|&s| s == 0x0403)
+            .unwrap();
+        assert!(
+            pos_mldsa87 < pos_ecdsa256,
+            "Chrome must place mldsa44/mldsa65/mldsa87 before classic ECDSA/RSA schemes"
+        );
         let pos_aes256_c = ch_chrome
             .cipher_suites
             .iter()
@@ -2050,7 +2197,7 @@ mod tests {
             "Chrome must place AES_256_GCM before CHACHA20_POLY1305"
         );
 
-        // 2. Профиль Firefox (WebSocket http/1.1): GREASE отсутствует, SCT отсутствует, P-521 (0x0019) присутствует, ChaCha20 перед AES256
+        // 2. Профиль Firefox (WebSocket http/1.1): GREASE отсутствует, SCT присутствует, P-521 (0x0019) присутствует, ChaCha20 перед AES256
         let ff_cfg = TlsClientConfig {
             fingerprint: TlsFingerprint::Firefox,
             random_seed: 42,
@@ -2060,11 +2207,13 @@ mod tests {
             verify_mtc_certs: true,
             tls_frag: TlsFragConfig::default(),
         };
-        let ch_ff = capture_client_hello(
-            build_ws_ssl_connector_with_config(&ff_cfg).unwrap(),
-            "ws.example.com",
-        )
-        .await;
+        let mut ssl_ff = build_ws_ssl_connector_with_config(&ff_cfg)
+            .unwrap()
+            .build()
+            .configure()
+            .unwrap();
+        apply_ssl_profile_extensions(&mut ssl_ff, &ff_cfg, false);
+        let ch_ff = capture_client_hello_from_config(ssl_ff, "ws.example.com").await;
 
         assert_eq!(ch_ff.sni.as_deref(), Some("ws.example.com"));
         assert_eq!(ch_ff.alpn_protocols, vec!["http/1.1"]);
@@ -2077,12 +2226,45 @@ mod tests {
             "Firefox NSS profile must NOT contain GREASE extensions"
         );
         assert!(
-            !ch_ff.extensions.contains(&0x0012),
-            "Firefox profile must NOT include SCT extension (0x0012)"
+            ch_ff.extensions.contains(&0x0012),
+            "Firefox 162 profile must include SCT extension (0x0012)"
+        );
+        assert!(
+            !ch_ff.cipher_suites.contains(&0xc00a)
+                && !ch_ff.cipher_suites.contains(&0xc009),
+            "Firefox 162 profile must not emit ECDHE_ECDSA CBC SHA ciphers (0xc00a/0xc009)"
+        );
+        let pos_tls13_aes128 = ch_ff
+            .cipher_suites
+            .iter()
+            .position(|&c| c == 0x1301)
+            .expect("Firefox TLS 1.3 AES-128-GCM must be offered");
+        let pos_tls13_chacha = ch_ff
+            .cipher_suites
+            .iter()
+            .position(|&c| c == 0x1303)
+            .expect("Firefox TLS 1.3 ChaCha20-Poly1305 must be offered");
+        let pos_tls13_aes256 = ch_ff
+            .cipher_suites
+            .iter()
+            .position(|&c| c == 0x1302)
+            .expect("Firefox TLS 1.3 AES-256-GCM must be offered");
+        assert!(
+            pos_tls13_aes128 < pos_tls13_chacha && pos_tls13_chacha < pos_tls13_aes256,
+            "Firefox TLS 1.3 cipher order must be AES-128-GCM, ChaCha20-Poly1305, AES-256-GCM"
         );
         assert!(
             ch_ff.supported_groups.contains(&0x0019),
             "Firefox profile must include secp521r1 (P-521 = 0x0019) in supported_groups"
+        );
+        assert_eq!(
+            ch_ff.key_shares,
+            vec![0x11ec, 0x001d, 0x0017],
+            "Firefox 162 must send three key shares: X25519MLKEM768, x25519, secp256r1"
+        );
+        assert!(
+            ch_ff.signature_algorithms.ends_with(&[0x0203, 0x0201]),
+            "Firefox 162 sigalgs must include ecdsa_sha1 and rsa_pkcs1_sha1 at the end"
         );
         let pos_aes256_ff = ch_ff.cipher_suites.iter().position(|&c| c == 0xc02c).unwrap();
         let pos_chacha_ff = ch_ff.cipher_suites.iter().position(|&c| c == 0xcca9).unwrap();
@@ -2719,6 +2901,24 @@ mod tests {
 
     #[tokio::test]
     async fn test_trust_anchors_extension_wire_format() {
+        const CHROME159_TRUST_ANCHORS_HEX: &str = "\
+            00b80582df1302010582df1302060582df13020d0582df13020e0582df13020f\
+            0582df1302120582df1302130582df13021408839a648c9b2d010708839a648c\
+            9b2d010808839a648c9b2d010908839a648c9b2d010a08839a648c9b2d010b08\
+            839a648c9b2d010c08839a648c9b2d010d08839a648c9b2d011208839a648c9b\
+            2d011304d679090104d679090404d679090504d679090604d679090704d67909\
+            0804d679090a04d679090b04d679090c04d679090d04d679090f";
+        fn decode_hex(s: &str) -> Vec<u8> {
+            let clean: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+            clean
+                .as_bytes()
+                .chunks_exact(2)
+                .map(|pair| {
+                    u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap()
+                })
+                .collect()
+        }
+
         let chrome_cfg = TlsClientConfig {
             fingerprint: TlsFingerprint::Chrome,
             random_seed: 31337,
@@ -2728,13 +2928,39 @@ mod tests {
             verify_mtc_certs: true,
             tls_frag: TlsFragConfig::default(),
         };
+        let firefox_cfg = TlsClientConfig {
+            fingerprint: TlsFingerprint::Firefox,
+            ..chrome_cfg.clone()
+        };
 
-        let (ssl_default, ssl_empty_ta, ssl_with_ids) = {
+        let (
+            ssl_default_chrome,
+            ssl_default_firefox,
+            ssl_disabled,
+            ssl_empty_ta,
+            ssl_with_ids,
+        ) = {
             let _guard = BROWSER_PROFILE_TEST_LOCK
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             set_browser_profiles(Vec::new());
-            let ssl_default = build_ssl_connector_with_config(&chrome_cfg)
+            let ssl_default_chrome = build_ssl_connector_with_config(&chrome_cfg)
+                .unwrap()
+                .build()
+                .configure()
+                .unwrap();
+            let ssl_default_firefox = build_ssl_connector_with_config(&firefox_cfg)
+                .unwrap()
+                .build()
+                .configure()
+                .unwrap();
+
+            set_browser_profiles(vec![crate::config::BrowserProfileConfig {
+                name: "Chrome".to_string(),
+                trust_anchors: Some(false),
+                ..Default::default()
+            }]);
+            let ssl_disabled = build_ssl_connector_with_config(&chrome_cfg)
                 .unwrap()
                 .build()
                 .configure()
@@ -2765,14 +2991,36 @@ mod tests {
                 .unwrap();
 
             set_browser_profiles(Vec::new());
-            (ssl_default, ssl_empty_ta, ssl_with_ids)
+            (
+                ssl_default_chrome,
+                ssl_default_firefox,
+                ssl_disabled,
+                ssl_empty_ta,
+                ssl_with_ids,
+            )
         };
 
         let ch_default =
-            capture_client_hello_from_config(ssl_default, "ta-default.example.com").await;
+            capture_client_hello_from_config(ssl_default_chrome, "ta-default.example.com").await;
+        assert_eq!(CHROME_TRUST_ANCHOR_IDS.len(), 28);
+        assert_eq!(
+            ch_default.trust_anchors_data.as_deref(),
+            Some(decode_hex(CHROME159_TRUST_ANCHORS_HEX).as_slice()),
+            "Chrome default profile must emit 0xca34 with the real Chrome 159 TrustAnchorIdList"
+        );
+
+        let ch_firefox =
+            capture_client_hello_from_config(ssl_default_firefox, "ta-ff.example.com").await;
         assert!(
-            ch_default.trust_anchors_data.is_none(),
-            "Chrome default profile must NOT emit 0xca34 unless trust_anchors is enabled"
+            ch_firefox.trust_anchors_data.is_none(),
+            "Firefox default profile must NOT emit 0xca34"
+        );
+
+        let ch_disabled =
+            capture_client_hello_from_config(ssl_disabled, "ta-disabled.example.com").await;
+        assert!(
+            ch_disabled.trust_anchors_data.is_none(),
+            "trust_anchors=false must disable 0xca34 for Chrome"
         );
 
         let ch_empty = capture_client_hello_from_config(ssl_empty_ta, "ta-empty.example.com").await;

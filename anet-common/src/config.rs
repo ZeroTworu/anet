@@ -657,12 +657,19 @@ pub struct BrowserProfileConfig {
     pub h2_initial_stream_window_size: Option<u32>,
     /// Начальный размер окна соединения HTTP/2 (`WINDOW_UPDATE`).
     pub h2_initial_connection_window_size: Option<u32>,
-    /// Максимальный размер списка заголовков HTTP/2 (`SETTINGS_MAX_HEADER_LIST_SIZE`).
+    /// Максимальный размер списка заголовков HTTP/2 (`SETTINGS_MAX_HEADER_LIST_SIZE`, id 6).
+    /// `Some(0)` в конфиге означает не отправлять параметр (как Firefox 162).
     pub h2_max_header_list_size: Option<u32>,
     /// Отправлять ли устаревший заголовок `Pragma: no-cache` в Fetch/XHR запросах (`AHTTP`, по умолчанию `false`).
     pub send_pragma_no_cache: Option<bool>,
-    /// Переопределение заголовка `Priority` (RFC 9218) в HTTP-запросах (`"u=1, i"` для Chrome/Firefox, `"none"`/`""` отключает).
+    /// Переопределение заголовка `Priority` (RFC 9218) в HTTP-запросах (`"none"`/`""` отключает его,
+    /// например для Firefox `?fetch=no-priority`). Фиксированное значение; при непустом
+    /// `priority_variants` игнорируется.
     pub priority_header: Option<String>,
+    /// Набор вариантов заголовка `Priority` для случайного выбора на каждый HTTP-запрос.
+    /// Для Chrome по умолчанию — реальные варианты Chrome 159 (`CHROME_PRIORITY_VARIANTS`),
+    /// для Firefox — наблюдавшиеся варианты Firefox 162 (`FIREFOX_PRIORITY_VARIANTS`).
+    pub priority_variants: Vec<String>,
     /// Включить расширение `TLSEXT_TYPE_trust_anchors` (`0xca34`) в ClientHello.
     pub trust_anchors: Option<bool>,
     /// Список Trust Anchor ID для `0xca34` (dotted relative OID `"44947.1"` или hex `"hex:82d53301"` / `"0x..."`).
@@ -824,11 +831,13 @@ mod tests {
                 name = "Chrome"
                 send_pragma_no_cache = true
                 priority_header = "u=0, i"
+                priority_variants = ["u=1, i", "u=0, i"]
             "#,
         )
         .unwrap();
         assert_eq!(bp.send_pragma_no_cache, Some(true));
         assert_eq!(bp.priority_header.as_deref(), Some("u=0, i"));
+        assert_eq!(bp.priority_variants, vec!["u=1, i", "u=0, i"]);
 
         let def_stealth: StealthConfig = toml::from_str("").unwrap();
         assert!(def_stealth.verify_mtc_certs);

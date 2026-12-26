@@ -636,6 +636,10 @@ where
 
 // ===== impl Builder =====
 
+/// Sentinel value for `Builder::max_header_list_size` that omits
+/// `SETTINGS_MAX_HEADER_LIST_SIZE` (id 6) from the client SETTINGS frame.
+pub const OMIT_MAX_HEADER_LIST_SIZE: u32 = u32::MAX;
+
 impl Builder {
     /// Returns a new client builder instance initialized with default
     /// configuration values.
@@ -820,7 +824,12 @@ impl Builder {
     /// # pub fn main() {}
     /// ```
     pub fn max_header_list_size(&mut self, max: u32) -> &mut Self {
-        self.settings.set_max_header_list_size(Some(max));
+        let size = if max == OMIT_MAX_HEADER_LIST_SIZE {
+            None
+        } else {
+            Some(max)
+        };
+        self.settings.set_max_header_list_size(size);
         self
     }
 

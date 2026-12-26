@@ -37,11 +37,19 @@ iqo4UuQlbWN35Pyp5vQedTEt1FeKA+6wxYTVS/XzHww=
 ```
 `Public Key` — сохраняем куда-нибудь на криптофлешку. На самом деле он ни фига не "optional"! Его мы будем раздавать клиентам, чтобы они могли убедиться, что говорят именно с вашим сервером.
 
-* Создаём TLS сертификаты для QUIC (Не забудьте проверить наличие `openssl`, если нету - поставьте):
+* Создаём TLS сертификаты для QUIC (Не забудьте проверить наличие `openssl`, если нету - поставьте). Рекомендуется **ECDSA P-384** (либо RSA-3072 для совместимости с устаревшими клиентами):
 ```bash
-openssl req -x509 -newkey ed25519 -keyout key.pem -out cert.pem -days 365 -nodes -subj "/CN=alco" -addext "subjectAltName = DNS:alco" -addext "basicConstraints=critical,CA:FALSE" -addext "keyUsage=digitalSignature,keyEncipherment"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 -keyout key.pem -out cert.pem -days 365 -nodes -subj "/CN=alco" -addext "subjectAltName = DNS:alco" -addext "basicConstraints=critical,CA:FALSE" -addext "keyUsage=digitalSignature"
 ```
-*(Сертификат по умолчанию — 365 дней, для `/CN=alco`. `alco` захардкожено в проекте).*
+<details>
+<summary>Вариант с RSA-3072 (если нужен RSA-сертификат)</summary>
+
+```bash
+openssl req -x509 -newkey rsa:3072 -keyout key.pem -out cert.pem -days 365 -nodes -subj "/CN=alco" -addext "subjectAltName = DNS:alco" -addext "basicConstraints=critical,CA:FALSE" -addext "keyUsage=digitalSignature,keyEncipherment"
+```
+</details>
+
+*(Сертификат по умолчанию — 365 дней, для `/CN=alco`. `alco` захардкожено в проекте. TLS 1.3 внутри QUIC использует постквантовый `X25519MLKEM768` через `rustls`/`quinn` на `aws-lc-rs`.)*
 
 * Содержимое `cert.pem` кладём в `quic_cert = `, содержимое `key.pem` — в `quic_key = `, а приватный ключ от `anet-keygen` — в `server_signing_key = `.
 * Настраиваем транспорты (UDP/TCP/HTTP), подсети и маскировку в секциях `[server]`, `[network]`, `[stealth]`.

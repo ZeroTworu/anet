@@ -40,7 +40,9 @@ fn load_cert_and_key(
 
 fn build_quinn_config(cfg: &Config) -> Result<QuinnServerConfig> {
     let (certs, key) = load_cert_and_key(&cfg.crypto.quic_cert, &cfg.crypto.quic_key)?;
-    let server_crypto = RustlsServerConfig::builder()
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let server_crypto = RustlsServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(certs, key)?;
     let mut s_cfg = QuinnServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(

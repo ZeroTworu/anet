@@ -1,7 +1,7 @@
 # Roadmap нереализованных задач ANet
 
 > Актуально на коммит `480cde9` (`master`: Wave 1 маскировки `@4812c43..@41428ab`, стабилизация WRTC `@d8ff92a`, Wave 1 transport fixes & pacing `@4ff7816`/`@086115e`, Akamai HTTP/2 `SETTINGS` + `patches/h2` + `boring 5.7.2` `trust_anchors`/MTC `@b933253`/`@30c1988`/`@cec5d53`, форк `patches/rtc-dtls` + строгий DER PKCS#8 + тесты Wave 1 `@e75d5c6`, обновление зависимостей §2.5 `@5fb9c2e`/`@33b2d53`/`@b7c0886` + фиксы под `hybrid-array` `@075f2ad`/`@480cde9`, тесты crypto/auth `@d5e627f..@9846f5b`).
-> Выполненные пункты отмечены `[x]` с указанием точных коммитов и пометкой «рабочее дерево» для незакоммиченных изменений; оставшиеся `[ ]` (живая сверка браузерных отпечатков, апгрейд `boring` > `5.7.2`, QUIC/SSH/DTLS PQC в §3/§1) ожидают реализации. Внутренний гибридный PQC-хендшейк ANet (§3) реализован в рабочем дереве и проверен в локальной VM (26.12.2026).
+> Выполненные пункты отмечены `[x]` с указанием точных коммитов и пометкой «рабочее дерево» для незакоммиченных изменений; оставшиеся `[ ]` (живая сверка браузерных отпечатков, апгрейд `boring` > `5.7.2`, живая проверка DTLS 1.3 на ktalk) ожидают реализации. Живой WRTC-дамп whole-session на `NL` снят 26.12.2026 на новом IP (см. §3a и `wrtc.bugs.md` §19.4). Внутренний гибридный PQC-хендшейк ANet, перевод QUIC на `aws-lc-rs` и SSH-мимикрия OpenSSH 10.6p2 (§3) реализованы в рабочем дереве 26.12.2026; гибридный хендшейк проверен в локальной VM, VNC там же работает без доработок.
 > В документ внесены замечания ревью по Wave 1 (`@4812c43..@e75d5c6`) — как inline под соответствующими пунктами, так и сводным чек-листом в §5.
 > **Фактическая сверка 26.12.2026 (ветка `dev/dtls`, HEAD `f9d22b8` + рабочее дерево):** снят и обезличенно разобран живой захват Chrome `159.0.8154.112` — см. [`contrib/docs/chrome159_live_capture.ru.md`](contrib/docs/chrome159_live_capture.ru.md); `webrtc`/`rtc`/`rtc-dtls`/`rtc-turn` переведены на `0.22.0-alpha.2`, живой Chrome согласовал DTLS 1.2 fallback, TLS 1.3 + `X25519MLKEM768` и HTTP/2 без RFC 7540 `PRIORITY`.
 
@@ -416,17 +416,29 @@ cargo test --package anet-common --package anet-client-core --package anet-serve
 
 Источник: `contrib/docs/fp_pqc_roadmap.draft.ru.md` (Этап D).
 
-> **Статус предусловия:** крипто-миграция §2.5 завершена (`@b7c0886` + фиксы `@075f2ad`/`@480cde9`); пункты ниже остаются открытыми.
+> **Статус предусловия:** крипто-миграция §2.5 завершена (`@b7c0886` + фиксы `@075f2ad`/`@480cde9`). Пункты QUIC и SSH закрыты в рабочем дереве `dev/dtls` 26.12.2026 (без коммита).
 
-- [ ] **QUIC (`quinn 0.11.11` + `rustls 0.23.31`)**:
-  - Перевести `rustls` и `quinn` с `ring` на криптопровайдер `aws-lc-rs` (поддержка `X25519MLKEM768` из коробки).
-  - Перевести генерацию серверных `quic_cert` / `quic_key` на **ECDSA P-384** или **RSA-3072**.
-- [ ] **SSH-транспорт (`anet-common/src/ssh_stealth.rs`)**:
-  - Обновить профиль мимикрии с `OpenSSH 9.6p1` до актуального `OpenSSH 9.9+ / 10.x` с включённым `mlkem768x25519-sha256` по умолчанию.
+- [x] **QUIC (`quinn 0.11.11` + `rustls 0.23.31`)** *(рабочее дерево, 26.12.2026)*:
+  - `rustls` переключён в workspace на `default-features = false` + `aws_lc_rs`, `std`, `tls12`, `logging`, `prefer-post-quantum`; `quinn` — на `rustls-aws-lc-rs` (вместо `ring`); `tokio-rustls` — на `aws_lc_rs`. В `anet-server/src/main.rs`, `anet-client-core/src/vpn.rs`, `anet-client-core/src/transport/quic.rs` и `anet-server/src/servers/quic.rs` явно используется `rustls::crypto::aws_lc_rs::default_provider()` (поддержка `X25519MLKEM768`).
+  - Генерация серверных `quic_cert` / `quic_key` в `contrib/docs/anet.ru.md` переведена на **ECDSA P-384** (`secp384r1`) с запасным вариантом **RSA-3072**.
+  - Проверка: `cargo check --workspace --exclude anet-ebpf --all-targets` — успешно (glibc); release-сборка `anet-server` + `anet-client-cli` успешна как для glibc, так и для `x86_64-unknown-linux-musl` (конфликта `aws-lc-sys`/`boring-sys` нет). В бинарнике `anet-server` `ring` остаётся только в `rtc-crypto`/`webrtc` (для WRTC); в workspace `rustls`-фичу `ring` дополнительно включает `sqlx` (`anet-auth`), поэтому QUIC-клиент/сервер и `main.rs` задают провайдер `aws-lc-rs` явно.
+- [x] **SSH-транспорт (`anet-common/src/ssh_stealth.rs`)** *(рабочее дерево, 26.12.2026)*:
+  - Профиль мимикрии и `DEFAULT_SSH_BANNER` обновлены с `OpenSSH 9.6p1` до **OpenSSH 10.6p2**: `mlkem768x25519-sha256` первым (с `curve25519`, `ecdh-nistp256/384/521`, DH-group-exchange/16/18/14), cipher `chacha20-poly1305`, `aes128/256-gcm`, `aes128/192/256-ctr`; MAC `hmac-sha2-256/512-etm`, `hmac-sha1-etm`, `hmac-sha2-256/512`, `hmac-sha1`; host keys Ed25519/ECDSA P-256/384/521/SK/RSA SHA-2/`ssh-mldsa44-ed25519`; compression `none,zlib@openssh.com`. Неподдерживаемые `russh 0.66.2` `sntrup761x25519-sha512*` и UMAC опущены.
+  - Синхронизированы `anet-common/src/consts.rs`, `contrib/docs/ssh.ru.md`, `contrib/docs/fp_pqc_roadmap.draft.ru.md`, `contrib/client_template.toml`, `contrib/config/client.toml`, `contrib/config/server.toml`; тест `openssh_preferred_matches_openssh10_profile` + `cargo test -p anet-common --lib` проходят.
 - [x] **Внутренний протокол ANet (`auth.rs`, `crypto_utils.rs`, `encryption.rs`)** *(рабочее дерево, без коммита; проверено unit/e2e-тестами и локальной VM 26.12.2026 — см. `## Local VM tests`)*:
   - [x] Заменить чистый `x25519-dalek` + `SHA-256(shared_secret)` на гибридный обмен ключами **`X25519 + ML-KEM-768`** в хендшейке (`DhClientExchange`/`DhServerExchange` в `protocol.proto`/`generated/anet.rs`: `handshake_version`, `kem_public_key` 1184 Б, `kem_ciphertext` 1088 Б, `client_signed_hybrid_key`/`server_signed_hybrid_key`, подписи гибридных транскриптов, `TempDHInfo.handshake_version`).
   - [x] Выводить сессионный ключ через **HKDF-SHA256** (с возможностью примешивания опционального `[stealth].handshake_psk`): `HKDF-SHA256(IKM = X25519_ss || ML-KEM_ss || PSK, salt = SHA-256(server_transcript), info = "anet-hybrid-handshake-v1 session-key")`; legacy v0 сохраняет `SHA-256(X25519_ss)`.
   - [x] Добавить согласование версии хендшейка (`[stealth].handshake_mode`: `auto` по умолчанию, `hybrid_only`, `legacy_only`) и защиту от downgrade (при `handshake_psk` или `hybrid_only` fallback на legacy v0 запрещён) для обратной совместимости при раскатке.
+
+---
+
+## 3a. Живая проверка WRTC на новом IP NL (26.12.2026)
+
+- [x] **WRTC `media_video` live + whole-session дамп на `NL`** *(без изменений кода; рабочее дерево)*:
+  - Сервер `NL` (`<NL_NEW_IP>:822`, `<NL_HOST>`, `anet-vpn.service` active) не перезапускался; production-клиент не затрагивался, тест изолирован в `pasta --config-net` (`anet-nl-test`, `route_for`).
+  - Исходящая доступность Контура восстановилась после смены IP: XMPP WS `<KTALK_HOST>` (`HTTP 101`), `PeerConnection Connected`, ASTP hybrid v1 `X25519 + ML-KEM-768 + HKDF-SHA256`, выдан `<TEST_VPN_IP>`, bidirectional video, `Tunnel UP`, `curl` через туннель `http_code=200 size_download=12288`.
+  - Валидный continuous unfiltered whole-session дамп (`/tmp/opencode/client-live/whole-dumps/wrtc/`): `pcap 201 647 Б`, `txt 890 076 Б` (`300 001..900 000 Б`), `0 packets dropped`, только адреса тестовой сессии (включая JVB-медиа UDP `10003`). Прежние отфильтрованные/превышающие лимит WRTC-артефакты удалены; `whole-dumps/{wss,ahttp}` сохранены. Подробности — `wrtc.bugs.md` §19.4.
+  - QUIC на новом IP пока не проверен из-за старого `quic_bind_to` в `/opt/anet/server.toml` (перезапуск `anet-vpn.service` отложен, чтобы не прерывать активные сессии).
 
 ---
 
@@ -495,6 +507,8 @@ cargo test --package anet-common --package anet-client-core --package anet-serve
 | Сервер `legacy_only`, клиент `auto` | QUIC | `Negotiated legacy handshake v0 (X25519 + SHA-256)` | ping в обе стороны, 2/2, 0% loss | OK (fallback) |
 
 **Логи и состояние после теста**
+
+- VNC закрыт как «работает на локальной VM» без отдельной доработки: оба режима (`hybrid_only` + PSK и `auto` без PSK) прошли ping в обе стороны с 0% loss (см. таблицу выше).
 
 - Логи тестовых запусков сохранены в корне проекта: `anet-vm-test-logs/` (архив: `anet-vm-test-logs.tar.gz`; в git не добавлены).
 - Тестовые сервисы остановлены, netns `anet-test` и veth-пара удалены, `/etc/resolv.conf` в VM восстановлен, VM возвращена в исходное состояние `выключен`.

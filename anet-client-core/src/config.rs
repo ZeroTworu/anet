@@ -278,7 +278,7 @@ pub struct ServerConfig {
     // Опциональное переопределение пользователя SSH
     pub ssh_user: Option<String>,
 
-    // Опциональное переопределение идентификационного баннера SSHv2 (например, "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5")
+    // Опциональное переопределение идентификационного баннера SSHv2 (например, "SSH-2.0-OpenSSH_10.6p2")
     #[serde(default)]
     pub ssh_banner: Option<String>,
 

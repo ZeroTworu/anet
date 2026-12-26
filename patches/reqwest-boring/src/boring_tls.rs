@@ -191,6 +191,7 @@ pub(crate) struct Config {
     pub verify_hostname: bool,
     pub enable_ech_grease: bool,
     pub enable_alps_h2: bool,
+    pub client_key_shares: Option<Vec<u16>>,
     pub tls_frag: Option<TlsHelloFragConfig>,
     pub suppress_close_notify: Option<Arc<std::sync::atomic::AtomicBool>>,
     #[cfg(feature = "http3")]
@@ -226,6 +227,7 @@ impl Config {
             verify_hostname: settings.verify_hostname && settings.verify_certs,
             enable_ech_grease: false,
             enable_alps_h2: false,
+            client_key_shares: None,
             tls_frag: None,
             suppress_close_notify: None,
             #[cfg(feature = "http3")]
@@ -245,6 +247,7 @@ impl Config {
             verify_hostname: true,
             enable_ech_grease: false,
             enable_alps_h2: false,
+            client_key_shares: None,
             tls_frag: None,
             suppress_close_notify: None,
             #[cfg(feature = "http3")]
@@ -265,6 +268,7 @@ impl Config {
             verify_hostname: true,
             enable_ech_grease: false,
             enable_alps_h2: false,
+            client_key_shares: None,
             tls_frag: None,
             suppress_close_notify: None,
             #[cfg(feature = "http3")]
@@ -298,6 +302,7 @@ impl Config {
             verify_hostname: true,
             enable_ech_grease: false,
             enable_alps_h2: false,
+            client_key_shares: None,
             tls_frag: None,
             suppress_close_notify: None,
             #[cfg(feature = "http3")]
@@ -339,6 +344,19 @@ impl Config {
                     b"".as_ptr(),
                     0,
                 );
+            }
+        }
+        if let Some(ref shares) = self.client_key_shares {
+            if !shares.is_empty() {
+                let ssl_ref: &boring::ssl::SslRef = &config;
+                // SAFETY: ssl_ref points to a valid BoringSSL SSL instance prior to handshake.
+                let _ = unsafe {
+                    boring_sys::SSL_set1_client_key_shares(
+                        foreign_types::ForeignTypeRef::as_ptr(ssl_ref),
+                        shares.as_ptr(),
+                        shares.len(),
+                    )
+                };
             }
         }
         let key = (host.to_owned(), port, alpn);

@@ -980,3 +980,52 @@
    - проверить на `FN` **downlink (`iperf3 -R -P 4 -t 60`)** с серверным `downlink_pacing_ns_per_byte = 250–350` (`22.9–32 Mbps` wire) вместо `0`, чтобы убрать `~17–19k Retr` и `5.00 s` фризы на скачивании при сохранении высокого DL;
    - на клиенте выбирать профиль по задаче: `uplink_pacing_ns_per_byte = 350` (ноль 5-секундных обрывов на длинных UL) или `90`/`0` (максимум коротких Speedtest/браузерных бёрстов);
    - в коде (`anet-common/src/wrtc/peer.rs:4410-4435`) проверить, снимет ли порог отсечек отказ от маркировки **каждого** RTP-пакета как самостоятельного `1920x1080` VP8 keyframe (`P=0`, `marker=true`).
+
+---
+
+## 19. Живая проверка WSS/AHTTP/WRTC на `NL` 26.12.2026 и внешняя блокировка выхода к Контур.Толк
+
+> Имена хостов, IP-адреса, PID, хэши бинарников, SSRC и идентификаторы комнат в §19 заменены плейсхолдерами; сырые дампы и логи в `whole-dumps/` намеренно оставлены без обезличивания по требованиям к whole-session артефактам.
+
+### 19.1. Условия и изоляция теста
+- Сервер `NL` (`<NL_OLD_IP>:822`, `/opt/anet/anet-server`, `anet-vpn.service`) не перезапускался и не изменялся; production-клиент `anet-client` и его маршруты не затрагивались.
+- Тестовый клиент был изолирован (`anet-nl-test` + `route_for`, отдельные временные интерфейсы); после проверки тестовые процессы и `anet-nl-test` удалены, production-маршруты восстановлены.
+- Серверный `server.toml`: `wrtc_mode = "auto"`, `mtu = 1100`, `max_video_batch_bytes = 960`, `downlink_pacing_ns_per_byte = 80`, `uplink_pacing_ns_per_byte = 0`.
+- Исходящий маршрут `NL → Контур.Толк` идёт через `wgcf-profile` (`table 100`), все подсети Контура направлены в этот профиль.
+
+### 19.2. Подтверждённые live-результаты WSS и AHTTP
+- **WSS:** `iperf3 -R` — `77.9 / 72.5 Мбит/с`; upload retry — `58.7 / 51.3 Мбит/с`; `traffic_rc = 0`, `tunnel_up = 1`.
+- **AHTTP:** `iperf3 -R` — `80.1 / 73.6 Мбит/с`; upload retry — `12.8 / 7.28 Мбит/с`; `traffic_rc = 0`, `tunnel_up = 1`.
+- Сняты валидные whole-session дампы (один непрерывный `tcpdump` всей сессии от старта до конца; итоговый `txt` в диапазоне `> 300 КБ` и `<= 900 КБ`, raw pcap/hexdump без обезличивания и без keylog):
+  - **WSS:** `pcap 158 670 Б`, `txt 708 505 Б` (meta/curl/client.log приложены), `/tmp/opencode/client-live/whole-dumps/wss/`.
+  - **AHTTP:** `pcap 167 787 Б`, `txt 760 177 Б` (meta/curl/client.log приложены), `/tmp/opencode/client-live/whole-dumps/ahttp/`.
+
+### 19.3. WRTC на старом IP `NL` закрыт как `BLOCKED` внешней блокировкой Контура (не баг кода)
+- Сессия стартовала штатно: в `04:08:59` туннель поднят, пришли remote tracks.
+- Далее внешний контур начал деградировать:
+  - `04:09:10` — `Colibri-WS keepalive ping timed out after 6481ms`;
+  - все TCP port-hop к медиа-хосту Контура завершились ошибкой/таймаутом;
+  - `04:09:26` — `XMPP reset`;
+  - `04:09:47` — watchdog зафиксировал `Tx 8.44 MiB (18208 pkts)`, `Rx 174.07 KiB (588 pkts)`, `no RX 18.6s` и штатно закрыл сессию.
+- Пользовательского трафика в WRTC-сессии получено `0`; whole-session `txt` (`561 219 Б`) невалиден как подтверждение WRTC (нет пользовательского traffic, сессия умерла от внешней блокировки).
+- Проверка с `NL`: `curl` к TLS-хостам Контура зависает на TCP connect; маршрут идёт через `wgcf-profile` (`table 100`). Это согласуется с уже зафиксированными банами Контура в §16.7/§18.5.
+- **Вывод:** WRTC на старом IP `NL` не тестировать (бесполезно) и не заявлять как live-проверенный. Возврат к WRTC-проверке и валидному whole-session дампу — после смены IP `NL` пользователем.
+- Невалидные WRTC-артефакты (`whole-dumps/wrtc`, `whole-wrtc-dump`, `whole-wrtc-logs`) и старая папка `dumps-900k` удалены; валидные дампы WSS/AHTTP сохранены.
+
+### 19.4. Новый IP `NL`: живая WRTC-сессия и валидный whole-session дамп (26.12.2026 05:58Z)
+
+- Пользователь сменил IP `NL` на `<NL_NEW_IP>:822` (`<NL_HOST>`). `anet-vpn.service` active; сервер не перезапускался и не изменялся; на нём оставались активные клиенты (`Total active clients: 4`).
+- Исходящая доступность Контура с нового IP восстановилась (три контрольных `curl` к TLS-хостам Контура и `set-cookie` на `<KTALK_HOST>:443`; DNS `<KTALK_HOST> → <KTALK_XMPP_IP>`). Внешняя блокировка Контура была привязана к старому IP `<NL_OLD_IP>`, а не к коду `media_video`/pacing.
+- Тестовая сессия WRTC (`media_video`) выполнена в изолированном `pasta --config-net` netns с тестовым интерфейсом `anet-nl-test` и `route_for`, с bind-mount временных `/etc/resolv.conf`/`resolv.conf.anet-backup`; production-клиент `anet-client` (`<PROD_VPN_IP>`, маршруты `0.0.0.0/1`, `128.0.0.0/1`) не затрагивался. После теста тестовые процессы и `anet-nl-test` отсутствуют, production-маршруты на месте.
+- Ход сессии (`2026-12-26T05:58:07–12Z`):
+  - XMPP WebSocket `wss://<KTALK_HOST>/...` подключён (`HTTP 101`, `<KTALK_XMPP_IP>`), SASL `ANONYMOUS`, успешный вход в MUC;
+  - WebRTC: `PeerConnection state: Connected`, входящие remote tracks Video/Audio, первый видеокадр от `<REMOTE_VIDEO_SSRC>` (`len: 56`), исходящий video SSRC `<LOCAL_VIDEO_SSRC>` с тегом `0xDE06`;
+  - ASTP: `Negotiated hybrid handshake v1 (X25519 + ML-KEM-768 + HKDF-SHA256)`, аутентификация успешна, выдан VPN IP `<TEST_VPN_IP>`; сервер подтвердил bidirectional RTP Video (`tag: 0xDE06`) и `First video frame decrypted`;
+  - туннель поднят (`Tunnel UP`, `Active node: NL First [WRTC] (VIDEO)`), пользовательский трафик через туннель: `curl` вернул `http_code=200 size_download=12288` (`curl rc=0`, `traffic_rc=0`).
+- **Валидный whole-session дамп WRTC** (`/tmp/opencode/client-live/whole-dumps/wrtc/`): один непрерывный unfiltered `tcpdump` на `enp5s0` от старта тестового клиента до остановки после `curl`, без keylog и без обезличивания:
+  - `wrtc-whole.pcap` — **`201 647 Б`**, `wrtc-whole.txt` (`tcpdump -nn -tttt -XX -s 0 -r pcap`) — **`890 076 Б`** (в пределах `300 001..900 000 Б`);
+  - `707 packets captured`, **`0 packets dropped by kernel`**; в pcap только адреса тестовой сессии (локальный тестовый интерфейс, JVB-медиа UDP `10003`, XMPP/TLS/STUN-хосты Контура, DNS-резолвер, тестовые внешние назначения, multicast) — без трафика production-клиента/сервера;
+  - приложены `meta.txt` (`tunnel_up=1`, `traffic_rc=0`, `curl_ok=1`, `pcap_size=201647`, `txt_size=890076`, `packets_dropped=0`), `wrtc-curl.log`, `client.log`.
+- Полных окон с активным JVB-видеопотоком получено несколько попыток с `txt` `3.34–3.94 МБ` — они не приняты из-за превышения лимита `900 КБ`; валидный дамп снят в окне без активного видеобурста. Старый невалидный отфильтрованный `whole-dumps/wrtc` и промежуточные WRTC-артефакты удалены; валидные дампы `whole-dumps/wss` и `whole-dumps/ahttp` сохранены без изменений (SHA-256 сверены).
+- **Примечание по QUIC на новом IP:** `/opt/anet/server.toml` всё ещё содержит старый `quic_bind_to = "<NL_OLD_IP>:4915"`, журнал: `QUIC Interface execution halted: Cannot assign requested address (os error 99)`. Правка конфига и перезапуск `anet-vpn.service` не выполнялись, чтобы не прервать активные сессии; для WRTC-проверки не требовались.
+- **Вывод:** на новом IP `NL` живая WRTC-сессия и пользовательский трафик через туннель подтверждены; вывод §19.3 о `BLOCKED` относится к старому IP и снят для нового IP.

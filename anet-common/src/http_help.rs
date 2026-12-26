@@ -1,7 +1,7 @@
 use crate::boring_tls::{
     browser_profiles_generation, build_ssl_connector_with_config, connect_h2_ws_tls_with_config,
-    connect_ws_tls_with_config, effective_tls_profile_extensions, get_browser_profile_override,
-    get_default_tls_config, TlsClientConfig, TlsFingerprint,
+    connect_ws_tls_with_config, effective_client_key_shares, effective_tls_profile_extensions,
+    get_browser_profile_override, get_default_tls_config, TlsClientConfig, TlsFingerprint,
 };
 use std::collections::HashMap;
 use std::sync::{LazyLock, RwLock};
@@ -27,10 +27,14 @@ pub struct BrowserProfile {
     pub custom_headers: Vec<(String, String)>,
     pub send_pragma_no_cache: bool,
     pub priority_header: Option<String>,
+    /// Варианты заголовка RFC 9218 `Priority` для случайного выбора на каждый HTTP-запрос.
+    /// Если список непуст, используется он (а `priority_header` игнорируется).
+    pub priority_variants: Vec<String>,
     pub ws_headers_order: Vec<String>,
     pub h2_initial_stream_window_size: u32,
     pub h2_initial_connection_window_size: u32,
-    pub h2_max_header_list_size: u32,
+    /// `None` означает не отправлять `SETTINGS_MAX_HEADER_LIST_SIZE` (id 6), как Firefox 162.
+    pub h2_max_header_list_size: Option<u32>,
     pub h2_header_table_size: Option<u32>,
     pub h2_max_frame_size: Option<u32>,
     pub h2_max_concurrent_streams: Option<u32>,
@@ -42,6 +46,30 @@ pub struct BrowserProfile {
     /// Общее сессионное хранилище Cookie (`Set-Cookie` из HTTP-запросов автоматически передаются в WebSocket Upgrade).
     pub cookie_jar: Arc<reqwest::cookie::Jar>,
 }
+
+/// Наблюдавшиеся в ClientHello/HEADERS Chrome 159 значения заголовка RFC 9218 `Priority`
+/// (`u=1, i` для API/fetch, `u=0, i` для навигации и остальные варианты из живого захвата).
+pub const CHROME_PRIORITY_VARIANTS: &[&str] = &[
+    "u=1, i",
+    "u=1",
+    "u=0, i",
+    "u=0",
+    "i",
+    "u=2",
+    "u=4",
+    "u=4, i",
+];
+
+/// Наблюдавшиеся в живом захвате Firefox 162 значения заголовка RFC 9218 `Priority`.
+/// Firefox отправляет один из них на HTTP-запрос; для `?fetch=no-priority` заголовок отсутствует.
+pub const FIREFOX_PRIORITY_VARIANTS: &[&str] = &[
+    "u=0, i",
+    "u=2",
+    "u=4",
+    "u=4, i",
+    "u=5, i",
+    "u=6",
+];
 
 #[derive(Debug, Clone, Copy)]
 struct StaticBrowserTemplate {
@@ -329,11 +357,11 @@ fn default_ws_headers_order(family: TlsFingerprint) -> Vec<String> {
     }
 }
 
-fn default_h2_windows(family: TlsFingerprint) -> (u32, u32, u32) {
+fn default_h2_windows(family: TlsFingerprint) -> (u32, u32, Option<u32>) {
     match family {
-        TlsFingerprint::Firefox => (131_072, 12_582_912, 65_536),
-        TlsFingerprint::Safari => (4_194_304, 10_485_760, 65_536),
-        _ => (6_291_456, 15_728_640, 262_144),
+        TlsFingerprint::Firefox => (131_072, 12_582_912, None),
+        TlsFingerprint::Safari => (4_194_304, 10_485_760, Some(65_536)),
+        _ => (6_291_456, 15_728_640, Some(262_144)),
     }
 }
 
@@ -617,10 +645,26 @@ impl BrowserProfile {
         let mut h2_decoy_headers_order = default_h2_decoy_headers_order(template.family);
         let mut h2_ws_headers_order = default_h2_ws_headers_order(template.family);
         let mut send_pragma_no_cache = false;
-        let mut priority_header = match template.family {
-            TlsFingerprint::Safari => None,
-            _ => Some("u=1, i".to_string()),
-        };
+        let (mut priority_variants, mut priority_header): (Vec<String>, Option<String>) =
+            match template.family {
+                TlsFingerprint::Chrome | TlsFingerprint::Auto => (
+                    CHROME_PRIORITY_VARIANTS
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect(),
+                    Some("u=1, i".to_string()),
+                ),
+                // Firefox 162 по умолчанию шлёт один из наблюдавшихся вариантов Priority;
+                // пустое значение/`"none"` отключает заголовок (как `?fetch=no-priority`).
+                TlsFingerprint::Firefox => (
+                    FIREFOX_PRIORITY_VARIANTS
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect(),
+                    None,
+                ),
+                _ => (Vec::new(), None),
+            };
 
         if let Some(ov) = get_browser_profile_override(template.family) {
             let mut ua_overridden = false;
@@ -707,7 +751,7 @@ impl BrowserProfile {
                 h2_conn_win = w;
             }
             if let Some(m) = ov.h2_max_header_list_size {
-                h2_max_headers = m;
+                h2_max_headers = if m == 0 { None } else { Some(m) };
             }
             if let Some(sz) = ov.h2_header_table_size {
                 h2_header_table_size = if sz == 0 { None } else { Some(sz) };
@@ -739,8 +783,19 @@ impl BrowserProfile {
             if let Some(pragma) = ov.send_pragma_no_cache {
                 send_pragma_no_cache = pragma;
             }
+            if !ov.priority_variants.is_empty() {
+                let variants: Vec<String> = ov
+                    .priority_variants
+                    .iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+                    .collect();
+                priority_variants = variants;
+                priority_header = None;
+            }
             if let Some(ref prio) = ov.priority_header {
                 let trimmed = prio.trim();
+                priority_variants.clear();
                 if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
                     priority_header = None;
                 } else {
@@ -767,6 +822,7 @@ impl BrowserProfile {
             custom_headers,
             send_pragma_no_cache,
             priority_header,
+            priority_variants,
             ws_headers_order,
             h2_initial_stream_window_size: h2_stream_win,
             h2_initial_connection_window_size: h2_conn_win,
@@ -803,6 +859,7 @@ impl BrowserProfile {
             .use_preconfigured_tls(prebuilt_tls)
             .tls_ech_grease(tls_ext.ech_grease)
             .tls_alps_h2(tls_ext.alps_h2)
+            .tls_client_key_shares(effective_client_key_shares(&self.tls_config))
             .tls_danger_accept_invalid_certs(!self.tls_config.verify_peer)
             .tls_danger_accept_invalid_hostnames(!verify_hostname)
             .user_agent(&self.user_agent)
@@ -896,8 +953,14 @@ impl BrowserProfile {
         if self.send_pragma_no_cache {
             req = req.header("Pragma", "no-cache");
         }
-        if let Some(ref priority) = self.priority_header {
-            req = req.header("Priority", priority.as_str());
+        let priority = if self.priority_variants.is_empty() {
+            self.priority_header.as_deref()
+        } else {
+            let mut rng = rand::rng();
+            self.priority_variants.choose(&mut rng).map(String::as_str)
+        };
+        if let Some(priority) = priority {
+            req = req.header("Priority", priority);
         }
 
         if let Some(ref ch_ua) = self.sec_ch_ua {
@@ -1509,7 +1572,7 @@ mod tests {
         assert_eq!(prof.accept_language, "ru-RU,ru;q=0.9");
         assert_eq!(prof.h2_initial_stream_window_size, 8_388_608);
         assert_eq!(prof.h2_initial_connection_window_size, 16_777_216);
-        assert_eq!(prof.h2_max_header_list_size, 524_288);
+        assert_eq!(prof.h2_max_header_list_size, Some(524_288));
 
         let ws_req = prof
             .build_ws_request("wss://vpn.example.com/socket", None)
@@ -1608,14 +1671,28 @@ mod tests {
         let client = reqwest::Client::new();
 
         let chrome = BrowserProfile::for_fingerprint(TlsFingerprint::Chrome);
-        let chrome_req = chrome
-            .apply_to_reqwest(client.post("https://example.com/traffic"), None, None)
-            .build()
-            .unwrap();
-        assert!(!chrome_req.headers().contains_key("pragma"));
-        assert_eq!(
-            chrome_req.headers().get("priority").and_then(|v| v.to_str().ok()),
-            Some("u=1, i")
+        let mut observed_priorities = std::collections::HashSet::new();
+        for _ in 0..128 {
+            let chrome_req = chrome
+                .apply_to_reqwest(client.post("https://example.com/traffic"), None, None)
+                .build()
+                .unwrap();
+            assert!(!chrome_req.headers().contains_key("pragma"));
+            let priority = chrome_req
+                .headers()
+                .get("priority")
+                .and_then(|v| v.to_str().ok())
+                .expect("Chrome profile must send Priority")
+                .to_string();
+            assert!(
+                CHROME_PRIORITY_VARIANTS.contains(&priority.as_str()),
+                "Unexpected Chrome Priority value: {priority}"
+            );
+            observed_priorities.insert(priority);
+        }
+        assert!(
+            observed_priorities.len() >= 2,
+            "Chrome Priority header must be variable across requests, observed: {observed_priorities:?}"
         );
 
         let safari = BrowserProfile::for_fingerprint(TlsFingerprint::Safari);
@@ -1625,6 +1702,39 @@ mod tests {
             .unwrap();
         assert!(!safari_req.headers().contains_key("pragma"));
         assert!(!safari_req.headers().contains_key("priority"));
+
+        let firefox = BrowserProfile::for_fingerprint(TlsFingerprint::Firefox);
+        assert!(firefox.priority_header.is_none());
+        assert_eq!(
+            firefox.priority_variants,
+            FIREFOX_PRIORITY_VARIANTS
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>()
+        );
+        let mut firefox_observed = std::collections::HashSet::new();
+        for _ in 0..256 {
+            let ff_req = firefox
+                .apply_to_reqwest(client.post("https://example.com/traffic"), None, None)
+                .build()
+                .unwrap();
+            assert!(!ff_req.headers().contains_key("pragma"));
+            let priority = ff_req
+                .headers()
+                .get("priority")
+                .and_then(|v| v.to_str().ok())
+                .expect("Firefox profile must send one of the observed Priority variants")
+                .to_string();
+            assert!(
+                FIREFOX_PRIORITY_VARIANTS.contains(&priority.as_str()),
+                "Unexpected Firefox Priority value: {priority}"
+            );
+            firefox_observed.insert(priority);
+        }
+        assert!(
+            firefox_observed.len() >= 2,
+            "Firefox Priority header must vary across requests, observed: {firefox_observed:?}"
+        );
 
         set_browser_profiles(vec![BrowserProfileConfig {
             name: "Chrome".to_string(),
@@ -1642,6 +1752,54 @@ mod tests {
             Some("no-cache")
         );
         assert!(!custom_req.headers().contains_key("priority"));
+
+        set_browser_profiles(vec![BrowserProfileConfig {
+            name: "Chrome".to_string(),
+            priority_variants: vec!["u=2".to_string(), "u=4, i".to_string()],
+            ..Default::default()
+        }]);
+        let custom_variants = BrowserProfile::for_fingerprint(TlsFingerprint::Chrome);
+        let mut custom_observed = std::collections::HashSet::new();
+        for _ in 0..64 {
+            let req = custom_variants
+                .apply_to_reqwest(client.post("https://example.com/traffic"), None, None)
+                .build()
+                .unwrap();
+            let priority = req
+                .headers()
+                .get("priority")
+                .and_then(|v| v.to_str().ok())
+                .expect("custom variants must be sent")
+                .to_string();
+            assert!(priority == "u=2" || priority == "u=4, i");
+            custom_observed.insert(priority);
+        }
+        assert_eq!(custom_observed.len(), 2);
+
+        // Firefox: пустой `priority_header` и variants=["none"] отключают Priority (?fetch=no-priority).
+        set_browser_profiles(vec![BrowserProfileConfig {
+            name: "Firefox".to_string(),
+            priority_header: Some(String::new()),
+            ..Default::default()
+        }]);
+        let ff_no_priority = BrowserProfile::for_fingerprint(TlsFingerprint::Firefox);
+        let ff_no_priority_req = ff_no_priority
+            .apply_to_reqwest(client.post("https://example.com/traffic"), None, None)
+            .build()
+            .unwrap();
+        assert!(!ff_no_priority_req.headers().contains_key("priority"));
+
+        set_browser_profiles(vec![BrowserProfileConfig {
+            name: "Firefox".to_string(),
+            priority_variants: vec!["none".to_string()],
+            ..Default::default()
+        }]);
+        let ff_none_variant = BrowserProfile::for_fingerprint(TlsFingerprint::Firefox);
+        let ff_none_variant_req = ff_none_variant
+            .apply_to_reqwest(client.post("https://example.com/traffic"), None, None)
+            .build()
+            .unwrap();
+        assert!(!ff_none_variant_req.headers().contains_key("priority"));
 
         set_browser_profiles(Vec::new());
     }
@@ -1726,6 +1884,7 @@ mod tests {
 
         assert_eq!(chrome.h2_pseudo_order, h2::ext::PseudoHeaderOrder::Masp);
         assert_eq!(ff.h2_pseudo_order, h2::ext::PseudoHeaderOrder::Mpas);
+        assert_eq!(ff.h2_max_header_list_size, None);
         assert_eq!(safari.h2_pseudo_order, h2::ext::PseudoHeaderOrder::Mspa);
         assert_eq!(custom.h2_pseudo_order, h2::ext::PseudoHeaderOrder::Mpas);
         assert_eq!(custom.h2_header_table_size, None);
@@ -1771,7 +1930,7 @@ mod tests {
         .await;
         assert_eq!(
             ff_settings,
-            vec![(1, 65_536), (2, 0), (4, 131_072), (5, 16_384), (6, 65_536)]
+            vec![(1, 65_536), (2, 0), (4, 131_072), (5, 16_384)]
         );
 
         let safari_settings = capture_h2_wire_settings(

@@ -48,7 +48,7 @@ ahttp_bind_to = "127.0.0.1:8081" # Биндим на локалхост для N
 ahttp_path = "/api/v2/telemetry"
 
 ssh_host_key = "/opt/anet/anet_ssh_host_key"
-# ssh_banner = "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5" # Строка идентификации SSH-сервера (RFC 4253)
+# ssh_banner = "SSH-2.0-OpenSSH_10.6p2" # Строка идентификации SSH-сервера (RFC 4253)
 # ssh_auth_secret = ""                  # Опциональный секрет для Ed25519-ключа SSH publickey-шлюза (пусто -> SHA256(server_pub_key))
 # ssh_exec_command = ""                 # Опциональное переопределение команды exec (пусто -> "anet-vpn"; должно совпадать с клиентом)
 # vnc_password = ""                     # Опциональный пароль для VNC Authentication SecurityType=2 (пусто -> SHA256(server_pub_key)[0..8])
@@ -889,7 +889,7 @@ literal_plus_auto = true
 name = "Chrome"
 cipher_list = "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA"
 curves = "X25519MLKEM768:X25519:P-256:P-384"
-sigalgs = "ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha512"
+sigalgs = "mldsa44:mldsa65:mldsa87:ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha512"
 grease = true
 permute_extensions = true
 session_ticket = true
@@ -900,8 +900,37 @@ alps_h2 = true
 cert_compression = ["brotli"]
 h2_initial_stream_window_size = 6291456
 h2_initial_connection_window_size = 15728640
-trust_anchors = false
-trust_anchor_ids = []
+trust_anchors = true
+trust_anchor_ids = [
+    "44947.2.1",
+    "44947.2.6",
+    "44947.2.13",
+    "44947.2.14",
+    "44947.2.15",
+    "44947.2.18",
+    "44947.2.19",
+    "44947.2.20",
+    "52580.200109.1.7",
+    "52580.200109.1.8",
+    "52580.200109.1.9",
+    "52580.200109.1.10",
+    "52580.200109.1.11",
+    "52580.200109.1.12",
+    "52580.200109.1.13",
+    "52580.200109.1.18",
+    "52580.200109.1.19",
+    "11129.9.1",
+    "11129.9.4",
+    "11129.9.5",
+    "11129.9.6",
+    "11129.9.7",
+    "11129.9.8",
+    "11129.9.10",
+    "11129.9.11",
+    "11129.9.12",
+    "11129.9.13",
+    "11129.9.15",
+]
 h2_header_table_size = 65536
 h2_max_frame_size = 0
 h2_max_concurrent_streams = 0
@@ -928,8 +957,8 @@ h2_headers_order = [
 # Добавлять ли устаревший заголовок `Pragma: no-cache` в обычные HTTP-запросы AHTTP/XHR (`false` = как современные браузеры).
 # Для WebSocket HTTP/1.1 Upgrade (`Sec-WebSocket-*`) `Pragma: no-cache` сохраняется согласно RFC 6455 и `ws_headers_order`.
 send_pragma_no_cache = false
-# Значение заголовка `Priority` (RFC 9218) для обычных HTTP-запросов этого профиля (`""` отключает заголовок, как в Safari).
-priority_header = "u=1, i"
+# Набор вариантов заголовка `Priority` (RFC 9218), как в живом захвате Chrome 159 (выбирается случайно на каждый запрос).
+priority_variants = ["u=1, i", "u=1", "u=0, i", "u=0", "i", "u=2", "u=4", "u=4, i"]
 ws_headers_order = [
     "Host",
     "Connection",
@@ -956,14 +985,14 @@ headers = [
 
 [[browser_profiles]]
 name = "Firefox"
-cipher_list = "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-SHA:ECDHE-ECDSA-AES128-SHA:ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA"
+cipher_list = "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA"
 curves = "X25519MLKEM768:X25519:P-256:P-384:P-521"
-sigalgs = "ecdsa_secp256r1_sha256:ecdsa_secp384r1_sha384:ecdsa_secp521r1_sha512:rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha256:rsa_pkcs1_sha384:rsa_pkcs1_sha512"
+sigalgs = "ecdsa_secp256r1_sha256:ecdsa_secp384r1_sha384:ecdsa_secp521r1_sha512:rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha256:rsa_pkcs1_sha384:rsa_pkcs1_sha512:ecdsa_sha1:rsa_pkcs1_sha1"
 grease = false
 permute_extensions = false
 session_ticket = true
 ocsp_stapling = true
-signed_cert_timestamps = false
+signed_cert_timestamps = true
 ech_grease = true
 alps_h2 = false
 cert_compression = ["zlib", "brotli", "zstd"]
@@ -974,7 +1003,7 @@ h2_header_table_size = 65536
 h2_initial_connection_window_size = 12582912
 h2_max_frame_size = 16384
 h2_max_concurrent_streams = 0
-h2_max_header_list_size = 65536
+h2_max_header_list_size = 0 # 0 = не отправлять SETTINGS_MAX_HEADER_LIST_SIZE (как Firefox 162)
 h2_pseudo_headers_order = "m,p,a,s"
 h2_headers_order = [
     "user-agent",
@@ -993,8 +1022,10 @@ h2_headers_order = [
 ]
 # Не добавлять устаревший `Pragma: no-cache` в обычные HTTP-запросы AHTTP.
 send_pragma_no_cache = false
-# Заголовок `Priority` (RFC 9218), соответствующий Firefox на HTTP/2 / HTTP/3.
-priority_header = "u=1, i"
+# Заголовок `Priority` (RFC 9218): Firefox 162 случайно выбирает один из наблюдавшихся вариантов на запрос.
+priority_variants = ["u=0, i", "u=2", "u=4", "u=4, i", "u=5, i", "u=6"]
+# Отключить заголовок полностью (`?fetch=no-priority`): раскомментируйте пустое значение.
+# priority_header = ""
 ws_headers_order = [
     "Host",
     "User-Agent",

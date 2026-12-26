@@ -9,9 +9,9 @@
 ### 1.1. Назначение
 Транспорт `ssh` (`dsn = "ssh://host:port"`) предназначен для туннелирования IP-трафика ANet внутри стандартного протокола **SSHv2 (RFC 4251–4254)** на базе асинхронной библиотеки **`russh`**.
 
-Для внешних систем анализа трафика (DPI / ТСПУ / корпоративных межсетевых экранов) и активных сканеров соединение неотличимо от штатной автоматизированной сессии OpenSSH 9.6p1 (аналог `git-upload-pack`, `rsync`, `borg serve`):
+Для внешних систем анализа трафика (DPI / ТСПУ / корпоративных межсетевых экранов) и активных сканеров соединение неотличимо от штатной автоматизированной сессии OpenSSH 10.6p2 (аналог `git-upload-pack`, `rsync`, `borg serve`):
 1. Открывается обычное TCP-соединение (по умолчанию порт `22` на клиенте при отсутствии порта в DSN, либо любой настроенный порт `server.ssh_bind_to`, например `822` или `22`). При `stealth.frag_enabled = true` стартовые открытые сообщения (`SSH-2.0-...` баннер и `SSH_MSG_KEXINIT`) фрагментируются на случайные TCP-сегменты на уровне L4 до шифрования.
-2. Выполняется обмен версиями **OpenSSH 9.6p1** и согласование алгоритмов `SSH_MSG_KEXINIT` по профилю **OpenSSH HASSH / HASSH Server** (без демаскирующего отпечатка `russh`).
+2. Выполняется обмен версиями **OpenSSH 10.6p2** и согласование алгоритмов `SSH_MSG_KEXINIT` по профилю **OpenSSH HASSH / HASSH Server** с `mlkem768x25519-sha256` первым (без демаскирующего отпечатка `russh`).
 3. Клиент проходит двухслойную аутентификацию:
    * **Слой 1 (внешний SSH `publickey`-привратник):** сервер **отклоняет `auth_none`** (`Permission denied (publickey)`) и принимает только детерминированный Ed25519-ключ клиента, выведенный из `server_pub_key` (и опционального `ssh_auth_secret`) без жёстко вшитых солей. Любой сканер активного зондирования отсекается до открытия каналов.
    * **Слой 2 (внутренний ASTP):** после прохождения `publickey`-привратника клиент открывает сессионный канал (`channel_open_session`), вызывает настраиваемую команду `exec` (`ssh_exec_command`, по умолчанию `"anet-vpn"`), и внутри зашифрованного SSH-канала выполняется полное 4-фазное криптографическое рукопожатие **ASTP** (Phase I–IV) с проверкой Ed25519-ключей пользователя/сервера, X25519 DH-обменом и передачей зашифрованных IP-пакетов (`ChaCha20-Poly1305` + `padding_step` + микробатчинг до `16 КБ`).
@@ -38,7 +38,7 @@
                    |    Wrap in SshHandshakeFragStream(stealth.frag_enabled)           |
                    |------------------------------------------------------------------>| Wrap in SshHandshakeFragStream
                    |                                                                   |
-                   | 2. SSH-2.0 OpenSSH Banner & KEXINIT (OpenSSH 9.6p1 HASSH profile) |
+                   | 2. SSH-2.0 OpenSSH Banner & KEXINIT (OpenSSH 10.6p2 HASSH profile)|
                    |    [При frag_enabled=true: Banner и KEXINIT режутся на 2..4 TCP   |
                    |     сегмента со случайными границами -> далее zero-overhead]      |
                    |<=================================================================>|
@@ -157,19 +157,19 @@
 ### 5.1. Замена дефолтного баннера `SSH-2.0-russh_*` на `OpenSSH`
 По умолчанию `russh` отправляет в первых открытых байтах TCP-потока `SSH-2.0-russh_0.65.0\r\n`, что мгновенно ловится сигнатурными правилами DPI/ТСПУ.
 
-В клиенте, сервере и модуле `probe_nodes` идентификационная строка принудительно заменена на штатный баннер Ubuntu OpenSSH:
-* **Баннер по умолчанию:** `SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5` (`SshId::Standard`).
+В клиенте, сервере и модуле `probe_nodes` идентификационная строка принудительно заменена на штатный баннер OpenSSH 10.6p2:
+* **Баннер по умолчанию:** `SSH-2.0-OpenSSH_10.6p2` (`SshId::Standard`).
 * **Кастомный баннер:** задаётся через `[server] ssh_banner` на сервере и `[transport] ssh_banner` / `[[servers]] ssh_banner` / `?banner=...` в DSN на клиенте. Префикс `SSH-2.0-` добавляется автоматически при его отсутствии.
 * **Выбор порта:** при жёсткой фильтрации по матрице `Порт != Протокол` рекомендуется размещать SSH-транспорт на стандартном порту `22` (или настроить DNAT `:22 -> ssh_bind_to`).
 
-### 5.2. Профиль `SSH_MSG_KEXINIT` под OpenSSH 9.6p1 (HASSH / HASSH Server)
-По умолчанию `russh 0.65.0` отправляет специфичный порядок алгоритмов (`mlkem768x25519-sha256` первым, `diffie-hellman-group15/17-sha512`, `aes256-gcm` до `aes128-ctr`, `hmac-sha2-512` до `hmac-sha2-256`, ранний `zlib`), по которому пассивный DPI вычисляет уникальный хэш **HASSH** и отличает `russh` от `OpenSSH` даже с подменённым баннером.
+### 5.2. Профиль `SSH_MSG_KEXINIT` под OpenSSH 10.x (HASSH / HASSH Server)
+Стандартный `Preferred` в `russh 0.66.2` отправляет свой порядок алгоритмов (`diffie-hellman-group15/17-sha512`, `aes256-gcm` до `aes128-ctr`, `hmac-sha2-512` до `hmac-sha2-256`, ранний `zlib` и т.д.), по которому пассивный DPI вычисляет уникальный хэш **HASSH** и отличает `russh` от `OpenSSH` даже с подменённым баннером.
 
-В `anet-common/src/ssh_stealth.rs` определены профили `openssh_preferred_client()` и `openssh_preferred_server()`, выровненные под штатный OpenSSH 9.6p1:
-* **KEX:** `curve25519-sha256`, `curve25519-sha256@libssh.org`, `ecdh-sha2-nistp256`, `ecdh-sha2-nistp384`, `ecdh-sha2-nistp521`, `diffie-hellman-group-exchange-sha256`, `diffie-hellman-group16-sha512`, `diffie-hellman-group18-sha512`, `diffie-hellman-group14-sha256` + соответствующие клиентские/серверные расширения `ext-info-*` и `kex-strict-*-v00@openssh.com` (без `mlkem768` и `dh-g15/17`).
-* **Host Key:** `ssh-ed25519`, `ecdsa-sha2-nistp256/384/521`, `rsa-sha2-512`, `rsa-sha2-256` (без устаревшего SHA-1 `ssh-rsa`).
-* **Cipher:** `chacha20-poly1305@openssh.com`, `aes128-ctr`, `aes192-ctr`, `aes256-ctr`, `aes128-gcm@openssh.com`, `aes256-gcm@openssh.com`.
-* **MAC:** `hmac-sha2-256-etm@openssh.com`, `hmac-sha2-512-etm@openssh.com`, `hmac-sha2-256`, `hmac-sha2-512`.
+В `anet-common/src/ssh_stealth.rs` определены профили `openssh_preferred_client()` и `openssh_preferred_server()`, выровненные под штатный `ssh -G` OpenSSH 10.6p2 (используется поддерживаемое `russh 0.66.2` подмножество; неподдерживаемые `sntrup761x25519-sha512*` и UMAC опущены):
+* **KEX:** `mlkem768x25519-sha256` (первым, по умолчанию), `curve25519-sha256`, `curve25519-sha256@libssh.org`, `ecdh-sha2-nistp256`, `ecdh-sha2-nistp384`, `ecdh-sha2-nistp521`, `diffie-hellman-group-exchange-sha256`, `diffie-hellman-group16-sha512`, `diffie-hellman-group18-sha512`, `diffie-hellman-group14-sha256` + соответствующие клиентские/серверные расширения `ext-info-*` и `kex-strict-*-v00@openssh.com` (без `dh-group15/17` и legacy SHA-1 DH).
+* **Host Key:** `ssh-ed25519`, `ecdsa-sha2-nistp256/384/521`, `sk-ssh-ed25519@openssh.com`, `sk-ecdsa-sha2-nistp256@openssh.com`, `rsa-sha2-512`, `rsa-sha2-256`, `ssh-mldsa44-ed25519` (без устаревшего SHA-1 `ssh-rsa`; сертификатные варианты не анонсируются).
+* **Cipher:** `chacha20-poly1305@openssh.com`, `aes128-gcm@openssh.com`, `aes256-gcm@openssh.com`, `aes128-ctr`, `aes192-ctr`, `aes256-ctr`.
+* **MAC:** `hmac-sha2-256-etm@openssh.com`, `hmac-sha2-512-etm@openssh.com`, `hmac-sha1-etm@openssh.com`, `hmac-sha2-256`, `hmac-sha2-512`, `hmac-sha1`.
 * **Compression:** `none`, `zlib@openssh.com` (без раннего `zlib`).
 
 ### 5.3. L4 TCP-фрагментация стартового хендшейка (`SshHandshakeFragStream`)
@@ -191,7 +191,7 @@
 ```toml
 [transport]
 ssh_user = "deploy"                                      # Глобальное имя пользователя SSH (по умолчанию "root")
-ssh_banner = "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5"  # Опциональный SSH-2.0 баннер клиента
+ssh_banner = "SSH-2.0-OpenSSH_10.6p2"                   # Опциональный SSH-2.0 баннер клиента
 ssh_auth_secret = ""                                     # Опциональный секрет publickey-привратника (пусто -> SHA256(server_pub_key))
 ssh_exec_command = ""                                    # Опциональная команда exec (пусто -> "anet-vpn"; должна совпадать с сервером)
 
@@ -201,7 +201,7 @@ name = "SSH Node"
 # dsn = "ssh://vpn.example.com:22?user=git&secret=mySecret&exec=git-upload-pack"
 dsn = "ssh://vpn.example.com:22"                         # Если порт не указан (ssh://host), используется порт 22
 ssh_user = "deploy"                                      # Переопределение пользователя SSH для этой ноды
-# ssh_banner = "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5"
+# ssh_banner = "SSH-2.0-OpenSSH_10.6p2"
 # ssh_auth_secret = ""                                   # Переопределение секрета publickey-привратника для этой ноды
 # ssh_exec_command = ""                                  # Переопределение команды exec для этой ноды
 ssh_min_session_secs = 480                               # Мин. время жизни SSH-сессии до плановой ротации (сек, 0 — отключить)
@@ -222,7 +222,7 @@ frag_chunks = "2..4"                                     # Количество 
 [server]
 ssh_bind_to = "0.0.0.0:22"                               # Пустая строка "" отключает SSH-сервер (рекомендуется порт 22 или DNAT :22 -> :822)
 ssh_host_key = "/etc/anet/ssh_host_ed25519_key"          # Путь к приватному ключу хоста OpenSSH (Ed25519 / ECDSA / RSA)
-ssh_banner = "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5"  # Строка идентификации SSH-сервера
+ssh_banner = "SSH-2.0-OpenSSH_10.6p2"                    # Строка идентификации SSH-сервера
 ssh_auth_secret = ""                                     # Опциональный секрет publickey-привратника (должен совпадать с клиентом)
 ssh_exec_command = ""                                    # Опциональная команда exec (пусто -> "anet-vpn"; должна совпадать с клиентом)
 
@@ -255,17 +255,16 @@ sudo tcpdump -nn -i any -X -c 12 "tcp port <SSH_PORT> and host <SERVER_IP>"
 ```
 **Что должно быть в дампе:**
 1. **3-way TCP handshake** (`[S]`, `[S.]`, `[.]`).
-2. **Пакеты баннеров** (1 сегмент от клиента и 1 от сервера, длиной `42` байта для дефолтного баннера):
+2. **Пакеты баннеров** (1 сегмент от клиента и 1 от сервера, длиной `24` байта для дефолтного баннера):
    ```text
-   0x0030:  ... 5353 482d 322e 302d 4f70 656e 5353 485f  SSH-2.0-OpenSSH_
-   0x0040:  392e 3670 3120 5562 756e 7475 2d33 7562 756e  9.6p1.Ubuntu-3ubun
-   0x0050:  7475 3133 2e35 0d0a                           tu13.5..
+   0x0000:  5353 482d 322e 302d 4f70 656e 5353 485f  SSH-2.0-OpenSSH_
+   0x0010:  3130 2e36 7032 0d0a                     10.6p2..
    ```
    Строка **`russh` полностью отсутствует**.
 3. **Пакеты `SSH_MSG_KEXINIT`** (открытые списки алгоритмов с типом `0x14` = `20` на 6-м байте TCP payload):
-   * Первый KEX-алгоритм: `curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256,...` (**нет** `mlkem768x25519-sha256`, `group15`, `group17`).
-   * Порядок шифров: `chacha20-poly1305@openssh.com,aes128-ctr,aes192-ctr,aes256-ctr,aes128-gcm@openssh.com,aes256-gcm@openssh.com`.
-   * Порядок MAC: `hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,hmac-sha2-256,hmac-sha2-512`.
+   * Первый KEX-алгоритм: `mlkem768x25519-sha256,curve25519-sha256,curve25519-sha256@libssh.org,...` (есть постквантовый `mlkem768x25519-sha256`, **нет** `dh-group15/17` и legacy SHA-1 DH).
+   * Порядок шифров: `chacha20-poly1305@openssh.com,aes128-gcm@openssh.com,aes256-gcm@openssh.com,aes128-ctr,aes192-ctr,aes256-ctr`.
+   * Порядок MAC: `hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,hmac-sha1-etm@openssh.com,hmac-sha2-256,hmac-sha2-512,hmac-sha1`.
    * Сжатие: `none,zlib@openssh.com` (**нет** `zlib`).
 4. **Дальше (`NEWKEYS` и далее):** весь трафик (`publickey`, `exec`, ASTP, IP-пакеты) полностью зашифрован на уровне SSH — в дампе не должно быть ни `ssh_exec_command`, ни `anet-vpn`, ни читаемого ASCII.
 
@@ -275,11 +274,11 @@ sudo tcpdump -nn -i any -X -c 12 "tcp port <SSH_PORT> and host <SERVER_IP>"
 sudo tcpdump -nn -i any -X -c 16 "tcp port <SSH_PORT> and host <SERVER_IP> and (tcp[13] & 0x18) != 0 and ((ip[2:2] - ((ip[0]&0xf)<<2) - ((tcp[12]&0xf0)>>2)) > 0)"
 ```
 **Что должно быть в дампе (на стороне с `frag_enabled = true`):**
-1. **Баннер `SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5\r\n` (42 байта)** приходит **2–4 отдельными TCP-сегментами** случайной длины (например, `11`, `19`, `12` байт):
+1. **Баннер `SSH-2.0-OpenSSH_10.6p2\r\n` (24 байта)** приходит **2–4 отдельными TCP-сегментами** случайной длины (например, `8`, `9`, `7` байт):
    ```text
-   Out IP <CLIENT>.xxxxx > <SERVER>.<PORT>: Flags [P.], seq 1:12,  length 11  -> "SSH-2.0-Ope"
-   Out IP <CLIENT>.xxxxx > <SERVER>.<PORT>: Flags [P.], seq 12:31, length 19  -> "nSSH_9.6p1 Ubuntu-3"
-   Out IP <CLIENT>.xxxxx > <SERVER>.<PORT>: Flags [P.], seq 31:43, length 12  -> "ubuntu13.5\r\n"
+   Out IP <CLIENT>.xxxxx > <SERVER>.<PORT>: Flags [P.], seq 1:9,   length 8  -> "SSH-2.0-"
+   Out IP <CLIENT>.xxxxx > <SERVER>.<PORT>: Flags [P.], seq 9:18,  length 9  -> "OpenSSH_1"
+   Out IP <CLIENT>.xxxxx > <SERVER>.<PORT>: Flags [P.], seq 18:25, length 7  -> "0.6p2\r\n"
    ```
 2. **Пакет `SSH_MSG_KEXINIT` (~700–900 байт)** также разрезан на **2–4 отдельных TCP-сегмента** случайной длины (например, `184`, `341`, `267` байт), причём первый сегмент начинается с 4-байтной длины + `padding_len` + `0x14`.
 3. **Все последующие пакеты** (`KEX_ECDH_INIT`, `NEWKEYS`, шифрованный трафик) идут **цельными сегментами без фрагментации** — `SshHandshakeFragStream` перешёл в `Done` (zero-overhead).

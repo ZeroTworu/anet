@@ -2,9 +2,9 @@
 //!
 //! 1. Детерминированный Ed25519-ключ транспортного `publickey`-шлюза на базе
 //!    `server_pub_key` (+ опциональный `ssh_auth_secret`) без жёстко вшитых солей.
-//! 2. Профили `KEXINIT` (`russh::Preferred`), выровненные под штатный OpenSSH 9.6p1
-//!    (HASSH / HASSH Server), вместо дефолтного отпечатка `russh` (`mlkem768`, `dh-g15/17`,
-//!    `hmac-sha2-512` до `256` и `zlib`).
+//! 2. Профили `KEXINIT` (`russh::Preferred`), выровненные под штатный OpenSSH 10.x
+//!    (HASSH / HASSH Server, `mlkem768x25519-sha256` первым) вместо дефолтного
+//!    отпечатка `russh` (`dh-g15/17`, SHA-1 MAC в конце, ранний `zlib`).
 //! 3. `SshHandshakeFragStream` — прозрачная L4-обёртка над `TcpStream`, фрагментирующая
 //!    начальные открытые сообщения SSH-рукопожатия (`SSH-2.0-...\r\n` и `SSH_MSG_KEXINIT`)
 //!    на случайные TCP-сегменты при `stealth.frag_enabled = true`, после чего переходящая
@@ -89,11 +89,15 @@ pub fn derive_ssh_gate_public_key(
 }
 
 // ============================================================================
-// 2. Профили KEXINIT (HASSH / HASSH Server) в стиле OpenSSH 9.6p1
+// 2. Профили KEXINIT (HASSH / HASSH Server) в стиле OpenSSH 10.x
 // ============================================================================
 
-/// Набор KEX-алгоритмов в порядке штатного OpenSSH 9.6p1 (без `mlkem768`, `dh-g15`, `dh-g17`).
+/// Набор KEX-алгоритмов в порядке штатного OpenSSH 10.x (10.6p2):
+/// `mlkem768x25519-sha256` первым, без `dh-g15`, `dh-g17` и legacy SHA-1 DH.
+/// Неподдерживаемый `russh` `sntrup761x25519-sha512` опущен; остальные позиции
+/// совпадают с дефолтным `ssh -G` OpenSSH 10.6p2.
 const OPENSSH_CLIENT_KEX_ORDER: &[kex::Name] = &[
+    kex::MLKEM768X25519_SHA256,
     kex::CURVE25519,
     kex::CURVE25519_PRE_RFC_8731,
     kex::ECDH_SHA2_NISTP256,
@@ -108,6 +112,7 @@ const OPENSSH_CLIENT_KEX_ORDER: &[kex::Name] = &[
 ];
 
 const OPENSSH_SERVER_KEX_ORDER: &[kex::Name] = &[
+    kex::MLKEM768X25519_SHA256,
     kex::CURVE25519,
     kex::CURVE25519_PRE_RFC_8731,
     kex::ECDH_SHA2_NISTP256,
@@ -121,7 +126,9 @@ const OPENSSH_SERVER_KEX_ORDER: &[kex::Name] = &[
     kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
 ];
 
-/// Алгоритмы ключей хоста OpenSSH 9.6p1 (без устаревшего SHA-1 `ssh-rsa`).
+/// Алгоритмы ключей хоста OpenSSH 10.x (10.6p2) в порядке приоритета:
+/// Ed25519/ECDSA/SK, RSA SHA-2 и композитный `ssh-mldsa44-ed25519` в конце
+/// (без устаревшего SHA-1 `ssh-rsa`).
 const OPENSSH_HOST_KEY_ORDER: &[Algorithm] = &[
     Algorithm::Ed25519,
     Algorithm::Ecdsa {
@@ -133,39 +140,46 @@ const OPENSSH_HOST_KEY_ORDER: &[Algorithm] = &[
     Algorithm::Ecdsa {
         curve: EcdsaCurve::NistP521,
     },
+    Algorithm::SkEd25519,
+    Algorithm::SkEcdsaSha2NistP256,
     Algorithm::Rsa {
         hash: Some(HashAlg::Sha512),
     },
     Algorithm::Rsa {
         hash: Some(HashAlg::Sha256),
     },
+    Algorithm::MlDsa44Ed25519,
 ];
 
-/// Точный порядок шифров штатного OpenSSH 9.6p1 (`chacha20`, `aes128/192/256-ctr`, `aes128/256-gcm`).
+/// Точный порядок шифров штатного OpenSSH 10.x:
+/// `chacha20`, `aes128/256-gcm`, `aes128/192/256-ctr`.
 const OPENSSH_CIPHER_ORDER: &[cipher::Name] = &[
     cipher::CHACHA20_POLY1305,
+    cipher::AES_128_GCM,
+    cipher::AES_256_GCM,
     cipher::AES_128_CTR,
     cipher::AES_192_CTR,
     cipher::AES_256_CTR,
-    cipher::AES_128_GCM,
-    cipher::AES_256_GCM,
 ];
 
-/// Порядок MAC штатного OpenSSH 9.6p1 (`sha2-256` перед `sha2-512`, ETM перед не-ETM).
+/// Порядок MAC штатного OpenSSH 10.x (поддерживаемые `russh` HMAC в порядке
+/// OpenSSH: ETM-варианты, затем обычные; UMAC-имена `russh` не поддерживает).
 const OPENSSH_MAC_ORDER: &[mac::Name] = &[
     mac::HMAC_SHA256_ETM,
     mac::HMAC_SHA512_ETM,
+    mac::HMAC_SHA1_ETM,
     mac::HMAC_SHA256,
     mac::HMAC_SHA512,
+    mac::HMAC_SHA1,
 ];
 
-/// Порядок сжатия штатного OpenSSH 9.6p1 (`none,zlib@openssh.com` — без раннего `zlib`).
+/// Порядок сжатия штатного OpenSSH 10.x (`none,zlib@openssh.com` — без раннего `zlib`).
 const OPENSSH_COMPRESSION_ORDER: &[compression::Name] = &[
     compression::NONE,
     compression::ZLIB_LEGACY,
 ];
 
-/// Возвращает `russh::Preferred`, формирующий клиентский `SSH_MSG_KEXINIT` в стиле OpenSSH 9.6p1.
+/// Возвращает `russh::Preferred`, формирующий клиентский `SSH_MSG_KEXINIT` в стиле OpenSSH 10.x.
 pub fn openssh_preferred_client() -> Preferred {
     Preferred {
         kex: Cow::Borrowed(OPENSSH_CLIENT_KEX_ORDER),
@@ -177,7 +191,7 @@ pub fn openssh_preferred_client() -> Preferred {
     }
 }
 
-/// Возвращает `russh::Preferred`, формирующий серверный `SSH_MSG_KEXINIT` в стиле OpenSSH 9.6p1.
+/// Возвращает `russh::Preferred`, формирующий серверный `SSH_MSG_KEXINIT` в стиле OpenSSH 10.x.
 pub fn openssh_preferred_server() -> Preferred {
     Preferred {
         kex: Cow::Borrowed(OPENSSH_SERVER_KEX_ORDER),
@@ -539,17 +553,64 @@ mod tests {
     }
 
     #[test]
-    fn openssh_preferred_matches_openssh96_profile() {
+    fn openssh_preferred_matches_openssh10_profile() {
         let client = openssh_preferred_client();
         let server = openssh_preferred_server();
-        assert!(!client.kex.contains(&kex::MLKEM768X25519_SHA256));
-        assert!(!server.kex.contains(&kex::MLKEM768X25519_SHA256));
+        assert_eq!(client.kex[0], kex::MLKEM768X25519_SHA256);
+        assert_eq!(server.kex[0], kex::MLKEM768X25519_SHA256);
         assert!(client.kex.contains(&kex::ECDH_SHA2_NISTP256));
         assert!(server.kex.contains(&kex::ECDH_SHA2_NISTP256));
-        assert_eq!(client.cipher[0], cipher::CHACHA20_POLY1305);
-        assert_eq!(client.cipher[1], cipher::AES_128_CTR);
-        assert_eq!(client.mac[0], mac::HMAC_SHA256_ETM);
-        assert_eq!(client.compression.as_ref(), &[compression::NONE, compression::ZLIB_LEGACY]);
+        assert_eq!(
+            client.key.as_ref(),
+            &[
+                Algorithm::Ed25519,
+                Algorithm::Ecdsa {
+                    curve: EcdsaCurve::NistP256,
+                },
+                Algorithm::Ecdsa {
+                    curve: EcdsaCurve::NistP384,
+                },
+                Algorithm::Ecdsa {
+                    curve: EcdsaCurve::NistP521,
+                },
+                Algorithm::SkEd25519,
+                Algorithm::SkEcdsaSha2NistP256,
+                Algorithm::Rsa {
+                    hash: Some(HashAlg::Sha512),
+                },
+                Algorithm::Rsa {
+                    hash: Some(HashAlg::Sha256),
+                },
+                Algorithm::MlDsa44Ed25519,
+            ]
+        );
+        assert_eq!(
+            client.cipher.as_ref(),
+            &[
+                cipher::CHACHA20_POLY1305,
+                cipher::AES_128_GCM,
+                cipher::AES_256_GCM,
+                cipher::AES_128_CTR,
+                cipher::AES_192_CTR,
+                cipher::AES_256_CTR,
+            ]
+        );
+        assert_eq!(
+            client.mac.as_ref(),
+            &[
+                mac::HMAC_SHA256_ETM,
+                mac::HMAC_SHA512_ETM,
+                mac::HMAC_SHA1_ETM,
+                mac::HMAC_SHA256,
+                mac::HMAC_SHA512,
+                mac::HMAC_SHA1,
+            ]
+        );
+        assert_eq!(
+            client.compression.as_ref(),
+            &[compression::NONE, compression::ZLIB_LEGACY]
+        );
+        assert!(crate::consts::DEFAULT_SSH_BANNER.starts_with("SSH-2.0-OpenSSH_10."));
     }
 
     struct RecordingWriter {
@@ -586,7 +647,7 @@ mod tests {
         };
         let mut frag = SshHandshakeFragStream::new(RecordingWriter { chunks: Vec::new() }, cfg);
 
-        let banner = b"SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5\r\n";
+        let banner = b"SSH-2.0-OpenSSH_10.6p2\r\n";
         frag.write_all(banner).await.unwrap();
 
         let after_banner_chunks = frag.get_ref().chunks.len();
@@ -642,7 +703,7 @@ mod tests {
         let (client_raw, mut server_raw) = tokio::io::duplex(4096);
         let mut client = SshHandshakeFragStream::new(client_raw, cfg);
 
-        let banner = b"SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5\r\n";
+        let banner = b"SSH-2.0-OpenSSH_10.6p2\r\n";
         let writer = tokio::spawn(async move {
             client.write_all(banner).await.unwrap();
             client.flush().await.unwrap();

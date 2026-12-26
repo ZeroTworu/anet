@@ -62,33 +62,33 @@
    - *Статус:* ✅ **реализовано** (`@4812c43`, `@41428ab`, `@d8ff92a`, `@e75d5c6`) — сертификат строится через `boring::x509::X509Builder` (`build_webrtc_dtls_certificate`) со строгим `UTCTime`, `CN = "WebRTC"`, без SAN, 63-битным положительным serial, со строгим ASN.1 DER-разбором PKCS#8 для Ed25519 (`@e75d5c6`).
 2. **[P0] `SNI = "localhost"` в DTLS 1.2 ClientHello:**
    - В `rtc-dtls/src/config.rs:525-534` при пустом `server_name` насильно подставлялось `"localhost"`, и `flight1.rs`/`flight3.rs` вставляли TLS-расширение `0x0000` (`server_name: localhost`), чего никогда не делают Chrome / Firefox / libwebrtc (аутентификация идёт по SDP `a=fingerprint`).
-   - *Статус:* ✅ **реализовано в `@e75d5c6`** — добавлен локальный форк `patches/rtc-dtls` (`0.21.5`) через `[patch.crates-io]`, который при `insecure_skip_verify == true` полностью опускает SNI (`test_insecure_skip_verify_omits_default_localhost_sni`).
+   - *Статус:* ✅ **реализовано в `@e75d5c6`** — добавлен локальный форк `patches/rtc-dtls` (`0.21.5`) через `[patch.crates-io]`, который при `insecure_skip_verify == true` полностью опускает SNI (`test_insecure_skip_verify_omits_default_localhost_sni`); обновлён до `0.22.0-alpha.2` в ветке `dev/dtls`.
 3. **[P0 / Config] Агрессивная фрагментация `TLS ClientHello` на белых доменах:**
    - `tls_frag_enabled = true` (`10..20` байт, `2..4 мс`) на белых доменах (`*.ktalk.ru`, `*.ktalk.host`) режет `ClientHello` на ~100–105 сегментов, добавляет ~1.24 с задержки старта и создаёт аномалию для DPI. На белых релеях остаётся `tls_frag_enabled = false` (`@b933253`, `@cec5d53` — добавлены явные предупреждения в шаблонах конфигов).
 4. **[P1] Периодические SRTCP-всплески и лишние аудио-SSRC в `ws`-режиме:**
    - `configure_rtcp_reports(Registry::new())` в `rtc-interceptor` слал Receiver Reports с фиксированным интервалом ровно `1.000 s` без RFC 3550 джиттера и пачкой по всем 22+ аудио-SSRC за 0.2 мс.
    - *Статус:* ✅ **реализовано** (`@4812c43`, `@4ff7816`, `@e75d5c6`) — в `WrtcMode::Ws` при `[wrtc].rtcp_in_ws_mode = false` RTCP-репорты отключаются, а при включённом RTCP используется `JitteredRtcpReportInterceptor`.
 5. **[P2 / Стратегически] DTLS 1.2 vs DTLS 1.3 + `X25519MLKEM768`:**
-   - `rtc-dtls` (`0.21.5`) поддерживает только DTLS 1.2 (155-байтный `ClientHello`). Выравнивание списка шифров/расширений DTLS 1.2 возможно в `patches/rtc-dtls`, но полноценный переход на **DTLS 1.3 + `X25519MLKEM768`** потребует либо апстрим-поддержки в `webrtc-rs/rtc`, либо альтернативной DTLS-реализации (например, поверх BoringSSL). *(Блокер в `roadmap.ru.md` §3: общий `rustls` в workspace закреплён на `ring`, без перехода к единому PQC-стеку и `aws-lc-rs`)*
+   - *Исторически:* `rtc-dtls` (`0.21.5`) поддерживал только DTLS 1.2 (155-байтный `ClientHello`); полноценный переход требовал апстрим-поддержки в `webrtc-rs/rtc`.
+   - *Статус (26.12.2026):* ✅ **реализовано в рабочем дереве** (`dev/dtls`, `webrtc`/`rtc`/`rtc-dtls` `0.22.0-alpha.2`): `rtc-dtls` поддерживает DTLS 1.3 с fallback на 1.2 и `X25519MLKEM768`; живой Chrome 159 согласовал DTLS 1.2 + `x25519` (полный тест DTLS 1.3 — на локальной VM/интеграционных тестах). `rustls`/`quinn` переведены на `aws-lc-rs` (см. §2.4).
 
 ### 2.3. Собственный протокол туннеля ANet (`auth.rs`, `crypto_utils.rs`, `encryption.rs`)
 
 - **Симметричное шифрование:** `ChaCha20Poly1305` (256-бит) — квантово-устойчиво (замена не требуется).
-- **Обмен ключами:** чистый `x25519-dalek` + `SHA-256(shared_secret)` — **уязвим к HNDL**.
-- **Аутентификация:** чистый `ed25519-dalek` (без ML-DSA).
-- **План модернизации (отдельный протокольный трек, vNext):**
-  - Гибридный обмен ключами **`X25519 + ML-KEM-768`** в хендшейке (`DhClientExchange`) с выводом сессионного ключа через **HKDF-SHA256** (с возможностью примешивания опционального PSK).
-  - Согласование версии хендшейка для обратной совместимости при раскатке.
+- **Обмен ключами:** чистый `x25519-dalek` + `SHA-256(shared_secret)` — **уязвим к HNDL** *(историческое состояние)*.
+- **Аутентификация:** чистый `ed25519-dalek` (без ML-DSA) *(историческое состояние)*.
+- **Статус (26.12.2026): ✅ выполнено в рабочем дереве** (`dev/dtls`, без коммита; проверено unit/e2e-тестами и локальной VM):
+  - Гибридный обмен ключами **`X25519 + ML-KEM-768`** в хендшейке (`DhClientExchange`/`DhServerExchange`) с выводом сессионного ключа через **HKDF-SHA256** (с возможностью примешивания опционального PSK).
+  - Согласование версии хендшейка (`handshake_mode`: `auto`/`hybrid_only`/`legacy_only`) для обратной совместимости при раскатке.
 
 ### 2.4. QUIC (`quinn 0.11.11` + `rustls 0.23.31`)
 
-- В `Cargo.toml` сейчас включён криптопровайдер `ring`, который **не поддерживает `X25519MLKEM768`**.
-- **План:** перевести `rustls` и `quinn` на криптопровайдер **`aws-lc-rs`** (поддерживает `X25519MLKEM768` из коробки в `rustls 0.23`), а генерацию серверных `quic_cert`/`quic_key` перевести на **ECDSA P-384** или **RSA-3072**.
+- **Статус (26.12.2026): ✅ выполнено в рабочем дереве** (`dev/dtls`, без коммита). В workspace `rustls` переключён на `aws_lc_rs` + `prefer-post-quantum`, `quinn` — на `rustls-aws-lc-rs`, `tokio-rustls` — на `aws_lc_rs`. `anet-server/src/main.rs` и QUIC-клиент/сервер явно используют `rustls::crypto::aws_lc_rs::default_provider()`, что включает `X25519MLKEM768`. Генерация серверных `quic_cert`/`quic_key` в `contrib/docs/anet.ru.md` переведена на **ECDSA P-384** (с запасным вариантом **RSA-3072**).
+- *Исторически:* до этого в `Cargo.toml` был включён `ring`, который не поддерживает `X25519MLKEM768`.
 
 ### 2.5. SSH-транспорт (`ssh_stealth.rs`)
 
-- Сейчас намеренно мимикрирует под OpenSSH 9.6p1 и в тесте (`ssh_stealth.rs:545`) запрещает `MLKEM768X25519_SHA256`.
-- **План:** обновить профиль мимикрии до актуального **OpenSSH 9.9+/10.x** с включённым `mlkem768x25519-sha256` по умолчанию.
+- **Статус (26.12.2026): ✅ выполнено в рабочем дереве** (`dev/dtls`, без коммита). Профиль мимикрии и `DEFAULT_SSH_BANNER` обновлены до штатного **OpenSSH 10.6p2**: `mlkem768x25519-sha256` первым, обновлённые порядки cipher/MAC/host-key/compression; тест `openssh_preferred_matches_openssh10_profile` проверяет профиль. Ранее профиль намеренно мимикрировал под OpenSSH 9.6p1 и запрещал `MLKEM768X25519_SHA256`.
 
 ---
 
@@ -112,9 +112,9 @@
 - [x] Подготовить верификатор сертификатов к **MTC / ML-DSA** (`[stealth].verify_mtc_certs = true`, `X509_V_FLAG_USE_MTC_DRAFT_PLANTS_07`, `mldsa` — `@b933253`, `@cec5d53`; добавление `mldsa*` в `CHROME_SIGALGS` ждёт живого дампа).
 
 ### Этап D — PQC остальных транспортов и ядра ANet
-- [ ] QUIC: переключение `rustls` / `quinn` с `ring` на `aws-lc-rs` + сертификаты P-384/RSA-3072.
-- [ ] SSH: обновление `ssh_stealth.rs` до OpenSSH 10.x (`mlkem768x25519-sha256`).
-- [ ] Внутренний протокол ANet: гибридный `X25519 + ML-KEM-768` + `HKDF-SHA256` в `auth.rs` / `crypto_utils.rs`.
+- [x] QUIC: переключение `rustls` / `quinn` с `ring` на `aws-lc-rs` + сертификаты P-384/RSA-3072 *(рабочее дерево, 26.12.2026)*.
+- [x] SSH: обновление `ssh_stealth.rs` до OpenSSH 10.x (`mlkem768x25519-sha256`) *(рабочее дерево, 26.12.2026)*.
+- [x] Внутренний протокол ANet: гибридный `X25519 + ML-KEM-768` + `HKDF-SHA256` в `auth.rs` / `crypto_utils.rs` *(рабочее дерево, 26.12.2026; локальная VM)*.
 
 ---
 

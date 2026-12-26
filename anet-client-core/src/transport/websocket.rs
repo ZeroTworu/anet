@@ -440,9 +440,11 @@ where
     h2_builder
         .initial_window_size(profile.h2_initial_stream_window_size)
         .initial_connection_window_size(profile.h2_initial_connection_window_size)
-        .max_header_list_size(profile.h2_max_header_list_size)
         .enable_push(false)
         .pseudo_header_order(profile.h2_pseudo_order);
+    if let Some(max_header_list_size) = profile.h2_max_header_list_size {
+        h2_builder.max_header_list_size(max_header_list_size);
+    }
     if let Some(tbl) = profile.h2_header_table_size {
         h2_builder.header_table_size(tbl);
     }

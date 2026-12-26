@@ -17,7 +17,7 @@ tun = { version = "0.8.5", features = ["async"] }
 tokio = {version = "1.47.1", features = ["full"]}
 env_logger = "0.11.8"
 log = { version = "0.4.22", default-features = false}
-rustls = { version = "0.23.31", default-features = false, features = ["ring"] }
+rustls = { version = "0.23.31", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging", "prefer-post-quantum"] }
 anyhow = "1.0.99"
 bytes = "1.10.1"
 prost = "0.14.1"
@@ -29,7 +29,7 @@ rand = "0.10.5"
 chacha20poly1305 = "0.11.0"
 aes-gcm = "0.11.1"
 aead = { version = "0.6.1", features = ["getrandom"] }
-quinn = {version = "0.11.11", features = ["rustls", "ring"]}
+quinn = { version = "0.11.11", default-features = false, features = ["log", "platform-verifier", "runtime-tokio", "rustls-aws-lc-rs", "bloom"] }
 serde = { version = "1.0.219", features = ["derive"] }
 toml = "0.9.8"
 x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }

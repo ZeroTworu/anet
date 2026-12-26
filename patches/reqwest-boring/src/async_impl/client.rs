@@ -176,6 +176,8 @@ struct Config {
     #[cfg(feature = "__rustls")]
     tls_alps_h2: bool,
     #[cfg(feature = "__rustls")]
+    tls_client_key_shares: Option<Vec<u16>>,
+    #[cfg(feature = "__rustls")]
     tls_suppress_close_notify: Option<Arc<std::sync::atomic::AtomicBool>>,
     connect_timeout: Option<Duration>,
     connection_verbose: bool,
@@ -424,6 +426,8 @@ impl ClientBuilder {
                 tls_ech_grease: false,
                 #[cfg(feature = "__rustls")]
                 tls_alps_h2: false,
+                #[cfg(feature = "__rustls")]
+                tls_client_key_shares: None,
                 #[cfg(feature = "__rustls")]
                 tls_suppress_close_notify: None,
             },
@@ -676,6 +680,7 @@ impl ClientBuilder {
                     conn.enable_sni = config.tls_sni;
                     conn.enable_ech_grease = config.tls_ech_grease;
                     conn.enable_alps_h2 = config.tls_alps_h2;
+                    conn.client_key_shares = config.tls_client_key_shares.clone();
                     conn.tls_frag = config.tls_hello_frag;
                     conn.suppress_close_notify = config.tls_suppress_close_notify.clone();
                     #[cfg(feature = "http3")]
@@ -728,6 +733,7 @@ impl ClientBuilder {
                     conn.enable_sni = config.tls_sni;
                     conn.enable_ech_grease = config.tls_ech_grease;
                     conn.enable_alps_h2 = config.tls_alps_h2;
+                    conn.client_key_shares = config.tls_client_key_shares.clone();
                     conn.tls_frag = config.tls_hello_frag;
                     conn.suppress_close_notify = config.tls_suppress_close_notify.clone();
                     #[cfg(feature = "http3")]
@@ -778,6 +784,7 @@ impl ClientBuilder {
                     conn.enable_sni = config.tls_sni;
                     conn.enable_ech_grease = config.tls_ech_grease;
                     conn.enable_alps_h2 = config.tls_alps_h2;
+                    conn.client_key_shares = config.tls_client_key_shares.clone();
                     conn.tls_frag = config.tls_hello_frag;
                     conn.suppress_close_notify = config.tls_suppress_close_notify.clone();
                     #[cfg(feature = "http3")]
@@ -839,6 +846,7 @@ impl ClientBuilder {
                     })?;
                     tls.enable_ech_grease = config.tls_ech_grease;
                     tls.enable_alps_h2 = config.tls_alps_h2;
+                    tls.client_key_shares = config.tls_client_key_shares.clone();
                     tls.tls_frag = config.tls_hello_frag;
                     tls.suppress_close_notify = config.tls_suppress_close_notify.clone();
 
@@ -983,9 +991,10 @@ impl ClientBuilder {
                 builder.http2_header_table_size(http2_header_table_size);
             }
             builder.http2_max_frame_size(config.http2_max_frame_size);
-            if let Some(http2_max_header_list_size) = config.http2_max_header_list_size {
-                builder.http2_max_header_list_size(http2_max_header_list_size);
-            }
+            let http2_max_header_list_size = config
+                .http2_max_header_list_size
+                .unwrap_or(h2::client::OMIT_MAX_HEADER_LIST_SIZE);
+            builder.http2_max_header_list_size(http2_max_header_list_size);
             if let Some(http2_max_concurrent_streams) = config.http2_max_concurrent_streams {
                 builder.http2_max_concurrent_streams(http2_max_concurrent_streams);
             }
@@ -1676,8 +1685,11 @@ impl ClientBuilder {
     /// Default is currently 16KB, but can change.
     #[cfg(feature = "http2")]
     #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
-    pub fn http2_max_header_list_size(mut self, max_header_size_bytes: u32) -> ClientBuilder {
-        self.config.http2_max_header_list_size = Some(max_header_size_bytes);
+    pub fn http2_max_header_list_size(
+        mut self,
+        max_header_size_bytes: impl Into<Option<u32>>,
+    ) -> ClientBuilder {
+        self.config.http2_max_header_list_size = max_header_size_bytes.into();
         self
     }
 
@@ -2376,6 +2388,14 @@ impl ClientBuilder {
         self
     }
 
+    /// Override the client key share groups offered in TLS 1.3 `key_share` (order preserved).
+    /// `None` restores BoringSSL's default selection.
+    #[cfg(feature = "__rustls")]
+    pub fn tls_client_key_shares(mut self, shares: Option<Vec<u16>>) -> ClientBuilder {
+        self.config.tls_client_key_shares = shares;
+        self
+    }
+
     /// Attach a shared flag to skip sending TLS `close_notify` when tearing down connections forcibly.
     #[cfg(feature = "__rustls")]
     pub fn tls_suppress_close_notify_flag(
@@ -3060,6 +3080,9 @@ impl Config {
             }
             f.field("tls_ech_grease", &self.tls_ech_grease);
             f.field("tls_alps_h2", &self.tls_alps_h2);
+            if let Some(ref shares) = self.tls_client_key_shares {
+                f.field("tls_client_key_shares", shares);
+            }
             if let Some(ref flag) = self.tls_suppress_close_notify {
                 f.field("tls_suppress_close_notify", flag);
             }
