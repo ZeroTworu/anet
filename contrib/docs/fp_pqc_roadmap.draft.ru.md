@@ -45,12 +45,12 @@
 2. **`X25519MLKEM768` в `Firefox`, `Safari`, `Randomized` (`boring_tls.rs`):** ✅ включён по умолчанию с безопасным фоллбэком (`@df620a0`).
 3. **Поля `ech_grease`, `alps_h2`, `cert_compression` в `BrowserProfileConfig`:** ✅ реально подключены к `boring_tls.rs` и `patches/reqwest-boring` (`@df620a0`), `SslConnector` и TLS 1.3 `SessionCache` кэшируются (`@072b0b1`).
 4. **Статус расширений Chrome 141–159+ (`@b933253`, `@30c1988`):**
-   - ✅ Поддержка `trust_anchors` (`0xca34`) и `[[browser_profiles]].trust_anchor_ids` добавлена в `boring_tls.rs` (`@b933253`); дефолтный набор Chrome Root Store `trust_anchor_ids` ждёт живой сверки с браузерами.
+   - ✅ Поддержка `trust_anchors` (`0xca34`) и `[[browser_profiles]].trust_anchor_ids` добавлена в `boring_tls.rs` (`@b933253`); живой Chrome 159 (26.12.2026) подтвердил `trust_anchors` с длиной 186 Б, Firefox 162 его не шлёт, зашитие конкретных Chrome Root Store `trust_anchor_ids` по умолчанию остаётся открытым.
    - ✅ Профильный HTTP/2 `SETTINGS`, порядок псевдозаголовков и обычных заголовков реализованы через `patches/h2` и `patches/reqwest-boring` (`@b933253`, `@30c1988`).
-   - Требуется живая сверка актуального codepoint `ALPS` (`0x44cd` vs legacy `0x4469`), `cert_compression` (`brotli` / `zlib` / `zstd`), `ech_grease` (`0xfe0d`) и списка `signature_algorithms` (`mldsa44:mldsa65:mldsa87`).
+   - ✅ Живая сверка выполнена 26–27.12.2026: Chrome 159 (`contrib/docs/chrome159_live_capture.ru.md`) — `ALPS 0x44cd`, `compress_certificate` Brotli, `ech_grease 0xfe0d`, `mldsa44:mldsa65:mldsa87`, `trust_anchors`; Firefox 162 (`contrib/docs/firefox162_live_capture.ru.md`) — `compress_certificate` zlib/brotli/zstd, `ech_grease 0xfe0d`, `delegated_credentials 0x0022`, `record_size_limit 0x001c`, без `mldsa*`/`ALPS`/`trust_anchors`. Safari 27.2 — желательное направление, но недоступно для съёма (нет macOS/iOS — «достать его негде»). Расхождения Firefox с ANet (`delegated_credentials`, `record_size_limit`, `te: trailers`, контекстный `h2_headers_order`) требуют отдельного решения.
 5. **Готовность к MTC / ML-DSA (февраль 2027, `@b933253`):**
    - ✅ В `boring 5.7.2` включена фича `mldsa`, а `[stealth].verify_mtc_certs = true` (по умолчанию) выставляет `X509_V_FLAG_USE_MTC_DRAFT_PLANTS_07` в `X509StoreBuilder` (`@b933253`).
-   - Следующий апгрейд `boring` > `5.7.2` под срез 2027 отложен до публикации новой версии крейта и живой сверки отпечатков.
+   - Следующий апгрейд `boring` > `5.7.2` под срез 2027 отложен до публикации новой версии крейта (живые сверки Chrome 159 и Firefox 162 выполнены 26–27.12.2026; Safari 27.2 недоступен для съёма).
 
 ### 2.2. WebRTC DTLS / RTCP / ICE (`anet-common/src/wrtc/peer.rs`, `rtc 0.21.1`, `rtc-dtls`)
 
@@ -84,11 +84,13 @@
 ### 2.4. QUIC (`quinn 0.11.11` + `rustls 0.23.31`)
 
 - **Статус (26.12.2026): ✅ выполнено в рабочем дереве** (`dev/dtls`, без коммита). В workspace `rustls` переключён на `aws_lc_rs` + `prefer-post-quantum`, `quinn` — на `rustls-aws-lc-rs`, `tokio-rustls` — на `aws_lc_rs`. `anet-server/src/main.rs` и QUIC-клиент/сервер явно используют `rustls::crypto::aws_lc_rs::default_provider()`, что включает `X25519MLKEM768`. Генерация серверных `quic_cert`/`quic_key` в `contrib/docs/anet.ru.md` переведена на **ECDSA P-384** (с запасным вариантом **RSA-3072**).
+- **Живая проверка (27.12.2026, сервер `NL`):** production-сервер слушает `quic_bind_to = "<NL_NEW_IP>:4915"`; изолированный тестовый клиент (`pasta --config-net`, `udp_mask = "rtp_vp8"`, `max_mtu = 1400`) прошёл гибридный хендшейк `X25519 + ML-KEM-768 + HKDF-SHA256`, получил `<TEST_VPN_IP>`, `Tunnel UP`, трафик через туннель к `<PROBE_IP>` — `HTTP 301` (167 Б). Сырой pcap на физическом интерфейсе не снимался (хост-сокеты `pasta` ушли через существующий production-туннель `anet-client`, источник на сервере `<PROD_VPN_IP>`); `X25519MLKEM768` подтверждается логом handshake/сборкой `aws-lc-rs`, но не pcap. Подробности — `contrib/docs/quic.ru.md` §8.
 - *Исторически:* до этого в `Cargo.toml` был включён `ring`, который не поддерживает `X25519MLKEM768`.
 
 ### 2.5. SSH-транспорт (`ssh_stealth.rs`)
 
 - **Статус (26.12.2026): ✅ выполнено в рабочем дереве** (`dev/dtls`, без коммита). Профиль мимикрии и `DEFAULT_SSH_BANNER` обновлены до штатного **OpenSSH 10.6p2**: `mlkem768x25519-sha256` первым, обновлённые порядки cipher/MAC/host-key/compression; тест `openssh_preferred_matches_openssh10_profile` проверяет профиль. Ранее профиль намеренно мимикрировал под OpenSSH 9.6p1 и запрещал `MLKEM768X25519_SHA256`.
+- **Живая проверка (27.12.2026, сервер `NL`):** исходно ANet SSH выключен (`ssh_bind_to = ""`, `[SSH] Listening` отсутствует), TCP `822` обслуживает системный `/usr/sbin/sshd` (`OpenSSH_10.2p1 Ubuntu-2ubuntu3.8`, KEX `mlkem768x25519-sha256`, host key `ssh-ed25519`). Временный стенд с бэкапом `/opt/anet/server.toml` и `/opt/anet/anet-server`: `ssh_bind_to = "0.0.0.0:22"` + сборка `dev/dtls` на `/opt/anet/anet-server` (исходный production-бинарник старой сборки отдавал `OpenSSH_9.6p1`); изолированный клиент в `pasta --config-net` подтвердил на проводе баннер `SSH-2.0-OpenSSH_10.6p2` и профильный `KEXINIT` с первым `mlkem768x25519-sha256` / `chacha20-poly1305@openssh.com` / `hmac-sha2-256-etm@openssh.com`, L4-фрагментацию баннера/`KEXINIT` на 2–4 TCP-сегмента, `publickey`-привратник, `exec`-канал, ASTP hybrid v1 `X25519 + ML-KEM-768 + HKDF-SHA256`, `Tunnel UP` и `HTTP 301` (167 Б) через туннель к `<PROBE_IP>`. После теста исходные конфиг и бинарник восстановлены, сервис перезапущен (UDP `4915`, TCP `8080/8081`, `sshd` `822`, TCP `22` не слушается), production-маршруты не менялись. Подробности — `contrib/docs/ssh.ru.md` §7.4.
 
 ---
 
@@ -100,16 +102,17 @@
 - [x] Убрать фиксированный 1.000s 23-пакетный SRTCP-бёрст в `WrtcMode::Ws` (`[wrtc].rtcp_in_ws_mode = false`) и добавить RFC 3550 джиттер там, где RTCP включён (`[wrtc].rtcp_report_jitter_percent = 50`) (`@4812c43`, фиксы таймера и тесты: `@4ff7816`, `@e75d5c6`).
 
 ### Этап B — Обновление браузерных FP на текущем `boring` (Chrome 159 / Firefox 162 / Safari 27.2)
-- [ ] Снять/сверить эталонные параметры `ClientHello` (JA3/JA4), `cipher_list`, `curves`, `sigalgs`, расширения и HTTP/2 `SETTINGS` по живым дампам актуальных релизов (`tshark` против Chrome 159 / Firefox 162 / Safari 27.2).
+- [x] Снять/сверить эталонные параметры `ClientHello` (JA3/JA4), `cipher_list`, `curves`, `sigalgs`, расширения и HTTP/2 `SETTINGS` по живым дампам Chrome 159 и Firefox 162 (`contrib/docs/chrome159_live_capture.ru.md`, `contrib/docs/firefox162_live_capture.ru.md`, 26–27.12.2026).
+- [ ] Снять/сверить Safari 27.2 *(желательное направление, недоступно для съёма)*: нет macOS/iOS и устройства с Safari 27.2 — «достать его негде».
 - [x] Обновить L7-шаблоны (`http_help.rs`, `contrib/client_template.toml`, `contrib/config/client.toml`, `contrib/config/server.toml`) до **Chrome 159 / Edge 159**, **Firefox 162**, **Safari 27.2** с авто-синхронизацией `sec-ch-ua*` при переопределении `user_agents` (`@df620a0`).
 - [x] Включить `X25519MLKEM768` по умолчанию в профилях `Firefox`, `Safari` и `Randomized` (`boring_tls.rs`, `@df620a0`).
 - [x] Реально подключить в `boring_tls.rs` и `patches/reqwest-boring` поля `BrowserProfileConfig`: `ech_grease` (`0xfe0d`), `alps_h2` (`0x44cd`), `cert_compression` (`zlib`/`brotli`/`zstd`/`none`) (`@df620a0`).
 - [x] Обновить unit-тесты `parse_client_hello_record` в `boring_tls.rs` и `http_help.rs` (`@df620a0`).
 
 ### Этап C — Апгрейд `boring` под 2027 (`trust_anchors 0xca34`, новый ALPS, MTC / ML-DSA)
-- [ ] Проверить свежую версию `boring` / `boring-sys` (сейчас выровнено на `5.7.2` + `mldsa` и `patches/reqwest-boring` в `@b933253`; дальнейший апгрейд > `5.7.2` ждёт живых дампов Chrome/Firefox/Safari и публикации нового крейта).
-- [x] Добавить поддержку `TLSEXT_TYPE_trust_anchors` (`0xca34`) в `TlsClientConfig` / `[[browser_profiles]]` (`@b933253`, `@cec5d53`; зашитие конкретных Chrome Root Store `trust_anchor_ids` по умолчанию ждёт живого дампа).
-- [x] Подготовить верификатор сертификатов к **MTC / ML-DSA** (`[stealth].verify_mtc_certs = true`, `X509_V_FLAG_USE_MTC_DRAFT_PLANTS_07`, `mldsa` — `@b933253`, `@cec5d53`; добавление `mldsa*` в `CHROME_SIGALGS` ждёт живого дампа).
+- [ ] Проверить свежую версию `boring` / `boring-sys` (сейчас выровнено на `5.7.2` + `mldsa` и `patches/reqwest-boring` в `@b933253`; дальнейший апгрейд > `5.7.2` ждёт публикации нового крейта — живые сверки Chrome 159 и Firefox 162 выполнены 26–27.12.2026, Safari 27.2 недоступен для съёма).
+- [x] Добавить поддержку `TLSEXT_TYPE_trust_anchors` (`0xca34`) в `TlsClientConfig` / `[[browser_profiles]]` (`@b933253`, `@cec5d53`; Chrome 159 подтвердил `trust_anchors` len 186, зашитие конкретных Chrome Root Store `trust_anchor_ids` по умолчанию остаётся открытым).
+- [x] Подготовить верификатор сертификатов к **MTC / ML-DSA** (`[stealth].verify_mtc_certs = true`, `X509_V_FLAG_USE_MTC_DRAFT_PLANTS_07`, `mldsa` — `@b933253`, `@cec5d53`; Chrome 159 подтвердил `mldsa44:mldsa65:mldsa87`, добавление `mldsa*` в `CHROME_SIGALGS` остаётся открытым; Firefox 162 их не шлёт).
 
 ### Этап D — PQC остальных транспортов и ядра ANet
 - [x] QUIC: переключение `rustls` / `quinn` с `ring` на `aws-lc-rs` + сертификаты P-384/RSA-3072 *(рабочее дерево, 26.12.2026)*.
@@ -121,5 +124,5 @@
 ## 4. Чек-лист верификации (на целевой машине с `cargo` и `tshark`)
 
 1. `cargo test -p anet-common boring_tls::tests` и `http_help::tests` — проверка сырых байт `ClientHello` (`supported_groups`, `extensions`, `cipher_suites`, `ALPN`).
-2. `tshark -r capture.pcap -Y "tls.handshake.type == 1" -V` — сверка `ClientHello` ANet против живых Chrome 159 / Firefox 162 / Safari 27.2 (JA4, `X25519MLKEM768`, `trust_anchors`, `cert_compression`, `ech_grease`).
+2. `tshark -r capture.pcap -Y "tls.handshake.type == 1" -V` — сверка `ClientHello` ANet против живых Chrome 159 и Firefox 162 (отчёты `contrib/docs/chrome159_live_capture.ru.md` и `contrib/docs/firefox162_live_capture.ru.md`: JA4, `X25519MLKEM768`, `trust_anchors`, `cert_compression`, `ech_grease`, `mldsa*`, `delegated_credentials`, `record_size_limit`); Safari 27.2 недоступен для съёма.
 3. `tshark -r capture.pcap -Y "dtls.handshake" -V` — проверка отсутствия `SNI = "localhost"`, `"rcgen self signed cert"`, `40960101000000Z` и 16-символьного DNS SAN в DTLS.

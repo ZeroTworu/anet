@@ -314,3 +314,29 @@ sudo tcpdump -nn -i any -X -c 16 "tcp port <SSH_PORT> and host <SERVER_IP> and (
    * Если намеренно изменить `ssh_auth_secret` на клиенте — клиент сразу получит ошибку:
      `SSH publickey gate authentication was rejected (check server_pub_key / ssh_auth_secret)`.
    * Если намеренно изменить `ssh_exec_command` только на клиенте — сервер закроет канал со статусом `127` до начала ASTP.
+
+### 7.4. Отличить системный OpenSSH от ANet SSH на production-сервере (`ssh_bind_to = ""`)
+
+При выключенном `ssh_bind_to` ANet не открывает SSH-листенер, а административный TCP-порт может обслуживать системный `sshd`:
+
+```bash
+grep -nE '^ssh_bind_to' /opt/anet/server.toml
+ss -lntp | grep -E ':822 |:22 '
+grep -nE '^Port |^ListenAddress' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/* 2>/dev/null
+ssh -vvv -p <SSH_PORT> -o BatchMode=yes -o IdentitiesOnly=yes -i ~/.ssh/id_rsa root@<SERVER_IP> true 2>&1 | \
+  grep -E 'Remote protocol version|kex: algorithm|host key algorithm|cipher'
+```
+
+**Признаки:**
+- Системный OpenSSH отдаёт баннер версии ОС (например, `SSH-2.0-OpenSSH_10.2p1 Ubuntu-2ubuntu3.8`), KEX `mlkem768x25519-sha256`, host key `ssh-ed25519`, cipher `chacha20-poly1305@openssh.com`; в `ss` процесс `sshd`, в конфиге `Port <SSH_PORT>`.
+- ANet SSH при включённом `ssh_bind_to` должен отдавать `SSH-2.0-OpenSSH_10.6p2` (или `[stealth].ssh_banner`) и профильный порядок `KEXINIT` (§7.1–7.2); в `ss` процесс `anet-server`, в логах `[SSH] Listening on <bind>`.
+- Если `ssh_bind_to = ""`, ANet SSH на проводе отсутствует; для живой проверки нужен временный порт/стенд (и, при необходимости, временная подмена бинарника на актуальную сборку `dev/dtls`) с обязательным бэкапом и возвратом исходных `/opt/anet/server.toml` и `/opt/anet/anet-server`.
+
+> **Живая проверка 27.12.2026 на `NL` (`<NL_NEW_IP>`):**
+> - **Исходное состояние production:** `ssh_bind_to = ""`, в логах после перезапуска нет `[SSH] Listening`; TCP `822` обслуживал системный `sshd` (`OpenSSH_10.2p1 Ubuntu-2ubuntu3.8`, `Port 822`), а не ANet-профиль `OpenSSH 10.6p2`. Временный listening-сокет ANet поднимался на свободном порту `22` (`ssh_bind_to = "0.0.0.0:22"`), системный `sshd` на `822` не затрагивался.
+> - **Стенд и возврат:** `/opt/anet/server.toml` и `/opt/anet/anet-server` забэкаплены (`*.bak-ssh-test-*`). Исходный production-бинарник был старой сборки с баннером `SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5`, поэтому на время проверки на путь `/opt/anet/anet-server` положена сборка `dev/dtls` (`cc22edd`, musl release), в конфиге изменена только строка `ssh_bind_to`. После теста оба исходных файла возвращены (SHA-256 совпали с бэкапами), `anet-vpn.service` перезапущен: active, UDP `4915`, TCP `8080/8081` и системный `sshd` на `822` на месте, TCP `22` больше не слушается, `[SSH] Listening` в логах отсутствует.
+> - **Клиент и wire-проверка:** изолированный клиент в `pasta --config-net` (`anet-nl-test`, `route_for = ["<PROBE_IP>/32"]`, `ssh_user = "hanyuu"`, `ssh_banner = "SSH-2.0-OpenSSH_10.6p2"`, `frag_enabled = true`, `frag_chunks = "2..4"`) подключился к `ssh://<NL_NEW_IP>:22`. В снятом на проводе pcap (сырой файл только в `/tmp/opencode`, не в git):
+>   - обе стороны отдали баннер `SSH-2.0-OpenSSH_10.6p2`;
+>   - клиентский баннер (24 Б) пришёл 3 TCP-сегментами `13+6+5` Б, клиентский `SSH_MSG_KEXINIT` (1048 Б) — 2 сегментами `335+713` Б; серверный `SSH_MSG_KEXINIT` (896 Б) — 2 сегментами `165+731` Б (первый сегмент `189` Б включал баннер `24` Б и первые `165` Б `KEXINIT`), т.е. `frag_chunks = "2..4"` реально разбивает стартовые открытые сообщения;
+>   - профильный порядок `KEXINIT`: `mlkem768x25519-sha256` первым, далее `curve25519-sha256`, `curve25519-sha256@libssh.org`, `ecdh-sha2-nistp256/384/521`, DH group-exchange/16/18/14, `ext-info-c/s`, `kex-strict-c/s-v00@openssh.com`; первый cipher `chacha20-poly1305@openssh.com`, затем `aes128-gcm@openssh.com`, `aes256-gcm@openssh.com`, `aes128/192/256-ctr`; первый MAC `hmac-sha2-256-etm@openssh.com`, затем `hmac-sha2-512-etm@openssh.com`, `hmac-sha1-etm@openssh.com`, `hmac-sha2-256/512`, `hmac-sha1`; compression `none,zlib@openssh.com`; серверный host-key список `rsa-sha2-512,rsa-sha2-256` (использован RSA host key из `ssh_host_key`), клиент предлагал Ed25519/ECDSA/SK/RSA/`ssh-mldsa44-ed25519`;
+>   - `tshark` распознал гибридный KEX `mlkem768x25519-sha256`; `publickey`-привратник принят, `exec`-канал открыт, ASTP прошёл hybrid v1 `X25519 + ML-KEM-768 + HKDF-SHA256`, выдан `<TEST_VPN_IP>`, `Tunnel UP`, запрос через туннель к `<PROBE_IP>` вернул `HTTP 301` (167 Б); сервер зафиксировал `[SSH] Listening on 0.0.0.0:22 (auth: publickey gate, handshake_frag: true)`, `[SSH] ASTP authenticated for <CLIENT_IP>:<PORT>; assigned IP <TEST_VPN_IP>` и `[Registry] Finalized client <TEST_VPN_IP>`. После остановки тестового клиента сервер удалил `<TEST_VPN_IP>`; тестовые процессы/netns удалены, production-маршруты не изменялись.

@@ -488,3 +488,11 @@ jitter_ns = "0"                     # "0" (выкл.) | "1000000..5000000" (ал
    * Добавлена единая функция `effective_quic_payload_limit(cfg, pad_headroom)` в `anet-common/src/quic_settings.rs`, вычитающая `udp_mask.total_overhead() + pad_headroom` из `min(cfg.max_mtu, PADDING_MTU)`. Применяется к `MtuDiscoveryConfig::upper_bound` и `EndpointConfig::max_udp_payload_size` на клиенте и сервере.
 4. **Ожидание `STUN Binding Response` перед DTLS:**
    * В `UdpAuthChannel::send` (`anet-client-core/src/auth.rs`) клиент после отправки STUN Binding Request ждёт реальный `STUN Binding Response` от сервера (до `250 мс` с 1 повтором) плюс случайный джиттер `3..15 мс`, прежде чем посылать первый DTLS-фрагмент.
+
+---
+
+## 8. Живая проверка на сервере NL (27.12.2026)
+
+- Production-сервер `NL` (`<NL_NEW_IP>`, `<NL_HOST>`) работает с `quic_bind_to = "<NL_NEW_IP>:4915"`, `[stealth] padding_step = "7..23"`, `frag_enabled = true`, `frag_chunks = "2..4"`, `[quic_transport] algorithm = "bbr"`, `max_mtu = 1400`, `keep_alive_interval_seconds = 20`, `idle_timeout_seconds = 21600`; перезапуск сервиса выполнялся 26.12.2026 до теста, в ходе проверки не перезапускался.
+- Изолированный тестовый клиент (`pasta --config-net`, `anet-nl-test`, `route_for = ["<PROBE_IP>/32"]`, `udp_mask = "rtp_vp8"`, `max_mtu = 1400`) прошёл гибридный хендшейк `X25519 + ML-KEM-768 + HKDF-SHA256` и подключился: `[QUIC] Connection established`, `QUIC MTU initial 1351` (wire `max_mtu = 1400`, 49 Б оверхеда `rtp_vp8`), `Tunnel UP`, выдан `<TEST_VPN_IP>`. Сервер зафиксировал `QUIC Connected. Routed IP: <TEST_VPN_IP>` и `Finalized client <TEST_VPN_IP>`; запрос через туннель к `<PROBE_IP>` вернул `HTTP 301` (167 Б). Тестовый процесс и netns удалены.
+- Проверка подтверждает работоспособность `udp_mask = "rtp_vp8"`, BBR, сквозного расчёта MTU и data plane на production-сервере. Ограничение: хост-сокеты `pasta` ушли через существующий production-туннель `anet-client` (сервер видел источник `<PROD_VPN_IP>`), поэтому сырой pcap QUIC/TLS на физическом интерфейсе не снимался; `X25519MLKEM768` в TLS-хендшейке QUIC подтверждается логом `Connection established`/сборкой `aws-lc-rs`, но не pcap.
