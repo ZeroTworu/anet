@@ -230,8 +230,6 @@ services:
       POSTGRES_DB: db
     volumes:
       - pg_data:/var/lib/postgresql/data
-    ports:
-      - "5557:5432"
     healthcheck:
       test: [ "CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB" ]
       interval: 2s
